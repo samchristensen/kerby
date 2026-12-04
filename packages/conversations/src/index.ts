@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { blobsMigrationsDir } from "@kerby/blobs";
 import { durableMigrationsDir } from "@kerby/durable";
 import { eventsMigrationsDir } from "@kerby/events";
+import { experienceMigrationsDir } from "@kerby/experience";
 import { promptsMigrationsDir } from "@kerby/prompts";
 import { searchMigrationsDir } from "@kerby/search";
 import { toolsMigrationsDir } from "@kerby/tools";
@@ -11,8 +12,8 @@ const conversationsMigrationsDir = join(import.meta.dirname, "..", "migrations",
 
 /**
  * Every tenant database's migrations, in apply order: Absurd and queues, the blob index, conversations, prompts, the
- * event log, the search index over conversations' messages (ADR 0021), then tools (whose conversation tools reference
- * conversations; ADR 0022).
+ * event log, the search index over conversations' messages (ADR 0021), the experience library (ADR 0026), then tools
+ * (whose conversation tools reference conversations; ADR 0022).
  */
 export const tenantMigrationDirs: readonly string[] = [
   durableMigrationsDir,
@@ -21,6 +22,7 @@ export const tenantMigrationDirs: readonly string[] = [
   promptsMigrationsDir,
   eventsMigrationsDir,
   searchMigrationsDir,
+  experienceMigrationsDir,
   toolsMigrationsDir,
 ];
 

@@ -22,17 +22,17 @@ setting. E5 measures it.
 
 ### E1 The store (no behavior change)
 
-- [ ] `packages/experience`: `experienceMigrationsDir`, the lesson types (`LessonKind`, `LessonComponent`,
+- [x] `packages/experience`: `experienceMigrationsDir`, the lesson types (`LessonKind`, `LessonComponent`,
   `LessonStatus`, `LessonScope`), `repo.ts` (upsert by cue key, add evidence, supersede, retire, read), `query.ts`
   (`matchLessons`: live and in-scope only, cosine over `cue`, `limit` under a character budget), `lint.ts` (the
   specificity check, pure and tested). `MAX_LESSONS` (500), `MAX_LESSON_TEXT` (2 000), `MAX_CUE_TEXT` (500).
-- [ ] `migrations/tenant/0001_experience.sql`: `lessons`, `lesson_evidence` (cascades with its conversation),
+- [x] `migrations/tenant/0001_experience.sql`: `lessons`, `lesson_evidence` (cascades with its conversation),
   `reflections` (unique per conversation and seq), `experience_settings` (one row, `enabled` false). The unique partial
   index on `(scope, component, cue_key)` where live. Text is not counted in `storedBytes`; it is bounded by the caps, as
   chat chunks are (ADR 0021).
-- [ ] Add `experienceMigrationsDir` to `tenantMigrationDirs` after `search` (it references `conversations`), and the
+- [x] Add `experienceMigrationsDir` to `tenantMigrationDirs` after `search` (it references `conversations`), and the
   package's row to ARCHITECTURE.md's tenancy table.
-- [ ] Tests on real Postgres: an upsert adds evidence and raises `uses`; an identical cue creates no second row; a
+- [x] Tests on real Postgres: an upsert adds evidence and raises `uses`; an identical cue creates no second row; a
   contradiction supersedes and keeps both; a retired lesson is not retrievable; retrieval filters by status, scope and
   component; a lesson with no evidence is refused; `matchLessons` respects the character budget.
 
@@ -122,3 +122,8 @@ between installs or tenants, an ANN index (ADR 0021's trigger), and any change t
   Studio and Chats patterns. Found: the paper's reflector prompt already states the specificity rule this plan's lint
   enforces, and its library is retrieved by domain scope plus an index rather than embeddings, which is why E1 scopes
   before it ranks.
+- 2026-12-03 E1: built `@kerby/experience` (`0001_experience.sql`, types/caps, repo with deferrable `superseded_by` FK
+  for atomic cue-slot swaps, `matchLessons` exact cosine/keyword scan under a whole-line character budget, pure
+  `lintLesson`), wired `experienceMigrationsDir` after `search` in `tenantMigrationDirs` and `ARCHITECTURE.md`, and
+  verified both on real Postgres tests and on a live Compose install (`experience/0001_experience.sql` applied, tables
+  owned by the tenant role, `experience_settings` defaulted to `enabled = false`).

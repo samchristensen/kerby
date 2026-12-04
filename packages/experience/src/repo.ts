@@ -1,0 +1,690 @@
+// Repository for the experience library tables (ADR 0026).
+// Every write that creates a lesson requires an evidence reference; retiring or superseding keeps the historical row
+// while freeing the active `(scope, component, cue_key)` slot.
+import { randomUUID } from "node:crypto";
+import { isUuid, type TenantDb, type TenantQueryable } from "@kerby/db";
+import { errorCode } from "@kerby/observability";
+import {
+  EvidenceRequiredError,
+  LessonLimitError,
+  LessonNotFoundError,
+  LessonRetiredError,
+  LessonValidationError,
+} from "./errors.ts";
+import {
+  cueKey,
+  EVIDENCE_KINDS,
+  type EvidenceKind,
+  EXPERIENCE_MODES,
+  type ExperienceMode,
+  type ExperienceSettingsRecord,
+  isLessonScope,
+  LESSON_COMPONENTS,
+  LESSON_KINDS,
+  LESSON_VERDICTS,
+  type LessonComponent,
+  type LessonEvidenceRecord,
+  type LessonKind,
+  type LessonRecord,
+  type LessonScope,
+  type LessonStatus,
+  type LessonVerdict,
+  type LessonWithEvidence,
+  MAX_CUE_TEXT,
+  MAX_LESSON_TEXT,
+  MAX_LESSONS,
+  REFLECTION_OUTCOMES,
+  type ReflectionOutcome,
+  type ReflectionRecord,
+  vectorLiteral,
+} from "./types.ts";
+
+/** @public One supporting observation to attach to a lesson (ADR 0026). */
+export type EvidenceInput = {
+  conversationId: string;
+  seq: number;
+  kind: EvidenceKind;
+  edit?: Record<string, unknown> | null;
+};
+
+/** @public Input for creating or upserting a lesson (ADR 0026). */
+export type UpsertLessonInput = {
+  kind: LessonKind;
+  component: LessonComponent;
+  cue: string;
+  lesson: string;
+  scope: LessonScope;
+  /** Defaults to `"proposed"`; retired lessons cannot be created directly. */
+  status?: Exclude<LessonStatus, "retired">;
+  verdict: LessonVerdict;
+  confidence: number;
+  embedding?: { model: string; vector: readonly number[] } | null;
+  /** Required: a lesson without an evidence row is refused by the repo (ADR 0026). */
+  evidence: EvidenceInput;
+};
+
+/** @public Filter options for `listLessons` (Plan 0008 E1, E3). */
+export type ListLessonsFilter = {
+  status?: LessonStatus;
+  kind?: LessonKind;
+  component?: LessonComponent;
+  scope?: LessonScope;
+  /** When false (default), superseded lessons are hidden. */
+  includeSuperseded?: boolean;
+  limit?: number;
+};
+
+/** @public Partial update for `experience_settings` (Plan 0008 E4). */
+export type UpdateExperienceSettingsInput = {
+  enabled?: boolean;
+  mode?: ExperienceMode;
+  curatorModel?: string | null;
+  embeddingModel?: string | null;
+};
+
+type LessonRow = {
+  id: string;
+  kind: LessonKind;
+  component: LessonComponent;
+  cue: string;
+  lesson: string;
+  scope: LessonScope;
+  status: LessonStatus;
+  verdict: LessonVerdict;
+  confidence: number;
+  uses: number;
+  wins: number;
+  losses: number;
+  superseded_by: string | null;
+  embedding_model: string | null;
+  cue_key: string;
+  retired_reason: string | null;
+  last_used_at: Date | null;
+  created_at: Date;
+  updated_at: Date;
+};
+
+type EvidenceRow = {
+  id: string;
+  lesson_id: string;
+  conversation_id: string;
+  seq: number;
+  kind: EvidenceKind;
+  edit: Record<string, unknown> | null;
+  created_at: Date;
+};
+
+type ReflectionRow = {
+  id: string;
+  conversation_id: string;
+  seq: number;
+  outcome: ReflectionOutcome;
+  lesson_id: string | null;
+  created_at: Date;
+};
+
+type SettingsRow = {
+  enabled: boolean;
+  mode: ExperienceMode;
+  curator_model: string | null;
+  embedding_model: string | null;
+  updated_at: Date | null;
+};
+
+export const LESSON_COLUMNS = `id, kind, component, cue, lesson, scope, status, verdict, confidence,
+  uses, wins, losses, superseded_by, embedding_model, cue_key, retired_reason, last_used_at, created_at, updated_at`;
+
+const EVIDENCE_COLUMNS = "id, lesson_id, conversation_id, seq, kind, edit, created_at";
+const REFLECTION_COLUMNS = "id, conversation_id, seq, outcome, lesson_id, created_at";
+const SETTINGS_COLUMNS = "enabled, mode, curator_model, embedding_model, updated_at";
+
+export function lessonFromRow(row: LessonRow): LessonRecord {
+  return {
+    id: row.id,
+    kind: row.kind,
+    component: row.component,
+    cue: row.cue,
+    lesson: row.lesson,
+    scope: row.scope,
+    status: row.status,
+    verdict: row.verdict,
+    confidence: row.confidence,
+    uses: row.uses,
+    wins: row.wins,
+    losses: row.losses,
+    supersededBy: row.superseded_by,
+    embeddingModel: row.embedding_model,
+    cueKey: row.cue_key,
+    retiredReason: row.retired_reason,
+    lastUsedAt: row.last_used_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function evidenceFromRow(row: EvidenceRow): LessonEvidenceRecord {
+  return {
+    id: row.id,
+    lessonId: row.lesson_id,
+    conversationId: row.conversation_id,
+    seq: row.seq,
+    kind: row.kind,
+    edit: row.edit,
+    createdAt: row.created_at,
+  };
+}
+
+function reflectionFromRow(row: ReflectionRow): ReflectionRecord {
+  return {
+    id: row.id,
+    conversationId: row.conversation_id,
+    seq: row.seq,
+    outcome: row.outcome,
+    lessonId: row.lesson_id,
+    createdAt: row.created_at,
+  };
+}
+
+function settingsFromRow(row: SettingsRow): ExperienceSettingsRecord {
+  return {
+    enabled: row.enabled,
+    mode: row.mode,
+    curatorModel: row.curator_model,
+    embeddingModel: row.embedding_model,
+    updatedAt: row.updated_at,
+  };
+}
+
+function validateEvidence(evidence: EvidenceInput | null | undefined): EvidenceInput {
+  if (!evidence) {
+    throw new EvidenceRequiredError("a lesson requires at least one supporting evidence reference");
+  }
+  if (!isUuid(evidence.conversationId)) {
+    throw new EvidenceRequiredError("evidence conversationId must be a valid UUID");
+  }
+  if (!Number.isInteger(evidence.seq) || evidence.seq <= 0) {
+    throw new EvidenceRequiredError(`evidence seq must be a positive integer, not ${evidence.seq}`);
+  }
+  if (!EVIDENCE_KINDS.includes(evidence.kind)) {
+    throw new EvidenceRequiredError(`unknown evidence kind "${String(evidence.kind)}"`);
+  }
+  return evidence;
+}
+
+type ValidatedLesson = {
+  kind: LessonKind;
+  component: LessonComponent;
+  cue: string;
+  lesson: string;
+  scope: LessonScope;
+  status: Exclude<LessonStatus, "retired">;
+  verdict: LessonVerdict;
+  confidence: number;
+  embeddingLiteral: string | null;
+  embeddingModel: string | null;
+  key: string;
+  evidence: EvidenceInput;
+};
+
+function validateLessonInput(input: UpsertLessonInput): ValidatedLesson {
+  const evidence = validateEvidence(input.evidence);
+  if (!LESSON_KINDS.includes(input.kind)) {
+    throw new LessonValidationError(`unknown lesson kind "${String(input.kind)}"`);
+  }
+  if (!LESSON_COMPONENTS.includes(input.component)) {
+    throw new LessonValidationError(`unknown lesson component "${String(input.component)}"`);
+  }
+  if (!LESSON_VERDICTS.includes(input.verdict)) {
+    throw new LessonValidationError(`unknown lesson verdict "${String(input.verdict)}"`);
+  }
+  const cue = input.cue.trim();
+  if (cue.length === 0 || cue.length > MAX_CUE_TEXT) {
+    throw new LessonValidationError(
+      `cue must be between 1 and ${MAX_CUE_TEXT} characters, got ${cue.length}`,
+    );
+  }
+  const lesson = input.lesson.trim();
+  if (lesson.length === 0 || lesson.length > MAX_LESSON_TEXT) {
+    throw new LessonValidationError(
+      `lesson must be between 1 and ${MAX_LESSON_TEXT} characters, got ${lesson.length}`,
+    );
+  }
+  if (!isLessonScope(input.scope)) {
+    throw new LessonValidationError(
+      'scope must be "global", "prompt:<name>", or "user:<externalUserId>"',
+    );
+  }
+  const status = input.status ?? "proposed";
+  if (status !== "proposed" && status !== "live") {
+    throw new LessonValidationError(`initial lesson status must be "proposed" or "live"`);
+  }
+  if (!Number.isFinite(input.confidence) || input.confidence < 0 || input.confidence > 1) {
+    throw new LessonValidationError(
+      `confidence must be a finite number between 0 and 1, got ${input.confidence}`,
+    );
+  }
+  let embeddingLiteral: string | null = null;
+  let embeddingModel: string | null = null;
+  if (input.embedding != null) {
+    const model = input.embedding.model.trim();
+    if (model.length === 0) {
+      throw new LessonValidationError("embedding model must be non-empty when embedding is set");
+    }
+    try {
+      embeddingLiteral = vectorLiteral(input.embedding.vector);
+    } catch (error) {
+      throw new LessonValidationError((error as Error).message, { cause: error });
+    }
+    embeddingModel = model;
+  }
+  return {
+    kind: input.kind,
+    component: input.component,
+    cue,
+    lesson,
+    scope: input.scope,
+    status,
+    verdict: input.verdict,
+    confidence: input.confidence,
+    embeddingLiteral,
+    embeddingModel,
+    key: cueKey(cue),
+    evidence,
+  };
+}
+
+async function insertEvidenceRow(
+  db: TenantQueryable,
+  lessonId: string,
+  evidence: EvidenceInput,
+): Promise<LessonEvidenceRecord> {
+  const { rows } = await db.query<EvidenceRow>(
+    `insert into lesson_evidence (lesson_id, conversation_id, seq, kind, edit)
+     values ($1, $2, $3, $4, $5::jsonb)
+     returning ${EVIDENCE_COLUMNS}`,
+    [
+      lessonId,
+      evidence.conversationId,
+      evidence.seq,
+      evidence.kind,
+      evidence.edit == null ? null : JSON.stringify(evidence.edit),
+    ],
+  );
+  const row = rows[0];
+  if (!row) throw new Error("inserting lesson_evidence returned no row");
+  return evidenceFromRow(row);
+}
+
+/**
+ * @public Insert a new lesson or corroborate an existing active lesson sharing `(scope, component, cue_key)`:
+ * an upsert adds an evidence row, increments `uses`, and raises `confidence` (noisy-OR, bounded in `[0, 1]`).
+ * Refused without a valid evidence reference, or when creating a new row would exceed `MAX_LESSONS`.
+ */
+export async function upsertLesson(
+  db: TenantDb,
+  input: UpsertLessonInput,
+): Promise<{ lesson: LessonRecord; evidence: LessonEvidenceRecord; created: boolean }> {
+  const data = validateLessonInput(input);
+  return db.transaction(async (tx) => {
+    const existing = await tx.query<{ id: string }>(
+      `select id from lessons
+        where scope = $1 and component = $2 and cue_key = $3
+          and status <> 'retired' and superseded_by is null
+        for update`,
+      [data.scope, data.component, data.key],
+    );
+    if (existing.rows.length === 0) {
+      const { rows } = await tx.query<{ count: number }>(
+        `select count(*)::int as count from lessons
+          where status <> 'retired' and superseded_by is null`,
+      );
+      if ((rows[0]?.count ?? 0) >= MAX_LESSONS) {
+        throw new LessonLimitError(
+          `tenant already holds ${MAX_LESSONS} active lessons; retire stale lessons before adding more`,
+        );
+      }
+    }
+    const { rows } = await tx.query<LessonRow & { inserted: boolean }>(
+      `insert into lessons (
+         kind, component, cue, lesson, scope, status, verdict, confidence,
+         embedding, embedding_model, cue_key
+       )
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9::halfvec, $10, $11)
+       on conflict (scope, component, cue_key)
+         where status <> 'retired' and superseded_by is null
+       do update set
+         uses = lessons.uses + 1,
+         confidence = least(1.0, 1.0 - (1.0 - lessons.confidence) * (1.0 - excluded.confidence)),
+         verdict = case when excluded.verdict <> 'confounded' then excluded.verdict else lessons.verdict end,
+         embedding = coalesce(excluded.embedding, lessons.embedding),
+         embedding_model = coalesce(excluded.embedding_model, lessons.embedding_model),
+         updated_at = now()
+       returning ${LESSON_COLUMNS}, (xmax = 0) as inserted`,
+      [
+        data.kind,
+        data.component,
+        data.cue,
+        data.lesson,
+        data.scope,
+        data.status,
+        data.verdict,
+        data.confidence,
+        data.embeddingLiteral,
+        data.embeddingModel,
+        data.key,
+      ],
+    );
+    const row = rows[0];
+    if (!row) throw new Error("upserting lesson returned no row");
+    const evidence = await insertEvidenceRow(tx, row.id, data.evidence);
+    return { lesson: lessonFromRow(row), evidence, created: row.inserted };
+  });
+}
+
+/** @public Attach an additional supporting observation to an existing lesson (ADR 0026). */
+export async function addEvidence(
+  db: TenantQueryable,
+  lessonId: string,
+  evidence: EvidenceInput,
+): Promise<LessonEvidenceRecord> {
+  if (!isUuid(lessonId)) throw new LessonNotFoundError("lesson not found");
+  const valid = validateEvidence(evidence);
+  const exists = await db.query<{ id: string }>("select id from lessons where id = $1", [lessonId]);
+  if (exists.rows.length === 0) throw new LessonNotFoundError("lesson not found");
+  return insertEvidenceRow(db, lessonId, valid);
+}
+
+/**
+ * @public Supersede an active lesson with a contradicting replacement in one transaction. Both rows are kept:
+ * the old row records `superseded_by = replacement.id` and leaves the active partial index so the replacement
+ * can occupy the same `(scope, component, cue_key)` slot (ADR 0026).
+ */
+export async function supersedeLesson(
+  db: TenantDb,
+  lessonId: string,
+  replacement: UpsertLessonInput,
+): Promise<{ superseded: LessonRecord; lesson: LessonRecord; evidence: LessonEvidenceRecord }> {
+  if (!isUuid(lessonId)) throw new LessonNotFoundError("lesson not found");
+  const data = validateLessonInput(replacement);
+  return db.transaction(async (tx) => {
+    const { rows: locked } = await tx.query<LessonRow>(
+      `select ${LESSON_COLUMNS} from lessons where id = $1 for update`,
+      [lessonId],
+    );
+    const current = locked[0];
+    if (!current) throw new LessonNotFoundError("lesson not found");
+    if (current.status === "retired") {
+      throw new LessonRetiredError("cannot supersede a retired lesson");
+    }
+    if (current.superseded_by !== null) {
+      throw new LessonValidationError("lesson is already superseded");
+    }
+    const newId = randomUUID();
+    const { rows: updated } = await tx.query<LessonRow>(
+      `update lessons set superseded_by = $2, updated_at = now()
+        where id = $1
+       returning ${LESSON_COLUMNS}`,
+      [lessonId, newId],
+    );
+    const supersededRow = updated[0];
+    if (!supersededRow) throw new LessonNotFoundError("lesson not found");
+
+    let insertedRow: LessonRow | undefined;
+    try {
+      const { rows } = await tx.query<LessonRow>(
+        `insert into lessons (
+           id, kind, component, cue, lesson, scope, status, verdict, confidence,
+           embedding, embedding_model, cue_key
+         )
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::halfvec, $11, $12)
+         returning ${LESSON_COLUMNS}`,
+        [
+          newId,
+          data.kind,
+          data.component,
+          data.cue,
+          data.lesson,
+          data.scope,
+          data.status,
+          data.verdict,
+          data.confidence,
+          data.embeddingLiteral,
+          data.embeddingModel,
+          data.key,
+        ],
+      );
+      insertedRow = rows[0];
+    } catch (error) {
+      if (errorCode(error) === "23505") {
+        throw new LessonValidationError(
+          "another active lesson already occupies the replacement's (scope, component, cue)",
+          { cause: error },
+        );
+      }
+      throw error;
+    }
+    if (!insertedRow) throw new Error("inserting superseding lesson returned no row");
+    const evidence = await insertEvidenceRow(tx, newId, data.evidence);
+    return {
+      superseded: lessonFromRow(supersededRow),
+      lesson: lessonFromRow(insertedRow),
+      evidence,
+    };
+  });
+}
+
+/** @public Promote a proposed (non-retired, non-superseded) lesson to `live` so retrieval can return it (ADR 0026). */
+export async function acceptLesson(db: TenantQueryable, lessonId: string): Promise<LessonRecord> {
+  if (!isUuid(lessonId)) throw new LessonNotFoundError("lesson not found");
+  const { rows } = await db.query<LessonRow>(
+    `update lessons set status = 'live', updated_at = now()
+      where id = $1 and status <> 'retired' and superseded_by is null
+     returning ${LESSON_COLUMNS}`,
+    [lessonId],
+  );
+  if (rows[0]) return lessonFromRow(rows[0]);
+  const { rows: existing } = await db.query<{ status: LessonStatus; superseded_by: string | null }>(
+    "select status, superseded_by from lessons where id = $1",
+    [lessonId],
+  );
+  const row = existing[0];
+  if (!row) throw new LessonNotFoundError("lesson not found");
+  if (row.status === "retired") throw new LessonRetiredError("cannot accept a retired lesson");
+  throw new LessonValidationError("cannot accept a superseded lesson");
+}
+
+/**
+ * @public Retire a lesson (also used when rejecting a proposal). Retired lessons leave the active partial index
+ * and are never returned by `matchLessons` (ADR 0026).
+ */
+export async function retireLesson(
+  db: TenantQueryable,
+  lessonId: string,
+  reason?: string | null,
+): Promise<LessonRecord> {
+  if (!isUuid(lessonId)) throw new LessonNotFoundError("lesson not found");
+  const { rows } = await db.query<LessonRow>(
+    `update lessons
+        set status = 'retired',
+            retired_reason = coalesce($2, retired_reason),
+            updated_at = now()
+      where id = $1
+     returning ${LESSON_COLUMNS}`,
+    [lessonId, reason ?? null],
+  );
+  const row = rows[0];
+  if (!row) throw new LessonNotFoundError("lesson not found");
+  return lessonFromRow(row);
+}
+
+/** @public Read one lesson and its evidence references; returns undefined if not found or not a UUID. */
+export async function getLesson(
+  db: TenantQueryable,
+  lessonId: string,
+): Promise<LessonWithEvidence | undefined> {
+  if (!isUuid(lessonId)) return undefined;
+  const { rows } = await db.query<LessonRow>(
+    `select ${LESSON_COLUMNS} from lessons where id = $1`,
+    [lessonId],
+  );
+  const row = rows[0];
+  if (!row) return undefined;
+  const evidence = await listEvidence(db, lessonId);
+  return { ...lessonFromRow(row), evidence };
+}
+
+/** @public List evidence observations for one lesson, oldest first. */
+export async function listEvidence(
+  db: TenantQueryable,
+  lessonId: string,
+): Promise<LessonEvidenceRecord[]> {
+  if (!isUuid(lessonId)) return [];
+  const { rows } = await db.query<EvidenceRow>(
+    `select ${EVIDENCE_COLUMNS} from lesson_evidence
+      where lesson_id = $1
+      order by created_at asc, id asc`,
+    [lessonId],
+  );
+  return rows.map(evidenceFromRow);
+}
+
+/** @public List lessons matching optional status, kind, component, and scope filters, most recently updated first. */
+export async function listLessons(
+  db: TenantQueryable,
+  filter: ListLessonsFilter = {},
+): Promise<LessonRecord[]> {
+  if (filter.scope !== undefined && !isLessonScope(filter.scope)) {
+    throw new LessonValidationError(
+      'scope must be "global", "prompt:<name>", or "user:<externalUserId>"',
+    );
+  }
+  const limit = filter.limit ?? MAX_LESSONS;
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new RangeError(`listLessons limit must be a positive integer, not ${limit}`);
+  }
+  const includeSuperseded = filter.includeSuperseded === true;
+  const { rows } = await db.query<LessonRow>(
+    `select ${LESSON_COLUMNS} from lessons
+      where ($1::text is null or status = $1)
+        and ($2::text is null or kind = $2)
+        and ($3::text is null or component = $3)
+        and ($4::text is null or scope = $4)
+        and ($5::boolean or superseded_by is null)
+      order by updated_at desc, id desc
+      limit $6`,
+    [
+      filter.status ?? null,
+      filter.kind ?? null,
+      filter.component ?? null,
+      filter.scope ?? null,
+      includeSuperseded,
+      limit,
+    ],
+  );
+  return rows.map(lessonFromRow);
+}
+
+/**
+ * @public Record one reflection attempt for `(conversationId, seq)`. Idempotent on `(conversation_id, seq)`:
+ * a duplicate write returns `{ recorded: false, reflection }` with the original row (Plan 0008 E2).
+ */
+export async function recordReflection(
+  db: TenantQueryable,
+  input: {
+    conversationId: string;
+    seq: number;
+    outcome: ReflectionOutcome;
+    lessonId?: string | null;
+  },
+): Promise<{ recorded: boolean; reflection: ReflectionRecord }> {
+  if (!isUuid(input.conversationId)) {
+    throw new LessonValidationError("reflection conversationId must be a valid UUID");
+  }
+  if (!Number.isInteger(input.seq) || input.seq <= 0) {
+    throw new LessonValidationError(`reflection seq must be a positive integer, not ${input.seq}`);
+  }
+  if (!REFLECTION_OUTCOMES.includes(input.outcome)) {
+    throw new LessonValidationError(`unknown reflection outcome "${String(input.outcome)}"`);
+  }
+  const lessonId = input.lessonId ?? null;
+  if (input.outcome === "no_entry" && lessonId !== null) {
+    throw new LessonValidationError("a no_entry reflection cannot reference a lesson");
+  }
+  if (input.outcome === "entry" && (lessonId === null || !isUuid(lessonId))) {
+    throw new LessonValidationError("an entry reflection requires a valid lessonId UUID");
+  }
+  const inserted = await db.query<ReflectionRow>(
+    `insert into reflections (conversation_id, seq, outcome, lesson_id)
+     values ($1, $2, $3, $4)
+     on conflict (conversation_id, seq) do nothing
+     returning ${REFLECTION_COLUMNS}`,
+    [input.conversationId, input.seq, input.outcome, lessonId],
+  );
+  if (inserted.rows[0]) {
+    return { recorded: true, reflection: reflectionFromRow(inserted.rows[0]) };
+  }
+  const existing = await db.query<ReflectionRow>(
+    `select ${REFLECTION_COLUMNS} from reflections where conversation_id = $1 and seq = $2`,
+    [input.conversationId, input.seq],
+  );
+  const row = existing.rows[0];
+  if (!row) throw new Error("reflection conflict without an existing row");
+  return { recorded: false, reflection: reflectionFromRow(row) };
+}
+
+function onlySettings(rows: SettingsRow[]): ExperienceSettingsRecord {
+  const row = rows[0];
+  if (!row) {
+    throw new Error(
+      "experience_settings has no row: the experience migration inserts it. Fix: migrate the tenant database",
+    );
+  }
+  return settingsFromRow(row);
+}
+
+/** @public Read the tenant's single `experience_settings` row (ADR 0026). */
+export async function readExperienceSettings(
+  db: TenantQueryable,
+): Promise<ExperienceSettingsRecord> {
+  const { rows } = await db.query<SettingsRow>(
+    `select ${SETTINGS_COLUMNS} from experience_settings`,
+  );
+  return onlySettings(rows);
+}
+
+/** @public Update the tenant's single `experience_settings` row (Plan 0008 E4). */
+export async function updateExperienceSettings(
+  db: TenantQueryable,
+  patch: UpdateExperienceSettingsInput,
+): Promise<ExperienceSettingsRecord> {
+  if (patch.mode !== undefined && !EXPERIENCE_MODES.includes(patch.mode)) {
+    throw new LessonValidationError(`unknown experience mode "${String(patch.mode)}"`);
+  }
+  const hasEnabled = patch.enabled !== undefined;
+  const hasMode = patch.mode !== undefined;
+  const hasCurator = patch.curatorModel !== undefined;
+  const hasEmbedding = patch.embeddingModel !== undefined;
+  if (!hasEnabled && !hasMode && !hasCurator && !hasEmbedding) {
+    return readExperienceSettings(db);
+  }
+  const { rows } = await db.query<SettingsRow>(
+    `update experience_settings
+        set enabled = case when $1 then $2 else enabled end,
+            mode = case when $3 then $4 else mode end,
+            curator_model = case when $5 then $6 else curator_model end,
+            embedding_model = case when $7 then $8 else embedding_model end,
+            updated_at = now()
+     returning ${SETTINGS_COLUMNS}`,
+    [
+      hasEnabled,
+      patch.enabled ?? false,
+      hasMode,
+      patch.mode ?? "shadow",
+      hasCurator,
+      patch.curatorModel ?? null,
+      hasEmbedding,
+      patch.embeddingModel ?? null,
+    ],
+  );
+  return onlySettings(rows);
+}

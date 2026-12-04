@@ -130,7 +130,7 @@ describe("provisioning", () => {
     const own = createTenantDb(await tenantUrl(tenant.id));
     cleanups.push(() => own.close());
     const owners = await own.query<{ tableowner: string }>(
-      "select distinct tableowner from pg_tables where tablename in ('conversations', 'messages', 'blobs', 'search_chunks')",
+      "select distinct tableowner from pg_tables where tablename in ('conversations', 'messages', 'blobs', 'search_chunks', 'lessons')",
     );
     expect(owners.rows).toEqual([{ tableowner: tenant.dbRole }]);
     // The template's `vector` came along; the role can use it though the extension stays the admin's.
@@ -483,14 +483,14 @@ describe("migration fan-out", () => {
     const behind = await provision("behind");
     const gone = await provision("gone");
 
-    // Make `behind` look like an older release: its conversation, search and tool migrations were never applied, and
-    // its database never had `vector`, which its own role may not create: the fan-out installs it first.
+    // Make `behind` look like an older release: its conversation, search, experience and tool migrations were never
+    // applied, and its database never had `vector`, which its own role may not create: the fan-out installs it first.
     const own = createTenantDb(await tenantUrl(behind.id));
     await own.query(
-      "drop table tool_oauth_flows, conversation_tools, integration_tools, tools, tool_servers, search_chunks, search_progress, search_settings, trace_segments, tool_executions, messages, conversations",
+      "drop table tool_oauth_flows, conversation_tools, integration_tools, tools, tool_servers, reflections, lesson_evidence, lessons, experience_settings, search_chunks, search_progress, search_settings, trace_segments, tool_executions, messages, conversations",
     );
     await own.query(
-      "delete from schema_migrations where name like 'conversations/%' or name like 'search/%' or name like 'tools/%'",
+      "delete from schema_migrations where name like 'conversations/%' or name like 'search/%' or name like 'experience/%' or name like 'tools/%'",
     );
     await own.close();
     const asAdmin = createControlDb(cluster.urlFor(behind.dbName), { max: 1 });
@@ -522,6 +522,7 @@ describe("migration fan-out", () => {
     cleanups.push(() => after.close());
     expect((await after.query("select 1 from conversations")).rowCount).toBe(0);
     expect((await after.query("select 1 from search_settings")).rowCount).toBe(1);
+    expect((await after.query("select 1 from experience_settings")).rowCount).toBe(1);
     expect((await after.query("select 1 from tool_servers where kind = 'builtin'")).rowCount).toBe(
       1,
     );

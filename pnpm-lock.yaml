@@ -178,6 +178,9 @@ importers:
       '@kerby/events':
         specifier: workspace:*
         version: link:../events
+      '@kerby/experience':
+        specifier: workspace:*
+        version: link:../experience
       '@kerby/observability':
         specifier: workspace:*
         version: link:../observability
@@ -258,6 +261,19 @@ importers:
       '@kerby/observability':
         specifier: workspace:*
         version: link:../observability
+
+  packages/experience:
+    dependencies:
+      '@kerby/db':
+        specifier: workspace:*
+        version: link:../db
+      '@kerby/observability':
+        specifier: workspace:*
+        version: link:../observability
+    devDependencies:
+      '@kerby/conversations':
+        specifier: workspace:*
+        version: link:../conversations
 
   packages/judgment: {}
 

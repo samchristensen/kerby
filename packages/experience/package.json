@@ -1,0 +1,15 @@
+{
+  "name": "@kerby/experience",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@kerby/db": "workspace:*",
+    "@kerby/observability": "workspace:*"
+  },
+  "devDependencies": {
+    "@kerby/conversations": "workspace:*"
+  }
+}

@@ -1,0 +1,568 @@
+import { insertConversation, tenantMigrationDirs } from "@kerby/conversations";
+import { createTestTenant, type TestTenant } from "@kerby/conversations/testing";
+import { createTenantDb, migrate } from "@kerby/db";
+import { createMigratedDatabase } from "@kerby/db/testing";
+import { describe, expect, it } from "vitest";
+import {
+  acceptLesson,
+  addEvidence,
+  EvidenceRequiredError,
+  experienceMigrationsDir,
+  findNearestLiveLesson,
+  formatLessonLine,
+  formatLessonsBlock,
+  getLesson,
+  LessonLimitError,
+  LessonNotFoundError,
+  LessonRetiredError,
+  LessonValidationError,
+  listEvidence,
+  listLessons,
+  MAX_LESSONS,
+  matchLessons,
+  readExperienceSettings,
+  recordReflection,
+  retireLesson,
+  supersedeLesson,
+  type UpsertLessonInput,
+  updateExperienceSettings,
+  upsertLesson,
+} from "./index.ts";
+
+async function conversation(tenant: TestTenant, externalUserId?: string): Promise<string> {
+  return (
+    await insertConversation(tenant.db, {
+      model: "m",
+      system: "",
+      externalUserId,
+      integrationId: null,
+    })
+  ).id;
+}
+
+function sampleInput(
+  conversationId: string,
+  overrides: Partial<UpsertLessonInput> = {},
+): UpsertLessonInput {
+  return {
+    kind: "procedure",
+    component: "tools",
+    cue: "When the billing tool returns a rate limit error",
+    lesson: "Stop retrying the billing tool and explain the temporary rate limit.",
+    scope: "global",
+    verdict: "helped",
+    confidence: 0.6,
+    evidence: { conversationId, seq: 1, kind: "adopted" },
+    ...overrides,
+  };
+}
+
+describe("upsertLesson and evidence", () => {
+  it("upserts identical cues into one row, adds evidence, and raises uses and confidence", async () => {
+    await using tenant = await createTestTenant();
+    const firstConv = await conversation(tenant);
+    const secondConv = await conversation(tenant);
+
+    const first = await upsertLesson(tenant.db, sampleInput(firstConv, { confidence: 0.6 }));
+    expect(first.created).toBe(true);
+    expect(first.lesson.status).toBe("proposed");
+    expect(first.lesson.uses).toBe(0);
+    expect(first.lesson.confidence).toBeCloseTo(0.6);
+
+    // Same cue modulo casing and whitespace: updates the same row rather than inserting a second.
+    const second = await upsertLesson(
+      tenant.db,
+      sampleInput(secondConv, {
+        cue: "  WHEN  the billing tool returns a   rate limit error ",
+        confidence: 0.5,
+        evidence: {
+          conversationId: secondConv,
+          seq: 3,
+          kind: "contrast",
+          edit: { action: "keep" },
+        },
+      }),
+    );
+    expect(second.created).toBe(false);
+    expect(second.lesson.id).toBe(first.lesson.id);
+    expect(second.lesson.uses).toBe(1);
+    // Noisy-OR: 1 - (1 - 0.6) * (1 - 0.5) = 0.8
+    expect(second.lesson.confidence).toBeCloseTo(0.8);
+
+    const stored = await getLesson(tenant.db, first.lesson.id);
+    expect(stored?.evidence).toHaveLength(2);
+    expect(stored?.evidence.map((e) => [e.conversationId, e.seq, e.kind])).toEqual([
+      [firstConv, 1, "adopted"],
+      [secondConv, 3, "contrast"],
+    ]);
+    expect(stored?.evidence[1]?.edit).toEqual({ action: "keep" });
+
+    const all = await listLessons(tenant.db);
+    expect(all).toHaveLength(1);
+  });
+
+  it("refuses a lesson with missing, malformed, or nonexistent evidence", async () => {
+    await using tenant = await createTestTenant();
+    const conv = await conversation(tenant);
+
+    await expect(
+      upsertLesson(tenant.db, {
+        ...sampleInput(conv),
+        evidence: undefined as unknown as UpsertLessonInput["evidence"],
+      }),
+    ).rejects.toThrow(EvidenceRequiredError);
+
+    await expect(upsertLesson(tenant.db, sampleInput("not-a-uuid"))).rejects.toThrow(
+      EvidenceRequiredError,
+    );
+
+    await expect(
+      upsertLesson(
+        tenant.db,
+        sampleInput(conv, { evidence: { conversationId: conv, seq: 0, kind: "adopted" } }),
+      ),
+    ).rejects.toThrow(EvidenceRequiredError);
+
+    // A conversation id that does not exist rolls back the whole transaction: no orphan lesson row.
+    await expect(upsertLesson(tenant.db, sampleInput(crypto.randomUUID()))).rejects.toThrow();
+    expect(await listLessons(tenant.db)).toEqual([]);
+  });
+
+  it("adds evidence to an existing lesson and cascades evidence when its conversation is deleted", async () => {
+    await using tenant = await createTestTenant();
+    const conv1 = await conversation(tenant);
+    const conv2 = await conversation(tenant);
+
+    const { lesson } = await upsertLesson(tenant.db, sampleInput(conv1));
+    await addEvidence(tenant.db, lesson.id, {
+      conversationId: conv2,
+      seq: 2,
+      kind: "application",
+    });
+    expect(await listEvidence(tenant.db, lesson.id)).toHaveLength(2);
+
+    await expect(
+      addEvidence(tenant.db, "not-a-uuid", { conversationId: conv1, seq: 1, kind: "adopted" }),
+    ).rejects.toThrow(LessonNotFoundError);
+    await expect(
+      addEvidence(tenant.db, crypto.randomUUID(), {
+        conversationId: conv1,
+        seq: 1,
+        kind: "adopted",
+      }),
+    ).rejects.toThrow(LessonNotFoundError);
+
+    // Deleting a conversation cascades its evidence rows, while the lesson itself stays until retired (ADR 0026).
+    await tenant.db.query("delete from conversations where id = $1", [conv1]);
+    const remaining = await listEvidence(tenant.db, lesson.id);
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]?.conversationId).toBe(conv2);
+    expect(await getLesson(tenant.db, lesson.id)).toBeDefined();
+  });
+
+  it("enforces MAX_LESSONS on active lessons while ignoring retired rows", async () => {
+    await using tenant = await createTestTenant();
+    const conv = await conversation(tenant);
+    await tenant.db.query(
+      `insert into lessons (kind, component, cue, lesson, scope, status, verdict, confidence, cue_key)
+       select 'fact', 'system', 'cue ' || i, 'Use system prompt rule ' || i, 'global', 'proposed', 'confounded', 0.5, 'key-' || i
+         from generate_series(1, $1) as i`,
+      [MAX_LESSONS],
+    );
+
+    await expect(upsertLesson(tenant.db, sampleInput(conv))).rejects.toThrow(LessonLimitError);
+
+    // Retiring one frees a slot.
+    const { rows } = await tenant.db.query<{ id: string }>("select id from lessons limit 1");
+    const firstId = rows[0]?.id ?? expect.fail("no row");
+    await retireLesson(tenant.db, firstId, "not_worth_it");
+    const added = await upsertLesson(tenant.db, sampleInput(conv));
+    expect(added.created).toBe(true);
+  });
+});
+
+describe("supersede and retire", () => {
+  it("supersedes a contradicting lesson, keeps both rows, and removes the old row from retrieval", async () => {
+    await using tenant = await createTestTenant();
+    const conv1 = await conversation(tenant);
+    const conv2 = await conversation(tenant);
+
+    const first = await upsertLesson(
+      tenant.db,
+      sampleInput(conv1, {
+        status: "live",
+        lesson: "Retry the billing tool once immediately after HTTP 429.",
+        embedding: { model: "fake/e", vector: [1, 0, 0] },
+      }),
+    );
+
+    const result = await supersedeLesson(
+      tenant.db,
+      first.lesson.id,
+      sampleInput(conv2, {
+        status: "live",
+        lesson: "Do not retry the billing tool on HTTP 429; inform the user instead.",
+        embedding: { model: "fake/e", vector: [1, 0, 0] },
+        evidence: { conversationId: conv2, seq: 2, kind: "contrast" },
+      }),
+    );
+
+    expect(result.superseded.id).toBe(first.lesson.id);
+    expect(result.superseded.supersededBy).toBe(result.lesson.id);
+    expect(result.lesson.id).not.toBe(first.lesson.id);
+    expect(result.lesson.supersededBy).toBeNull();
+
+    // Both rows exist in storage, default listLessons hides the superseded one, includeSuperseded shows both.
+    expect((await listLessons(tenant.db)).map((l) => l.id)).toEqual([result.lesson.id]);
+    expect(
+      (await listLessons(tenant.db, { includeSuperseded: true })).map((l) => l.id).sort(),
+    ).toEqual([first.lesson.id, result.lesson.id].sort());
+
+    // Only the replacement is retrievable.
+    const matched = await matchLessons(tenant.db, {
+      scopes: ["global"],
+      embedding: { model: "fake/e", vector: [1, 0, 0] },
+      limit: 10,
+    });
+    expect(matched.map((m) => m.id)).toEqual([result.lesson.id]);
+
+    // A superseded lesson cannot be superseded or accepted again.
+    await expect(supersedeLesson(tenant.db, first.lesson.id, sampleInput(conv2))).rejects.toThrow(
+      LessonValidationError,
+    );
+    await expect(acceptLesson(tenant.db, first.lesson.id)).rejects.toThrow(LessonValidationError);
+  });
+
+  it("retires a lesson so it is not retrievable, frees its cue slot, and refuses re-activation", async () => {
+    await using tenant = await createTestTenant();
+    const conv = await conversation(tenant);
+
+    const created = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, { embedding: { model: "fake/e", vector: [1, 0] } }),
+    );
+    const live = await acceptLesson(tenant.db, created.lesson.id);
+    expect(live.status).toBe("live");
+    expect(
+      await matchLessons(tenant.db, {
+        scopes: ["global"],
+        embedding: { model: "fake/e", vector: [1, 0] },
+        limit: 5,
+      }),
+    ).toHaveLength(1);
+
+    const retired = await retireLesson(tenant.db, live.id, "not_true");
+    expect(retired.status).toBe("retired");
+    expect(retired.retiredReason).toBe("not_true");
+
+    expect(
+      await matchLessons(tenant.db, {
+        scopes: ["global"],
+        embedding: { model: "fake/e", vector: [1, 0] },
+        limit: 5,
+      }),
+    ).toEqual([]);
+    await expect(acceptLesson(tenant.db, retired.id)).rejects.toThrow(LessonRetiredError);
+    await expect(supersedeLesson(tenant.db, retired.id, sampleInput(conv))).rejects.toThrow(
+      LessonRetiredError,
+    );
+
+    // Because the retired row left the partial unique index, a fresh lesson with the same cue succeeds.
+    const fresh = await upsertLesson(tenant.db, sampleInput(conv));
+    expect(fresh.created).toBe(true);
+    expect(fresh.lesson.id).not.toBe(retired.id);
+  });
+});
+
+describe("matchLessons", () => {
+  it("filters by live status, scope, and component, and ranks by cosine similarity over cue", async () => {
+    await using tenant = await createTestTenant();
+    const conv = await conversation(tenant);
+    const model = "fake/small";
+
+    const globalTools = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        status: "live",
+        scope: "global",
+        component: "tools",
+        cue: "When the billing tool times out on invoice lookup",
+        lesson: "Ask the user to retry later instead of repeating the billing tool call.",
+        embedding: { model, vector: [1, 0, 0] },
+      }),
+    );
+    const promptSystem = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        status: "live",
+        scope: "prompt:support",
+        component: "system",
+        cue: "When a support user asks for a refund exception",
+        lesson: "Follow the escalation path in the system prompt before approving refunds.",
+        embedding: { model, vector: [0.9, 0.3, 0] },
+      }),
+    );
+    const userTools = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        status: "live",
+        scope: "user:alice",
+        component: "tools",
+        cue: "When fetching account usage charts for dashboards",
+        lesson: "Pass weekly granularity to the analytics tool for this account.",
+        embedding: { model, vector: [0.6, 0.8, 0] },
+      }),
+    );
+    // Excluded: proposed (not live), other prompt scope, other model, other dimension.
+    await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        status: "proposed",
+        scope: "global",
+        component: "tools",
+        cue: "Proposed lesson that must never be retrieved",
+        lesson: "Never inject a proposed tool lesson before review.",
+        embedding: { model, vector: [1, 0, 0] },
+      }),
+    );
+    await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        status: "live",
+        scope: "prompt:sales",
+        component: "tools",
+        cue: "Out of scope sales lesson",
+        lesson: "Use the CRM tool for sales leads.",
+        embedding: { model, vector: [1, 0, 0] },
+      }),
+    );
+    await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        status: "live",
+        scope: "global",
+        component: "retrieval",
+        cue: "Lesson embedded with another model",
+        lesson: "Filter retrieval queries by product name.",
+        embedding: { model: "fake/other", vector: [1, 0, 0] },
+      }),
+    );
+    await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        status: "live",
+        scope: "global",
+        component: "memory",
+        cue: "Lesson embedded with different dimensions",
+        lesson: "Keep conversation memory concise across turns.",
+        embedding: { model, vector: [1, 0, 0, 0] },
+      }),
+    );
+
+    const allInScope = await matchLessons(tenant.db, {
+      scopes: ["global", "prompt:support", "user:alice"],
+      embedding: { model, vector: [1, 0, 0] },
+      limit: 10,
+    });
+    expect(allInScope.map((l) => l.id)).toEqual([
+      globalTools.lesson.id,
+      promptSystem.lesson.id,
+      userTools.lesson.id,
+    ]);
+    expect(allInScope[0]?.similarity).toBeCloseTo(1);
+    expect(allInScope[1]?.similarity).toBeGreaterThan(allInScope[2]?.similarity ?? 0);
+
+    // Component filter
+    const toolsOnly = await matchLessons(tenant.db, {
+      scopes: ["global", "prompt:support", "user:alice"],
+      components: ["tools"],
+      embedding: { model, vector: [1, 0, 0] },
+      limit: 10,
+    });
+    expect(toolsOnly.map((l) => l.id)).toEqual([globalTools.lesson.id, userTools.lesson.id]);
+
+    // Scope filter
+    const globalOnly = await matchLessons(tenant.db, {
+      scopes: ["global"],
+      embedding: { model, vector: [1, 0, 0] },
+      limit: 10,
+    });
+    expect(globalOnly.map((l) => l.id)).toEqual([globalTools.lesson.id]);
+
+    // minSimilarity filter
+    const tight = await matchLessons(tenant.db, {
+      scopes: ["global", "prompt:support", "user:alice"],
+      embedding: { model, vector: [1, 0, 0] },
+      minSimilarity: 0.9,
+      limit: 10,
+    });
+    expect(tight.map((l) => l.id)).toEqual([globalTools.lesson.id, promptSystem.lesson.id]);
+
+    // Keyword scan when no embedding is supplied
+    const keyword = await matchLessons(tenant.db, {
+      scopes: ["global", "prompt:support"],
+      query: "refund exception",
+      limit: 10,
+    });
+    expect(keyword.map((l) => l.id)).toEqual([promptSystem.lesson.id]);
+    expect(keyword[0]?.similarity).toBeNull();
+
+    // Nearest live neighbour helper for already_known lint
+    const nearest = await findNearestLiveLesson(tenant.db, {
+      scope: "global",
+      component: "tools",
+      embedding: { model, vector: [0.99, 0.14, 0] },
+    });
+    expect(nearest?.id).toBe(globalTools.lesson.id);
+    expect(nearest?.similarity).toBeGreaterThan(0.95);
+    expect(
+      await findNearestLiveLesson(tenant.db, {
+        scope: "global",
+        component: "tools",
+        embedding: { model, vector: [0.99, 0.14, 0] },
+        excludeId: globalTools.lesson.id,
+      }),
+    ).toBeUndefined();
+  });
+
+  it("respects the character budget by dropping whole lines and never truncating", async () => {
+    await using tenant = await createTestTenant();
+    const conv = await conversation(tenant);
+    const model = "fake/small";
+
+    const first = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        status: "live",
+        cue: "First billing timeout cue",
+        lesson: "Stop retrying the billing tool immediately on timeout.",
+        embedding: { model, vector: [1, 0, 0] },
+      }),
+    );
+    const huge = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        status: "live",
+        cue: "Second oversized billing cue",
+        lesson: `Avoid repeating the billing tool ${"detail ".repeat(40)}`,
+        embedding: { model, vector: [0.95, 0.31, 0] },
+      }),
+    );
+    const third = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        status: "live",
+        cue: "Third short billing cue",
+        lesson: "Ask the user before calling the billing tool.",
+        embedding: { model, vector: [0.8, 0.6, 0] },
+      }),
+    );
+
+    const line1 = formatLessonLine(first.lesson);
+    const line3 = formatLessonLine(third.lesson);
+    const budget = line1.length + 1 + line3.length;
+    expect(formatLessonLine(huge.lesson).length).toBeGreaterThan(budget);
+
+    const matched = await matchLessons(tenant.db, {
+      scopes: ["global"],
+      embedding: { model, vector: [1, 0, 0] },
+      limit: 10,
+      maxChars: budget,
+    });
+    expect(matched.map((l) => l.id)).toEqual([first.lesson.id, third.lesson.id]);
+    const block = formatLessonsBlock(matched);
+    expect(block.length).toBeLessThanOrEqual(budget);
+    expect(block).toBe(`${line1}\n${line3}`);
+
+    // A budget smaller than every lesson returns none.
+    expect(
+      await matchLessons(tenant.db, {
+        scopes: ["global"],
+        embedding: { model, vector: [1, 0, 0] },
+        limit: 10,
+        maxChars: 10,
+      }),
+    ).toEqual([]);
+  });
+});
+
+describe("reflections, settings, and migrations", () => {
+  it("records reflections uniquely per (conversation_id, seq) and defaults experience_settings to disabled", async () => {
+    await using tenant = await createTestTenant();
+    const conv = await conversation(tenant);
+
+    const settings = await readExperienceSettings(tenant.db);
+    expect(settings).toEqual({
+      enabled: false,
+      mode: "shadow",
+      curatorModel: null,
+      embeddingModel: null,
+      updatedAt: null,
+    });
+
+    const updated = await updateExperienceSettings(tenant.db, {
+      enabled: true,
+      mode: "inject",
+      curatorModel: "openai/gpt-5",
+      embeddingModel: "openai/text-embedding-3-small",
+    });
+    expect(updated).toMatchObject({
+      enabled: true,
+      mode: "inject",
+      curatorModel: "openai/gpt-5",
+      embeddingModel: "openai/text-embedding-3-small",
+    });
+    expect(updated.updatedAt).toBeInstanceOf(Date);
+
+    // no_entry reflection is unique per (conversation_id, seq).
+    const first = await recordReflection(tenant.db, {
+      conversationId: conv,
+      seq: 1,
+      outcome: "no_entry",
+    });
+    expect(first.recorded).toBe(true);
+    expect(first.reflection.lessonId).toBeNull();
+
+    const duplicate = await recordReflection(tenant.db, {
+      conversationId: conv,
+      seq: 1,
+      outcome: "no_entry",
+    });
+    expect(duplicate.recorded).toBe(false);
+    expect(duplicate.reflection.id).toBe(first.reflection.id);
+
+    // entry reflection references its lesson.
+    const { lesson } = await upsertLesson(tenant.db, sampleInput(conv));
+    const entry = await recordReflection(tenant.db, {
+      conversationId: conv,
+      seq: 2,
+      outcome: "entry",
+      lessonId: lesson.id,
+    });
+    expect(entry.recorded).toBe(true);
+    expect(entry.reflection.lessonId).toBe(lesson.id);
+
+    await expect(
+      recordReflection(tenant.db, {
+        conversationId: conv,
+        seq: 3,
+        outcome: "no_entry",
+        lessonId: lesson.id,
+      }),
+    ).rejects.toThrow(LessonValidationError);
+  });
+
+  it("applies cleanly onto an existing tenant database", async () => {
+    const before = await createMigratedDatabase(
+      tenantMigrationDirs.filter((dir) => dir !== experienceMigrationsDir),
+    );
+    const db = createTenantDb(before.url, { max: 1 });
+    try {
+      expect(await migrate(db, tenantMigrationDirs)).toEqual(["experience/0001_experience.sql"]);
+      expect((await readExperienceSettings(db)).enabled).toBe(false);
+    } finally {
+      await db.close();
+      await before.drop();
+    }
+  });
+});
