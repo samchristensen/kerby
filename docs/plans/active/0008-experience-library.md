@@ -1,0 +1,124 @@
+# 0008. Experience library: lessons the agent keeps, and the console to review them
+
+Goal: a turn that goes wrong can become a **lesson** — scoped, typed, backed by evidence — that a person reviews and
+accepts, and that later turns can retrieve. Then measure whether it helped. Decision:
+[ADR 0026](../../adr/0026-experience-library.md). Inspired by Harness² (arXiv 2610.14224) and its negative result: raw
+trajectory memory hurts, so admission is gated and only accepted lessons are retrievable.
+
+E1 to E3 change no live turn: proposals exist and can be reviewed, nothing is injected. E4 turns retrieval on behind a
+setting. E5 measures it.
+
+## Open questions (block the named milestone)
+
+- **Which embedding model does a lesson use?** Recommend the tenant's search model (`search_settings.embedding_model`),
+  resolved when the lesson is written and stored in `experience_settings`; a tenant with none gets keyword-only review.
+  Blocks E1's `matchLessons` (E1 can ship with the exact scan and no semantic list).
+- **Who reviews, and how much can they bulk-accept?** One operator per install (ADR 0024). Recommend no bulk accept
+  until the effect view exists (E5); until then the inbox is the control. Blocks E3's toolbar.
+- **When does background reflection turn on by default?** Recommend never: `enabled` stays false and reflection is on
+  demand (a chat's button) until the review inbox clears faster than it fills. Blocks E5.
+
+## Milestones
+
+### E1 The store (no behavior change)
+
+- [ ] `packages/experience`: `experienceMigrationsDir`, the lesson types (`LessonKind`, `LessonComponent`,
+  `LessonStatus`, `LessonScope`), `repo.ts` (upsert by cue key, add evidence, supersede, retire, read), `query.ts`
+  (`matchLessons`: live and in-scope only, cosine over `cue`, `limit` under a character budget), `lint.ts` (the
+  specificity check, pure and tested). `MAX_LESSONS` (500), `MAX_LESSON_TEXT` (2 000), `MAX_CUE_TEXT` (500).
+- [ ] `migrations/tenant/0001_experience.sql`: `lessons`, `lesson_evidence` (cascades with its conversation),
+  `reflections` (unique per conversation and seq), `experience_settings` (one row, `enabled` false). The unique partial
+  index on `(scope, component, cue_key)` where live. Text is not counted in `storedBytes`; it is bounded by the caps, as
+  chat chunks are (ADR 0021).
+- [ ] Add `experienceMigrationsDir` to `tenantMigrationDirs` after `search` (it references `conversations`), and the
+  package's row to ARCHITECTURE.md's tenancy table.
+- [ ] Tests on real Postgres: an upsert adds evidence and raises `uses`; an identical cue creates no second row; a
+  contradiction supersedes and keeps both; a retired lesson is not retrievable; retrieval filters by status, scope and
+  component; a lesson with no evidence is refused; `matchLessons` respects the character budget.
+
+### E2 Reflection (proposals; still no injection)
+
+- [ ] `packages/durable`: a `reflect` queue and `reflect-conversation { conversationId, seq }`; result
+  `{ outcome: "entry" | "no_entry"; lessonId: string | null }`. `services/worker`: the lane
+  (`maxRunningReflections`, default 1), the config key, the handler.
+- [ ] `packages/experience/src/prompt.ts`: the curator's system prompt, in git, carrying the paper's contract — at most
+  one entry, `cue` is the shape of the situation, `lesson` is the operation and names its component, evidence cites the
+  contrast, `NO_ENTRY` when nothing isolates; "too generic is useless, too specific never fires again"; facts are
+  anchored to this workspace, procedure is scoped to the domain.
+- [ ] `services/worker/src/service/reflection.ts`: read the turn (messages, trace, tool errors, guardrail blocks,
+  outcome), run the curator through `AgentRuntime`, ask `JudgmentProvider` for the `verdict` (`choice`) and
+  `confidence` (`score`), then upsert or record `no_entry`. A curator run that fails is a retry, never a partial lesson.
+- [ ] `POST /v1/experience/reflect` (`{ conversationId, seq }`, scope `admin`, 202 `{ id }`) and
+  `GET /v1/experience/reflections/:id` for the console to poll; the id is a `reflect-conversation` task.
+- [ ] Tests: a scripted harness yields one lesson with evidence; a `NO_ENTRY` curator yields a `reflections` row and no
+  lesson; a duplicated spawn writes once; a contradicting reflection supersedes; the reflector never sees a grader,
+  rubric or score (there is none in a tenant's data, and the prompt says so).
+
+### E3 The console (the review loop; still no injection)
+
+- [ ] `packages/contracts/src/experience.ts` (and its test): `LessonSchema`, `LessonSummarySchema`,
+  `ListLessonsQuerySchema`, `ListLessonsResponseSchema` (with `counts` for the inbox badge), `UpdateLessonRequestSchema`,
+  `RejectLessonRequestSchema` (`reason` ∈ `too_generic`, `too_specific`, `wrong_component`, `not_true`,
+  `already_known`, `not_worth_it`), `ReflectRequestSchema`.
+- [ ] The api (`services/api/src/service/experience.ts`, routes under `/v1/experience`, scope `admin`, audited by id):
+  `GET /v1/experience/lessons` (status, kind, component, scope, `q`, cursor), `GET /v1/experience/lessons/:id` (with its
+  evidence refs), `PATCH` (edit cue/lesson/kind/component/scope), `POST .../accept`, `POST .../reject`,
+  `POST .../retire`. A lesson is never edited by a client after retirement.
+- [ ] `services/console/src/service/memory.ts`: `lessons`, `lesson`, `proposals`, `acceptLesson`, `rejectLesson`,
+  `editLesson`, `retireLesson`, `reflect`. All through the api with the session token, like `studio.ts`.
+- [ ] Routes: `/dashboard/memory` (a `SectionShell` list pane as in Studio: tabs Review, Library, Retired; filters;
+  one cue per row; the pending count) and `/dashboard/memory/:id` (the case file: cue, lesson, kind, component, scope,
+  verdict and confidence, evidence links into Chats, an edit form with the lint, and accept/reject/retire). Server
+  actions in `services/console/src/app/dashboard/memory/actions.ts`.
+- [ ] Chats: a **Reflect on this turn** action beside a turn in `services/console/src/app/dashboard/chats/[chatId]/thread.tsx`
+  (a server action that posts `/v1/experience/reflect` and refreshes), and a per-turn marker once the read model carries
+  it. The thread's existing `chatStatusAction` shows the turn is running; the reflection's own status is a small poll.
+- [ ] Nav: a `Memory` entry in `services/console/src/app/dashboard/layout.tsx`, badge from the list's `counts.pending`.
+  Overview: one card, "lessons awaiting review".
+- [ ] The lint runs in the edit form and again on accept (server-side): dates, ids and amounts in a cue are
+  `too_specific`; a phrase like "be careful" or a lesson naming no component is `too_generic`; a cue within 0.92 cosine
+  of a live lesson is `already known` with a link to it.
+- [ ] Tests: the console service against a stubbed api (list, accept, reject, edit, retire, reflect); the pages render a
+  proposal and a case file; an edit that the lint rejects does not reach the api.
+
+### E4 Injection (turns it on)
+
+- [ ] `experience_settings { enabled, mode }` (`shadow` or `inject`) behind `GET`/`PUT /v1/experience/settings`
+  (scope `admin`, audited). Default `enabled` false.
+- [ ] `runTurn` (`services/worker/src/service/turn.ts`): before building the `AgentRun`, resolve the scope from the
+  conversation (`prompt_name`, `external_user_id`), embed the turn's user text, `matchLessons`, and append the block to
+  `system` under a hard budget (`EXPERIENCE_BUDGET_CHARS`, default 1 200): one line per lesson,
+  `[kind · component] cue → lesson`. In `shadow`, log the block's lesson ids and length and inject nothing.
+- [ ] `GET /v1/experience/preview` returns the exact block for the current lessons of a conversation, with its character
+  count, for the console's "what the agent will see".
+- [ ] Effect counters: a lesson injected into a turn increments `uses`; the turn's outcome (or a chat's thumbs) increments
+  `wins` or `losses`. Do not show a rate below ten uses.
+- [ ] Tests: injection is the lesson block and nothing else; the budget drops whole lines, never half a line; a
+  `proposed` lesson never appears; shadow writes no message difference; a turn with no lessons is byte-identical to
+  before.
+
+### E5 Evaluation and background reflection
+
+- [ ] After `run-turn`, spawn `reflect-conversation` beside `enqueueIndexing` in the same transaction, only when
+  `enabled`; `MAX_REFLECTIONS_PER_TURN` is one and the idempotency key is `reflect:<conversationId>:<seq>`.
+- [ ] The effect view (`/dashboard/memory/effect`): admission rate, `confounded` share, characters injected per turn,
+  stale lessons (no application in 30 days), contradictions awaiting a decision. Charts reuse the console's existing
+  patterns.
+- [ ] Probe replay for turns whose tool calls were all `readOnly`: rebuild the `AgentRun` twice (base, base + one
+  lesson), compare with `JudgmentProvider`, store a `contrast` evidence row. A turn with any other tool is never replayed.
+- [ ] Studio bridge: accepting a `component: system` lesson creates a **draft** prompt version (the lesson spliced into
+  the system text), never a publish; the existing draft bar and chat playground test it.
+- [ ] Ablation: choose a lesson and a set of past conversations, replay with it off and on, and show the delta with its
+  sample size.
+
+## Not in this plan
+
+Automatic prompt rewriting or publishing, probe replay of a turn that wrote (a non-read-only tool), sharing lessons
+between installs or tenants, an ANN index (ADR 0021's trigger), and any change to model weights.
+
+## Log
+
+- 2026-12-03 Planned. Read Harness²'s source (`core/library.py`, the experience reflector prompt) and the console's
+  Studio and Chats patterns. Found: the paper's reflector prompt already states the specificity rule this plan's lint
+  enforces, and its library is retrieved by domain scope plus an index rather than embeddings, which is why E1 scopes
+  before it ranks.
