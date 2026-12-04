@@ -40,9 +40,9 @@ export async function sendMessageAction(chatId: string, message: string): Promis
   return result.ok ? { ok: true } : result;
 }
 
-/** A page of the conversation list: the newest, or the one after `cursor`. */
-export async function listChatsAction(cursor?: string): Promise<ChatListView> {
-  return consoleService().chats(await requireChatAccess(), cursor);
+/** A page of the conversation list: the newest, or the one after `cursor`; chats only unless `all`. */
+export async function listChatsAction(cursor?: string, all = false): Promise<ChatListView> {
+  return consoleService().chats(await requireChatAccess(), cursor, all ? "all" : undefined);
 }
 
 /** Whether a turn is still running: the page's backstop for a live event it missed. */

@@ -152,3 +152,73 @@ export async function runDecisionAction(
 export async function judgmentAction(id: string): Promise<Judgment | undefined> {
   return consoleService().judgment(await requireChatAccess(), id);
 }
+
+const evalsPage = (name: string, query: Record<string, string> = {}) =>
+  `${promptPage(name, "evals")}${Object.entries(query)
+    .map(([key, value]) => `&${key}=${encodeURIComponent(value)}`)
+    .join("")}`;
+
+/** A new suite for the prompt; the page opens it. */
+export async function createEvalSuiteAction(
+  name: string,
+  _previous: StudioFormState,
+  formData: FormData,
+): Promise<StudioFormState> {
+  const access = await requireChatAccess();
+  const form = Object.fromEntries(formData);
+  const result = await consoleService().createEvalSuite(access, name, form);
+  if (!result.ok) return { ...result, values: typed(form, ["name"]) };
+  revalidatePath("/dashboard/studio", "layout");
+  redirect(evalsPage(name, { suite: result.id }));
+}
+
+export async function deleteEvalSuiteAction(
+  name: string,
+  suiteId: string,
+): Promise<FormFailure | undefined> {
+  const access = await requireChatAccess();
+  const result = await consoleService().deleteEvalSuite(access, suiteId);
+  if (!result.ok) return result;
+  revalidatePath("/dashboard/studio", "layout");
+  redirect(evalsPage(name));
+}
+
+export type SaveCaseResult = { ok: true; id: string } | FormFailure;
+
+/** Save the case the editor built: a new one without `caseId`. */
+export async function saveEvalCaseAction(
+  suiteId: string,
+  caseId: string | null,
+  draft: unknown,
+): Promise<SaveCaseResult> {
+  const access = await requireChatAccess();
+  const result = await consoleService().saveEvalCase(access, suiteId, caseId ?? undefined, draft);
+  if (result.ok) revalidatePath("/dashboard/studio", "layout");
+  return result;
+}
+
+export async function deleteEvalCaseAction(
+  name: string,
+  suiteId: string,
+  caseId: string,
+): Promise<FormFailure | undefined> {
+  const access = await requireChatAccess();
+  const result = await consoleService().deleteEvalCase(access, caseId);
+  if (!result.ok) return result;
+  revalidatePath("/dashboard/studio", "layout");
+  redirect(evalsPage(name, { suite: suiteId }));
+}
+
+/** Start a run of the suite; the page opens it and refreshes until it ends. */
+export async function startEvalRunAction(
+  name: string,
+  suiteId: string,
+  _previous: StudioFormState,
+  formData: FormData,
+): Promise<StudioFormState> {
+  const access = await requireChatAccess();
+  const form = Object.fromEntries(formData);
+  const result = await consoleService().startEvalRun(access, suiteId, form);
+  if (!result.ok) return { ...result, values: typed(form, ["target"]) };
+  redirect(evalsPage(name, { suite: suiteId, run: result.id }));
+}

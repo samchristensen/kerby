@@ -85,12 +85,12 @@ clearest trigger and an eval re-run is how it measures a lesson.
 
 ### E6 The console
 
-- [ ] Studio chat prompt: an **Evals** tab with suites, a case form (input messages, variables, fixtures, a form per
+- [x] Studio chat prompt: an **Evals** tab with suites, a case form (input messages, variables, fixtures, a form per
   check kind), run against the draft or a version, a runs list, and a results table where a failed check shows its
   reason and a semantic check its level and distribution.
-- [ ] Chats: **Save as test case** on a turn (pick or create the suite of the conversation's prompt; history and user
+- [x] Chats: **Save as test case** on a turn (pick or create the suite of the conversation's prompt; history and user
   message pre-filled; the person writes the checks). Eval conversations carry a badge and are hidden by default.
-- [ ] Tests: console service against a stubbed api (suites, cases, run, results, save-as-case); the results page renders a
+- [x] Tests: console service against a stubbed api (suites, cases, run, results, save-as-case); the results page renders a
   failed text check and a semantic check.
 
 ### E7 Proof on a real stack
@@ -147,3 +147,11 @@ intermediate messages, and anything that reflects (plan 0010).
   `PUT /v1/evals/settings` refuses a grader without a key. SDK `kerby.evals.import|export|run|get|wait` (the transport
   learned a text body and a text answer); INTEGRATION.md §9a. `make sdk-e2e` on a Compose stack (fake model) imports a
   two-case suite, round-trips its export, runs it against a label and gets 1 passed, 1 failed with the reason.
+- 2026-12-04 E6: Studio's Evals tab (chat prompts only): suites, a suite's cases, a run form (the draft, each label, each
+  version), runs, a run's results refreshed while it runs, and the suite's YAML; a case editor with messages, variables,
+  fixtures and a form per check kind. Chats: "Save as test case" under each user turn of a chat started from a prompt
+  opens that prompt's Evals tab with the turn's history filled in (`source` kept); eval cases and reflections are hidden
+  unless "Show eval cases and reflections" is ticked, and carry a badge. The results table renders in a test
+  (`eval-results.test.tsx`; vitest now includes `*.test.tsx`). Observed on the Compose stack in a browser: a run against
+  the draft showed the failed regex with the answer it got, a turn saved from a chat kept its source, and a run with a
+  semantic check and no `typesafe` key showed the api's refusal.

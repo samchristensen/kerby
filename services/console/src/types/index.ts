@@ -1,7 +1,13 @@
 import type {
   AvailableTool,
+  ConversationKind,
   ConversationSummary,
   DeliveryAttempt,
+  EvalCaseInput,
+  EvalRun,
+  EvalRunWithResults,
+  EvalSuite,
+  EvalSuiteWithCases,
   ExperienceAblation,
   ExperienceEffect,
   ExperienceProbe,
@@ -169,7 +175,7 @@ export type ChatOrigin = "console" | "studio" | "api";
 
 export type ChatSummaryView = Pick<
   ConversationSummary,
-  "id" | "title" | "model" | "messageCount" | "updatedAt" | "externalUserId"
+  "id" | "title" | "model" | "messageCount" | "updatedAt" | "externalUserId" | "kind"
 > & { origin: ChatOrigin };
 
 export type ChatListView = { chats: ChatSummaryView[]; nextCursor: string | null };
@@ -178,6 +184,8 @@ export type ChatStatus = { busy: boolean; lastError: string | null };
 
 export type ChatView = ChatStatus & {
   id: string;
+  /** `chat`, or an eval case's or a reflection's conversation (ADR 0027, 0028). */
+  kind: ConversationKind;
   title: string | null;
   model: string;
   system: string;
@@ -350,7 +358,11 @@ export type ConsoleService = {
   /** False when the tenant had no key for it. */
   removeModelKey(session: Session, provider: string): Promise<boolean>;
   /** A page of the tenant's conversations, most recently active first: this console's and those made through the API. */
-  chats(access: ChatAccess, cursor?: string): Promise<ChatListView>;
+  chats(
+    access: ChatAccess,
+    cursor?: string,
+    kind?: ConversationKind | "all",
+  ): Promise<ChatListView>;
   /** The whole conversation, or undefined when the tenant has none by that id. */
   chat(access: ChatAccess, id: string): Promise<ChatView | undefined>;
   /** Whether a turn is still running and why the last one failed; undefined when there is no such conversation. */
@@ -584,6 +596,49 @@ export type ConsoleService = {
     access: ChatAccess,
     answer: Record<string, string | undefined>,
   ): Promise<{ ok: true; slug: string } | FormFailure>;
+  /** A chat prompt's eval suites, by name (ADR 0027). */
+  evalSuites(access: ChatAccess, prompt: string): Promise<EvalSuite[]>;
+  /** A suite with its cases; undefined when there is none by that id. */
+  evalSuite(access: ChatAccess, id: string): Promise<EvalSuiteWithCases | undefined>;
+  /** A suite's runs, newest first, without their results. */
+  evalRuns(access: ChatAccess, suiteId: string): Promise<EvalRun[]>;
+  /** A run with each case's result so far. */
+  evalRun(access: ChatAccess, id: string): Promise<EvalRunWithResults | undefined>;
+  /** The suite as its YAML file. */
+  evalExport(access: ChatAccess, suiteId: string): Promise<string | undefined>;
+  createEvalSuite(
+    access: ChatAccess,
+    prompt: string,
+    form: FormInput,
+  ): Promise<{ ok: true; id: string } | FormFailure>;
+  deleteEvalSuite(access: ChatAccess, id: string): Promise<{ ok: true } | FormFailure>;
+  /** Create a case (no `caseId`) or replace one; `draft` is what the editor built, parsed here. */
+  saveEvalCase(
+    access: ChatAccess,
+    suiteId: string,
+    caseId: string | undefined,
+    draft: unknown,
+  ): Promise<{ ok: true; id: string } | FormFailure>;
+  deleteEvalCase(access: ChatAccess, id: string): Promise<{ ok: true } | FormFailure>;
+  /** Start a run of a suite against `target` (`draft`, `v:<n>`, `l:<label>`). */
+  startEvalRun(
+    access: ChatAccess,
+    suiteId: string,
+    form: FormInput,
+  ): Promise<{ ok: true; id: string } | FormFailure>;
+  /** A chat's turn as a case to save (its history and user message); undefined when it has no chat prompt or no such turn. */
+  caseFromTurn(
+    access: ChatAccess,
+    conversationId: string,
+    seq: number,
+  ): Promise<EvalCaseDraft | undefined>;
+};
+
+/** A case pre-filled from a chat's turn (ADR 0027): its prompt's name, the turn, and its history as the case's input. */
+export type EvalCaseDraft = {
+  prompt: string;
+  source: { conversationId: string; seq: number };
+  input: EvalCaseInput;
 };
 
 /** A refused Studio save or publish; `conflict` when the draft changed elsewhere since the editor loaded it. */

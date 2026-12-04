@@ -11,6 +11,7 @@ import { ChatDraftEditor } from "../../_components/chat-editor.tsx";
 import { ChatPlayground } from "../../_components/chat-playground.tsx";
 import { DecisionDraftEditor } from "../../_components/decision-editor.tsx";
 import { DecisionPlayground } from "../../_components/decision-playground.tsx";
+import { type EvalsQuery, EvalsView } from "../../_components/evals-view.tsx";
 import { LabelsEditor } from "../../_components/labels.tsx";
 import { ManagePrompt } from "../../_components/manage.tsx";
 
@@ -20,6 +21,7 @@ const VIEWS = [
   { view: "draft", label: "Draft" },
   { view: "versions", label: "Versions" },
   { view: "playground", label: "Playground" },
+  { view: "evals", label: "Evals" },
 ] as const;
 
 /** `user:<id>` or `key:<id>`, as a person reads it. */
@@ -148,19 +150,23 @@ export default async function PromptPage({
   searchParams,
 }: {
   params: Promise<{ name: string[] }>;
-  searchParams: Promise<{ view?: string; v?: string }>;
+  searchParams: Promise<{ view?: string; v?: string } & EvalsQuery>;
 }) {
   const access = await requireChatAccess();
   const name = (await params).name.join("/");
-  const { view: requested, v } = await searchParams;
+  const { view: requested, v, ...evalsQuery } = await searchParams;
   const service = consoleService();
   const prompt = await service.prompt(access, name);
   if (!prompt) notFound();
-  const view = VIEWS.find((item) => item.view === requested)?.view ?? "draft";
+  // Evals test chat prompts: a decision model has no such tab.
+  const views = VIEWS.filter((item) => item.view !== "evals" || prompt.kind === "chat");
+  const view = views.find((item) => item.view === requested)?.view ?? "draft";
   const base = `/dashboard/studio/prompts/${prompt.name}`;
 
   let body: ReactNode;
-  if (view === "versions") {
+  if (view === "evals") {
+    body = <EvalsView access={access} prompt={prompt} query={evalsQuery} />;
+  } else if (view === "versions") {
     const open = v ? await service.promptVersion(access, prompt.name, v) : undefined;
     body = <Versions prompt={prompt} base={base} open={open} />;
   } else if (view === "playground") {
@@ -216,7 +222,7 @@ export default async function PromptPage({
         ))}
       </div>
       <nav aria-label="Prompt" className="mb-6 flex gap-1 border-b border-line">
-        {VIEWS.map((item) => (
+        {views.map((item) => (
           <Link
             key={item.view}
             href={`${base}?view=${item.view}`}

@@ -26,7 +26,9 @@ function ChatItem({ chat }: { chat: ChatSummaryView }) {
           >
             {chat.title ?? "Untitled chat"}
           </span>
-          {chat.origin === "console" ? (
+          {chat.kind !== "chat" ? (
+            <Badge tone="neutral">{chat.kind === "eval" ? "Eval" : "Reflection"}</Badge>
+          ) : chat.origin === "console" ? (
             <Badge tone="brand">Console</Badge>
           ) : chat.origin === "studio" ? (
             <Badge tone="live">Studio</Badge>
@@ -53,6 +55,8 @@ export function ChatList({ initial }: { initial: ChatListView }) {
   const [head, setHead] = useState(initial);
   const [older, setOlder] = useState<ChatListView | undefined>();
   const [loading, setLoading] = useState(false);
+  // Eval cases and reflections are conversations too, hidden unless the person asks for them.
+  const [all, setAll] = useState(false);
   const pathname = usePathname();
 
   // Again on every navigation too: a chat just made is at the top.
@@ -60,7 +64,7 @@ export function ChatList({ initial }: { initial: ChatListView }) {
     let cancelled = false;
     const refresh = async () => {
       if (document.visibilityState === "hidden") return;
-      const page = await listChatsAction().catch(() => undefined);
+      const page = await listChatsAction(undefined, all).catch(() => undefined);
       if (!cancelled && page) setHead(page);
     };
     void refresh();
@@ -69,7 +73,7 @@ export function ChatList({ initial }: { initial: ChatListView }) {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [pathname]);
+  }, [pathname, all]);
 
   const cursor = older ? older.nextCursor : head.nextCursor;
   const inHead = new Set(head.chats.map((chat) => chat.id));
@@ -79,22 +83,39 @@ export function ChatList({ initial }: { initial: ChatListView }) {
     if (!cursor) return;
     setLoading(true);
     try {
-      const page = await listChatsAction(cursor);
+      const page = await listChatsAction(cursor, all);
       setOlder({ chats: [...(older?.chats ?? []), ...page.chats], nextCursor: page.nextCursor });
     } finally {
       setLoading(false);
     }
   }
 
+  const toggle = (
+    <label className="flex items-center gap-2 px-4 py-2 text-xs text-muted">
+      <input
+        type="checkbox"
+        checked={all}
+        onChange={(event) => {
+          setOlder(undefined);
+          setAll(event.target.checked);
+        }}
+      />
+      Show eval cases and reflections
+    </label>
+  );
   if (chats.length === 0) {
     return (
-      <p className="px-4 py-8 text-center text-sm text-muted">
-        No conversations yet. Start one here, or call the API.
-      </p>
+      <>
+        {toggle}
+        <p className="px-4 py-8 text-center text-sm text-muted">
+          No conversations yet. Start one here, or call the API.
+        </p>
+      </>
     );
   }
   return (
     <>
+      {toggle}
       <ul>
         {chats.map((chat) => (
           <ChatItem key={chat.id} chat={chat} />

@@ -46,6 +46,7 @@ export const EvalInputSchema = z.object({
     .refine((messages) => messages.at(-1)?.role === "user", "the last message is the user's"),
   variables: PromptVariableValuesSchema.default({}),
 });
+export type EvalCaseInput = z.infer<typeof EvalInputSchema>;
 
 /**
  * A canned tool result: a call to `tool` (by name, and with `args` when given: each named field equal as JSON) gets

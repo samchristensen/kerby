@@ -2,6 +2,7 @@
 // tenant's own database behind the api, which enforces its limits and quotas; the console reaches it with the person's
 // session token, so the tenant is always the one the person belongs to (ADR 0014).
 import {
+  type ConversationKind,
   CreateConversationRequestSchema,
   GetConversationResponseSchema,
   ListConversationsResponseSchema,
@@ -135,9 +136,15 @@ export function createChats(deps: ConsoleDeps) {
   const isId = (id: string) => z.uuid().safeParse(id).success;
 
   return {
-    async chats(access: ChatAccess, cursor?: string): Promise<ChatListView> {
+    async chats(
+      access: ChatAccess,
+      cursor?: string,
+      kind?: ConversationKind | "all",
+    ): Promise<ChatListView> {
       const query = new URLSearchParams({ limit: String(CHATS_PER_PAGE) });
       if (cursor) query.set("cursor", cursor);
+      // The api lists chats unless asked: eval cases and reflections are shown only when the person asks for them.
+      if (kind && kind !== "chat") query.set("kind", kind);
       const response = await api({
         method: "GET",
         path: `/v1/conversations?${query}`,
@@ -150,6 +157,7 @@ export function createChats(deps: ConsoleDeps) {
       return {
         chats: page.conversations.map((c) => ({
           id: c.id,
+          kind: c.kind,
           title: c.title,
           model: c.model,
           messageCount: c.messageCount,
@@ -179,6 +187,7 @@ export function createChats(deps: ConsoleDeps) {
       const { conversation } = page;
       return {
         id: conversation.id,
+        kind: conversation.kind,
         title: conversation.title,
         model: conversation.model,
         system: conversation.system,

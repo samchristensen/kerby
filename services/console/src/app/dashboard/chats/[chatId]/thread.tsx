@@ -163,12 +163,15 @@ function MessageView({
   busy,
   reflection,
   onReflect,
+  saveCaseHref,
 }: {
   entry: Entry;
   results: Map<string, ToolResult>;
   busy: boolean;
   reflection: ReflectState | undefined;
   onReflect: (seq: number) => void;
+  /** Where this turn is saved as an eval case of the chat's prompt; none for a chat without a prompt. */
+  saveCaseHref: string | undefined;
 }) {
   const { message } = entry;
   // A tool's result is shown inside the call that asked for it.
@@ -179,12 +182,19 @@ function MessageView({
         <div className="max-w-[85%] space-y-2 rounded-2xl rounded-br-md bg-brand px-4 py-2.5 text-sm text-on-brand">
           <Parts content={message.content} />
         </div>
-        <ReflectControl
-          seq={entry.seq}
-          reflection={reflection}
-          disabled={busy}
-          onReflect={onReflect}
-        />
+        <span className="flex items-center gap-3">
+          {saveCaseHref ? (
+            <Link href={saveCaseHref} className="text-xs text-muted hover:text-fg">
+              Save as test case
+            </Link>
+          ) : null}
+          <ReflectControl
+            seq={entry.seq}
+            reflection={reflection}
+            disabled={busy}
+            onReflect={onReflect}
+          />
+        </span>
       </div>
     );
   }
@@ -373,6 +383,9 @@ export function ChatThread({ chat }: { chat: ChatView }) {
           ) : connection === "closed" ? (
             <span className="text-xs text-danger">Disconnected. Reload the page.</span>
           ) : null}
+          {chat.kind !== "chat" ? (
+            <Badge tone="neutral">{chat.kind === "eval" ? "Eval case" : "Reflection"}</Badge>
+          ) : null}
           {chat.origin === "console" ? (
             <Badge tone="brand">Console</Badge>
           ) : chat.origin === "studio" ? (
@@ -430,6 +443,11 @@ export function ChatThread({ chat }: { chat: ChatView }) {
                   busy={busy}
                   reflection={reflections[entry.seq]}
                   onReflect={(seq) => void reflect(seq)}
+                  saveCaseHref={
+                    chat.prompt && chat.kind === "chat"
+                      ? `/dashboard/studio/prompts/${chat.prompt.name}?view=evals&from=${chat.id}&seq=${entry.seq}`
+                      : undefined
+                  }
                 />
               </div>
             ),

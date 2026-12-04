@@ -1935,3 +1935,276 @@ describe("memory", () => {
     expect(await h.service.ablation(h.access, "ablate-1")).toBeUndefined();
   });
 });
+
+describe("evals", () => {
+  const json = (status: number, body: unknown) =>
+    new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const error = (status: number, code: string, message = code) =>
+    json(status, { error: { code, message } });
+  const SUITE = "1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
+  const CASE = "7a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+  const RUN = "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e";
+  const CONVERSATION = "0b6c1f7e-2a4d-4e8b-9c3a-5d7e9f1a2b3c";
+  const AT = "2026-12-04T10:00:00.000Z";
+  const suite = {
+    id: SUITE,
+    prompt: "support",
+    name: "smoke",
+    caseCount: 1,
+    createdAt: AT,
+    updatedAt: AT,
+  };
+  const evalCase = {
+    id: CASE,
+    suiteId: SUITE,
+    name: "nfl",
+    input: {
+      messages: [{ role: "user", text: "Which NFL team plays in Minnesota?" }],
+      variables: {},
+    },
+    fixtures: [],
+    checks: [{ kind: "text", op: "contains", value: "Vikings", caseSensitive: false }],
+    source: null,
+    createdAt: AT,
+    updatedAt: AT,
+  };
+  const run = {
+    id: RUN,
+    suiteId: SUITE,
+    target: { name: "support", version: 2 },
+    status: "completed",
+    total: 2,
+    passed: 0,
+    failed: 2,
+    errored: 0,
+    error: null,
+    createdBy: "user:1",
+    createdAt: AT,
+    finishedAt: AT,
+    results: [
+      {
+        caseId: CASE,
+        caseName: "nfl",
+        conversationId: CONVERSATION,
+        seq: 1,
+        outcome: "failed",
+        checks: [
+          {
+            check: { kind: "text", op: "contains", value: "Vikings", caseSensitive: false },
+            passed: false,
+            reason: 'the answer does not contain "Vikings"; it was "The Packers"',
+          },
+        ],
+        error: null,
+        createdAt: AT,
+      },
+      {
+        caseId: null,
+        caseName: "meaning",
+        conversationId: CONVERSATION,
+        seq: 1,
+        outcome: "failed",
+        checks: [
+          {
+            check: { kind: "semantic", expected: "The Minnesota Vikings", pass: 3 },
+            passed: false,
+            reason: "level 2: partly right, below 3",
+            semantic: {
+              score: 1.8,
+              level: 2,
+              confidence: 0.7,
+              distribution: [0, 0, 0, 0, 0, 0.1, 0.7, 0.2, 0],
+            },
+          },
+        ],
+        error: null,
+        createdAt: AT,
+      },
+    ],
+  };
+
+  async function evalsHarness(answer: (request: Parameters<ApiClient>[0]) => Response) {
+    const calls: Parameters<ApiClient>[0][] = [];
+    const h = await harness({}, async (request) => {
+      calls.push(request);
+      return answer(request);
+    });
+    const user = await h.signedIn("acme");
+    return { ...h, calls, access: { session: user.session, token: user.token } };
+  }
+
+  it("reads a prompt's suites, a suite with its cases, its runs, a run's results and its file", async () => {
+    const h = await evalsHarness((request) => {
+      if (request.path.startsWith("/v1/evals/suites?")) return json(200, { suites: [suite] });
+      if (request.path.endsWith("/export")) return new Response("version: 1\n", { status: 200 });
+      if (request.path.endsWith("/runs")) {
+        const { results, ...summary } = run;
+        void results;
+        return json(200, { runs: [summary] });
+      }
+      if (request.path === `/v1/evals/runs/${RUN}`) return json(200, run);
+      if (request.path === `/v1/evals/suites/${SUITE}`)
+        return json(200, { ...suite, cases: [evalCase] });
+      return error(404, "not_found");
+    });
+    expect(await h.service.evalSuites(h.access, "support/triage")).toEqual([suite]);
+    expect(h.calls[0]?.path).toBe("/v1/evals/suites?prompt=support%2Ftriage");
+    expect((await h.service.evalSuite(h.access, SUITE))?.cases.map((c) => c.name)).toEqual(["nfl"]);
+    expect(await h.service.evalSuite(h.access, "not-a-uuid")).toBeUndefined();
+    expect((await h.service.evalRuns(h.access, SUITE))[0]).toMatchObject({ status: "completed" });
+    expect((await h.service.evalRun(h.access, RUN))?.results).toHaveLength(2);
+    expect(await h.service.evalRun(h.access, CASE)).toBeUndefined();
+    expect(await h.service.evalExport(h.access, SUITE)).toBe("version: 1\n");
+  });
+
+  it("creates a suite, saves and deletes a case, starts a run, and says why the api refused", async () => {
+    const h = await evalsHarness((request) => {
+      if (request.method === "POST" && request.path === "/v1/evals/suites") {
+        const body = request.body as { name: string };
+        return body.name === "taken" ? error(409, "name_taken") : json(201, suite);
+      }
+      if (request.path.endsWith("/cases") || request.path.startsWith("/v1/evals/cases/")) {
+        if (request.method === "DELETE") return new Response(null, { status: 204 });
+        return json(request.method === "POST" ? 201 : 200, evalCase);
+      }
+      if (request.path.endsWith("/runs")) {
+        const target = (request.body as { target: { label?: string } }).target;
+        return target.label === "nowhere" ? error(404, "not_found") : json(202, { id: RUN });
+      }
+      return error(500, "internal");
+    });
+    expect(await h.service.createEvalSuite(h.access, "support", { name: " smoke " })).toEqual({
+      ok: true,
+      id: SUITE,
+    });
+    expect(h.calls[0]?.body).toEqual({ prompt: "support", name: "smoke" });
+    expect(await h.service.createEvalSuite(h.access, "support", { name: "taken" })).toMatchObject({
+      ok: false,
+      fields: { name: expect.stringContaining("has this name") },
+    });
+    expect(await h.service.createEvalSuite(h.access, "support", { name: "" })).toMatchObject({
+      ok: false,
+      fields: { name: "Name the suite" },
+    });
+
+    const body = {
+      name: "nfl",
+      input: { messages: [{ role: "user", text: "Which NFL team plays in Minnesota?" }] },
+      checks: [{ kind: "text", op: "contains", value: "Vikings" }],
+      source: { conversationId: CONVERSATION, seq: 1 },
+    };
+    h.calls.length = 0;
+    expect(await h.service.saveEvalCase(h.access, SUITE, undefined, body)).toEqual({
+      ok: true,
+      id: CASE,
+    });
+    expect(h.calls[0]).toMatchObject({
+      method: "POST",
+      path: `/v1/evals/suites/${SUITE}/cases`,
+      body: { name: "nfl", source: { conversationId: CONVERSATION, seq: 1 } },
+    });
+    h.calls.length = 0;
+    expect(await h.service.saveEvalCase(h.access, SUITE, CASE, body)).toEqual({
+      ok: true,
+      id: CASE,
+    });
+    expect(h.calls[0]).toMatchObject({ method: "PATCH", path: `/v1/evals/cases/${CASE}` });
+    expect(h.calls[0]?.body).not.toHaveProperty("source");
+    // A case the editor built wrong is refused before any request, naming where.
+    h.calls.length = 0;
+    expect(
+      await h.service.saveEvalCase(h.access, SUITE, undefined, {
+        ...body,
+        checks: [{ kind: "tool", op: "called" }],
+      }),
+    ).toMatchObject({ ok: false, error: expect.stringContaining("checks 0") });
+    expect(h.calls).toHaveLength(0);
+    expect(await h.service.deleteEvalCase(h.access, CASE)).toEqual({ ok: true });
+
+    expect(await h.service.startEvalRun(h.access, SUITE, { target: "v:2" })).toEqual({
+      ok: true,
+      id: RUN,
+    });
+    expect(h.calls.at(-1)?.body).toEqual({ target: { version: 2 } });
+    await h.service.startEvalRun(h.access, SUITE, { target: "draft" });
+    expect(h.calls.at(-1)?.body).toEqual({ target: { draft: true } });
+    expect(await h.service.startEvalRun(h.access, SUITE, { target: "l:nowhere" })).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("no longer exists"),
+    });
+    expect(await h.service.startEvalRun(h.access, SUITE, { target: "bogus" })).toMatchObject({
+      ok: false,
+      fields: { target: "Choose what to run against" },
+    });
+  });
+
+  it("turns a chat's turn into a case: its history up to the user message, and the turn as its source", async () => {
+    const page = {
+      conversation: {
+        id: CONVERSATION,
+        kind: "chat",
+        externalUserId: null,
+        integrationId: null,
+        model: "fake/fake-1",
+        reasoning: null,
+        system: "You help.",
+        title: "hi",
+        createdAt: AT,
+        updatedAt: AT,
+        guardrails: [],
+        prompt: { name: "support", version: 2 },
+        tools: [],
+      },
+      messages: [
+        {
+          seq: 1,
+          createdAt: AT,
+          message: { role: "user", content: [{ type: "text", text: "hello" }] },
+        },
+        {
+          seq: 2,
+          createdAt: AT,
+          message: {
+            role: "assistant",
+            model: "fake/fake-1",
+            stopReason: "end",
+            content: [{ type: "text", text: "Hi!" }],
+          },
+        },
+        {
+          seq: 3,
+          createdAt: AT,
+          message: { role: "user", content: [{ type: "text", text: "Who plays in Minnesota?" }] },
+        },
+        {
+          seq: 4,
+          createdAt: AT,
+          message: {
+            role: "assistant",
+            model: "fake/fake-1",
+            stopReason: "end",
+            content: [{ type: "text", text: "The Packers." }],
+          },
+        },
+      ],
+      nextAfter: null,
+      busy: false,
+      lastError: null,
+    };
+    const h = await evalsHarness(() => json(200, page));
+    expect(await h.service.caseFromTurn(h.access, CONVERSATION, 3)).toEqual({
+      prompt: "support",
+      source: { conversationId: CONVERSATION, seq: 3 },
+      input: {
+        messages: [
+          { role: "user", text: "hello" },
+          { role: "assistant", text: "Hi!" },
+          { role: "user", text: "Who plays in Minnesota?" },
+        ],
+        variables: {},
+      },
+    });
+    // An answer is not a turn to save; nor is a chat without a prompt.
+    expect(await h.service.caseFromTurn(h.access, CONVERSATION, 4)).toBeUndefined();
+  });
+});
