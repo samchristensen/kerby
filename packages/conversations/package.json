@@ -12,6 +12,7 @@
     "@kerby/contracts": "workspace:*",
     "@kerby/db": "workspace:*",
     "@kerby/durable": "workspace:*",
+    "@kerby/evals": "workspace:*",
     "@kerby/events": "workspace:*",
     "@kerby/experience": "workspace:*",
     "@kerby/observability": "workspace:*",

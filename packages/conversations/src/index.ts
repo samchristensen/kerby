@@ -2,6 +2,7 @@
 import { join } from "node:path";
 import { blobsMigrationsDir } from "@kerby/blobs";
 import { durableMigrationsDir } from "@kerby/durable";
+import { evalsMigrationsDir } from "@kerby/evals";
 import { eventsMigrationsDir } from "@kerby/events";
 import { experienceMigrationsDir } from "@kerby/experience";
 import { promptsMigrationsDir } from "@kerby/prompts";
@@ -20,6 +21,7 @@ export const tenantMigrationDirs: readonly string[] = [
   blobsMigrationsDir,
   conversationsMigrationsDir,
   promptsMigrationsDir,
+  evalsMigrationsDir,
   eventsMigrationsDir,
   searchMigrationsDir,
   experienceMigrationsDir,

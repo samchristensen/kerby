@@ -175,6 +175,9 @@ importers:
       '@kerby/durable':
         specifier: workspace:*
         version: link:../durable
+      '@kerby/evals':
+        specifier: workspace:*
+        version: link:../evals
       '@kerby/events':
         specifier: workspace:*
         version: link:../events
@@ -249,6 +252,28 @@ importers:
       zod:
         specifier: 'catalog:'
         version: 4.6.7
+
+  packages/evals:
+    dependencies:
+      '@kerby/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@kerby/db':
+        specifier: workspace:*
+        version: link:../db
+      '@kerby/observability':
+        specifier: workspace:*
+        version: link:../observability
+      '@kerby/prompts':
+        specifier: workspace:*
+        version: link:../prompts
+      yaml:
+        specifier: 'catalog:'
+        version: 2.9.1
+    devDependencies:
+      '@kerby/conversations':
+        specifier: workspace:*
+        version: link:../conversations
 
   packages/events:
     dependencies:

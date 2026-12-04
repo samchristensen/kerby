@@ -2,6 +2,7 @@
 // are Kerby's between its services and stay out (they are in `index.ts`, not here).
 export * from "./agent.ts";
 export * from "./api.ts";
+export * from "./evals.ts";
 export * from "./events.ts";
 export * from "./experience.ts";
 export * from "./integrations.ts";

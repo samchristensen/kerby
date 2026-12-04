@@ -32,16 +32,16 @@ clearest trigger and an eval re-run is how it measures a lesson.
 
 - [x] `conversations.kind` (`chat`, `eval`, `reflection`; default `chat`), respected by: Chats listing (filter, badge),
   search indexing (only `chat`), and `enqueueAfterTurn` (no reflection of a `reflection`; plan 0010 uses the rest).
-- [ ] `packages/evals`: `evalsMigrationsDir` (`0001_evals.sql`: `eval_suites`, `eval_cases`, `eval_runs`,
+- [x] `packages/evals`: `evalsMigrationsDir` (`0001_evals.sql`: `eval_suites`, `eval_cases`, `eval_runs`,
   `eval_results`, `eval_settings` with `grader_model`), added to `tenantMigrationDirs` after `prompts`; ARCHITECTURE.md's
   tenancy table and package list. Repo functions take `TenantDb`. Caps from ADR 0027; bodies count against
   `limits.storageBytes`.
-- [ ] `packages/contracts/src/evals.ts` (and its test): `CheckSchema` (discriminated union `text`, `tool`, `outcome`,
+- [x] `packages/contracts/src/evals.ts` (and its test): `CheckSchema` (discriminated union `text`, `tool`, `outcome`,
   `semantic`), `EvalCaseSchema`, `EvalSuiteSchema`, `EvalRunSchema`, `EvalResultSchema`, `EvalSuiteFileSchema` (the
   YAML file, `version: 1`, no ids).
-- [ ] YAML import/export in `packages/evals` with the catalog's `yaml`: export is stable (same suite, same bytes); import
+- [x] YAML import/export in `packages/evals` with the catalog's `yaml`: export is stable (same suite, same bytes); import
   replaces cases by name in one transaction and reports what was added, changed and removed.
-- [ ] Tests on real Postgres: CRUD, caps, import → export round trip is byte-identical, an invalid file names the case
+- [x] Tests on real Postgres: CRUD, caps, import → export round trip is byte-identical, an invalid file names the case
   and field.
 
 ### E3 Running a suite
@@ -121,3 +121,9 @@ intermediate messages, and anything that reflects (plan 0010).
   (`chat` default, `eval`, `reflection`, `all`) and `kind` on the resource; only `chat` is indexed (follow-up skips the
   spawn, and `search_progress` is made only for a chat, which also covers a backfill); a `reflection` is never reflected
   on. The console's badge and filter land with E6's Chats change.
+- 2026-12-04 E2: `packages/evals` (`evals/0001`, after prompts in `tenantMigrationDirs`): suites by prompt name, cases with
+  their stored `bytes`, runs that keep the resolved prompt `body` (so a draft edited mid-run changes no case), results
+  keyed `(run, case_name)` and counted into the run in the transaction that records them. `storedBytes` adds
+  `eval_cases` when the table exists (a tenant one migration behind has none). Export parses through the file schema
+  (schema key order) and sorts `args` keys, since jsonb keeps no key order; import compares cases the same way, keeps a
+  changed case's id, and checks the quota on the whole change. `yaml` was already in the catalog (`packages/config`).

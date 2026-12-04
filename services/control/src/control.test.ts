@@ -487,10 +487,10 @@ describe("migration fan-out", () => {
     // applied, and its database never had `vector`, which its own role may not create: the fan-out installs it first.
     const own = createTenantDb(await tenantUrl(behind.id));
     await own.query(
-      "drop table tool_oauth_flows, conversation_tools, integration_tools, tools, tool_servers, experience_turns, reflections, lesson_revisions, lesson_evidence, lessons, experience_settings, search_chunks, search_progress, search_settings, trace_segments, tool_executions, messages, conversations",
+      "drop table eval_results, eval_runs, eval_cases, eval_suites, eval_settings, tool_oauth_flows, conversation_tools, integration_tools, tools, tool_servers, experience_turns, reflections, lesson_revisions, lesson_evidence, lessons, experience_settings, search_chunks, search_progress, search_settings, trace_segments, tool_executions, messages, conversations",
     );
     await own.query(
-      "delete from schema_migrations where name like 'conversations/%' or name like 'search/%' or name like 'experience/%' or name like 'tools/%'",
+      "delete from schema_migrations where name like 'conversations/%' or name like 'search/%' or name like 'experience/%' or name like 'tools/%' or name like 'evals/%'",
     );
     await own.close();
     const asAdmin = createControlDb(cluster.urlFor(behind.dbName), { max: 1 });
