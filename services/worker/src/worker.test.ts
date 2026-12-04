@@ -4334,6 +4334,71 @@ describe("eval runs (run-eval, run-eval-case)", () => {
     ]);
   });
 
+  it("judges a semantic check on nine levels, keeps the distribution, and errors a case whose grader refuses", async () => {
+    const asked: JudgmentRequest[] = [];
+    /** Level 4 for an expectation about the Vikings, level 2 for any other. */
+    const grader: JudgmentProvider = {
+      id: "typesafe",
+      async judge(run) {
+        asked.push(run);
+        const expected = (run.state as { expected: string }).expected;
+        const top = expected.includes("Vikings") ? 8 : 6;
+        const probabilities = Array.from({ length: 9 }, (_, i) =>
+          i === top ? 0.9 : i === top - 1 ? 0.1 : 0,
+        );
+        return {
+          type: "answered",
+          model: "jev-test",
+          answers: {
+            correctness: { type: "score", score: top - 0.1, confidence: 0.85, probabilities },
+          },
+          usage: { inputTokens: 50, outputTokens: 5 },
+        };
+      },
+    };
+    const h = await harness({
+      runtime: scriptedModel(),
+      judgments: [grader],
+      modelKeys: async () => "key-0123456789",
+      echo: false,
+    });
+    const t = await h.tenant("acme");
+    const semantic = (
+      expected: string,
+      extra: Partial<Extract<Check, { kind: "semantic" }>> = {},
+    ): Check => ({
+      kind: "semantic",
+      expected,
+      pass: 3,
+      ...extra,
+    });
+    const { run } = await startedRun(h, t, [
+      userCase("right", "Which NFL team plays in Minnesota?", [semantic("The Minnesota Vikings")]),
+      userCase("partly", "Which NFL team plays in Green Bay?", [semantic("The Green Bay Packers")]),
+      userCase("no grader", "Hello?", [semantic("Hi", { model: "nobody/judge" })]),
+    ]);
+
+    const done = await finishedRun(t, run.id);
+    expect(done).toMatchObject({ status: "completed", passed: 1, failed: 1, errored: 1 });
+    const right = done.results.find((r) => r.caseName === "right")?.checks[0];
+    expect(right).toMatchObject({ passed: true, semantic: { level: 4, confidence: 0.85 } });
+    expect(right?.semantic?.score).toBeCloseTo(3.9);
+    expect(right?.semantic?.distribution).toHaveLength(9);
+    const partly = done.results.find((r) => r.caseName === "partly")?.checks[0];
+    expect(partly).toMatchObject({ passed: false, semantic: { level: 2 } });
+    expect(partly?.reason).toContain("below 3");
+    const refused = done.results.find((r) => r.caseName === "no grader");
+    expect(refused?.outcome).toBe("errored");
+    expect(refused?.error).toContain('no judgment provider "nobody"');
+    // The grader saw the question, the expectation and the answer, nothing else.
+    expect(asked[0]?.state).toEqual({
+      question: expect.any(String),
+      expected: expect.any(String),
+      response: expect.stringMatching(/^Answer: /),
+    });
+    expect(asked[0]?.model).toBe("typesafe/jev-latest");
+  });
+
   it("posts a case's message once and records it once, however often its task runs", async () => {
     const h = await harness({ runtime: scriptedModel(), echo: false });
     const t = await h.tenant("acme");

@@ -65,13 +65,13 @@ clearest trigger and an eval re-run is how it measures a lesson.
 
 ### E4 The semantic check
 
-- [ ] `semantic` checks run through the judgment port (`runJudgment`, as `reflection.ts` does): one `score` question with
+- [x] `semantic` checks run through the judgment port (`runJudgment`, as `reflection.ts` does): one `score` question with
   ADR 0027's nine levels in order, `state` = `{ question, expected, response }`. Store the shifted score (−4…4), the
   rounded level, `confidence` and the distribution; pass when the level ≥ `pass`.
 - [ ] `GET`/`PUT /v1/evals/settings` (`grader_model`); a check's own `model` overrides it. A run with a semantic check and
   no key for the grader's provider is refused at the api (400 `invalid_model`). A grader refusal mid-run makes the case
   `errored` with the refusal's message (scrubbed).
-- [ ] Tests with a stubbed judgment provider: level 4 passes at `pass: 3`, level 2 fails, a refusal errors the case; the
+- [x] Tests with a stubbed judgment provider: level 4 passes at `pass: 3`, level 2 fails, a refusal errors the case; the
   distribution is stored.
 
 ### E5 The api and the SDK
@@ -137,3 +137,7 @@ intermediate messages, and anything that reflects (plan 0010).
   (at most 15 minutes) while it holds its lease, the boring choice over adding Absurd's sleep to `RunContext`. A case
   deleted after the run started is left out of its total. Semantic checks are left unevaluated (the case `errored`)
   until E4.
+- 2026-12-04 E4: the semantic check is judged inside the case's `result` step (usage key
+  `eval:<run>:<case>:check:<n>`, so a retry pays once); `score − 4` is the position, rounded and clamped the level; a
+  refusal leaves the check unevaluated and the case `errored` with the refusal as its error. The settings route and the
+  api's refusal of a run without a grader key land with E5's routes.

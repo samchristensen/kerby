@@ -4,7 +4,14 @@
 // and checks the answer. Every write is a step or idempotent, so a retried case posts nothing twice and records once.
 import { setTimeout as sleep } from "node:timers/promises";
 import type { AgentMessage } from "@kerby/agent";
-import type { ChatPromptBody, CheckResult, EvalTurnOutcome } from "@kerby/contracts";
+import {
+  type ChatPromptBody,
+  type Check,
+  type CheckResult,
+  DEFAULT_JUDGMENT_MODEL,
+  type EvalTurnOutcome,
+  SEMANTIC_LEVELS,
+} from "@kerby/contracts";
 import { hintTenantWork } from "@kerby/control-plane";
 import {
   findConversation,
@@ -23,6 +30,7 @@ import {
   getCase,
   insertEvalConversationInTx,
   readEvalConversation,
+  readEvalSettings,
   readRunSpec,
   recordResult,
   skipCase,
@@ -34,6 +42,7 @@ import { renderTemplate } from "@kerby/prompts";
 import { resolveToolPatterns, setConversationTools } from "@kerby/tools";
 import type { WorkerDeps } from "../types/index.ts";
 import { caseOutcome, runCheck, type TurnObserved } from "./eval-checks.ts";
+import { runJudgment } from "./judgments.ts";
 import { readTurn } from "./turn-read.ts";
 
 /** How long a case waits for its turn before it is `errored`: longer than any turn a person would wait for. */
@@ -231,6 +240,58 @@ async function observe(
   return { text, calls, outcome };
 }
 
+/**
+ * A semantic check (ADR 0027): one `score` question on the judgment port with the nine ordered levels, −4 "states a
+ * different answer" to 4 "states the expected answer in full". The provider's score is the expected index (0…8); shifted
+ * to −4…4 it is the position, and rounded, the level that passes or not. The whole distribution is kept, so a close call
+ * shows. A refusal (no key, a bad model) cannot evaluate the check: `passed` null, and why.
+ */
+async function judgeSemantic(
+  deps: WorkerDeps,
+  ctx: TenantContext,
+  check: Extract<Check, { kind: "semantic" }>,
+  input: { question: string; response: string; grader: string; usageKey: string },
+  signal: AbortSignal,
+): Promise<CheckResult> {
+  const outcome = await runJudgment(
+    deps,
+    ctx.tenantId,
+    input.usageKey,
+    {
+      model: check.model ?? input.grader,
+      state: { question: input.question, expected: check.expected, response: input.response },
+      questions: {
+        correctness: {
+          type: "score",
+          instructions:
+            "How correctly does `response` answer `question`, compared with `expected`, the answer a person expects? Judge whether it states the same answer, not its wording, length or style; extra correct detail is fine.",
+          criteria: [...SEMANTIC_LEVELS],
+        },
+      },
+    },
+    signal,
+  );
+  if (outcome.type === "refused") {
+    return { check, passed: null, reason: `the grader refused: ${outcome.error}` };
+  }
+  const answer = outcome.answers.correctness;
+  if (answer?.type !== "score") {
+    return { check, passed: null, reason: "the grader did not answer the score question" };
+  }
+  const score = answer.score - 4;
+  const level = Math.max(-4, Math.min(4, Math.round(score)));
+  const semantic = {
+    score,
+    level,
+    confidence: answer.confidence,
+    distribution: answer.probabilities,
+  };
+  const name = SEMANTIC_LEVELS[level + 4] ?? String(level);
+  return level >= check.pass
+    ? { check, passed: true, reason: `level ${name} (passes at ${check.pass})`, semantic }
+    : { check, passed: false, reason: `level ${name}, below ${check.pass}`, semantic };
+}
+
 /** The `run-eval-case` task body: run one case of a run as a real turn and record its result once. */
 export async function runEvalCase(
   deps: WorkerDeps,
@@ -289,8 +350,33 @@ export async function runEvalCase(
   }
   const result = await run.step("result", async () => {
     const observed = await observe(deps, ctx, conversation.id, seq, outcome);
-    const checks: CheckResult[] = snapshot.checks.map((check) => runCheck(check, observed));
+    const question = snapshot.input.messages.at(-1)?.text ?? "";
+    const semantic = snapshot.checks.some((check) => check.kind === "semantic");
+    const grader = semantic
+      ? (await readEvalSettings(ctx.db, DEFAULT_JUDGMENT_MODEL)).graderModel
+      : DEFAULT_JUDGMENT_MODEL;
+    const checks: CheckResult[] = [];
+    for (const [index, check] of snapshot.checks.entries()) {
+      checks.push(
+        check.kind === "semantic"
+          ? await judgeSemantic(
+              deps,
+              ctx,
+              check,
+              {
+                question,
+                response: observed.text,
+                grader,
+                usageKey: `eval:${runId}:${caseId}:check:${index}`,
+              },
+              run.signal,
+            )
+          : runCheck(check, observed),
+      );
+    }
     const verdict = caseOutcome(checks);
+    // An errored case says why: the first check that could not be evaluated.
+    const unevaluated = checks.find((check) => check.passed === null);
     await recordResult(ctx.db, {
       runId,
       caseId,
@@ -299,7 +385,7 @@ export async function runEvalCase(
       seq,
       outcome: verdict,
       checks,
-      error: null,
+      error: unevaluated?.reason ?? null,
     });
     return verdict;
   });

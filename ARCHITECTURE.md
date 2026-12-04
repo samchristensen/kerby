@@ -326,7 +326,9 @@ flowchart LR
   conversation from that body, snapshots the case into `eval_conversations`, seeds the earlier messages, posts the user
   message (the turn runs on `turns`, through the same `runTurn`), polls for the turn's outcome and records the checks'
   result once; the result that completes the count completes the run. In an eval turn a call a fixture matches gets the
-  fixture and runs nothing, and a `write` tool with no fixture answers an error. A `regex` check runs on RE2 (`re2js`).
+  fixture and runs nothing, and a `write` tool with no fixture answers an error. A `regex` check runs on RE2 (`re2js`);
+  a `semantic` check is one nine-level `score` judgment (the grader is `eval_settings.grader_model` or the check's own),
+  stored with its position, level, confidence and distribution.
 
 Source of truth for a conversation is the tenant's index plus S3, never Absurd checkpoints: Absurd's retention
 cleanup may delete those. Checkpoint values stay small JSON (references, not bodies).
