@@ -147,7 +147,7 @@ async function replay(
           isError: true,
         };
       }
-      return tools.execute(call, signal);
+      return tools.execute(call, signal, `${run.taskId}:${usagePrefix}:${call.id}`);
     },
     readBlob: async (blobId) => (await deps.blobs.get(ctx, blobId)).body,
     signal: run.signal,

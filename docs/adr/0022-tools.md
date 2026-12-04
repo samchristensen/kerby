@@ -87,10 +87,13 @@ session id); servers on 2025-11-25 and older still expect a session.
 - **A turn's tools** are the conversation's tools that are enabled, not removed and available now, at most 64 (past that
   the turn ends `turn.failed` with reason `too_many_tools`, and `last_error`). The worker calls a remote tool inside its `tool:<callId>` step, after the guardrails
   ([ADR 0016](0016-guardrails.md)): through `createEgressFetch`, `TOOL_CALL_TIMEOUT_MS` (60 s) per call, one MCP session
-  per server per run opened on first use, the call id in `_meta` (`kerby/callId`) for servers that deduplicate, and no
+  per server per run opened on first use, the call id in `_meta` (`kerby/callId`) and the idempotency key
+  `<taskId>:<callId>` (`kerby/idempotencyKey`) for servers that deduplicate, and no
   client capabilities (no sampling, roots or elicitation: a server cannot spend the tenant's model key or ask a person
   anything). Text and `structuredContent` (as JSON text) reach the model; other content becomes a note naming its kind; a
-  result is cut at 256 KiB with a note (a response is read up to 4 MiB), an error result at 16 KiB. An egress refusal, a
+  result is cut at 256 KiB with a note (a response is read up to 4 MiB), an error result at 16 KiB. The step writes the
+  result to S3 (kind `tool-result`, keyed by the call id's hash) and checkpoints only its blob id, so the checkpoint stays
+  small; the tool message the model's answer records is still the conversation's copy. An egress refusal, a
   timeout, an HTTP or MCP error is an error result the model reads, not a turn retry; on a `write` tool a failure after
   the server took the request (a timeout, a broken connection or stream, a malformed answer, HTTP 502/503/504) says the
   call may have taken effect. Kerby never follows a redirect from a tenant's MCP server (a credential in a custom header

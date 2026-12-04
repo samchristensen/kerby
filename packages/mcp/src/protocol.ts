@@ -10,6 +10,11 @@ export const META_CLIENT_INFO = "io.modelcontextprotocol/clientInfo";
 export const META_CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities";
 /** Where a tool call carries Kerby's call id, for servers that deduplicate retried calls (ADR 0022). */
 export const MCP_CALL_ID_META_KEY = "kerby/callId";
+/**
+ * Where a tool call carries its idempotency key, `<taskId>:<callId>`: the same key reaches the server from every
+ * attempt of one turn, and a different key from another turn that happens to reuse a provider's call id (ADR 0022).
+ */
+export const MCP_IDEMPOTENCY_KEY_META_KEY = "kerby/idempotencyKey";
 
 /** JSON-RPC codes a 2026-07-28 server answers with; one of them means "modern server, do not fall back". */
 export const HEADER_MISMATCH = -32020;

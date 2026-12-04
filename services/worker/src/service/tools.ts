@@ -36,8 +36,12 @@ export interface TurnTools {
    * be read throws here, so the retried turn does not take the call for one that began and report a write as interrupted.
    */
   prepare(name: string, signal: AbortSignal): Promise<void>;
-  /** Runs a call. A failure of the tool or its server is an error result; only a lost run (`signal`) throws. */
-  execute(call: ToolCall, signal: AbortSignal): Promise<ToolResult>;
+  /**
+   * Runs a call. A failure of the tool or its server is an error result; only a lost run (`signal`) throws. The
+   * idempotency key is `<taskId>:<callId>` (with the probe's variant when one turn replays twice), so a server that
+   * deduplicates drops the repeat a stalled worker's retry would otherwise send (ADR 0022).
+   */
+  execute(call: ToolCall, signal: AbortSignal, idempotencyKey: string): Promise<ToolResult>;
   /** `text` without any tool credential this run opened. */
   scrub(text: string): string;
   /** Ends the run's MCP sessions. Never throws. */
@@ -163,6 +167,7 @@ function runnable(
     tool: OfferedTool,
     call: ToolCall,
     signal: AbortSignal,
+    idempotencyKey: string,
   ): Promise<ToolResult> {
     const input = call.input;
     if (typeof input !== "object" || input === null || Array.isArray(input))
@@ -177,6 +182,7 @@ function runnable(
       try {
         const outcome = await opened.session.callTool(tool.tool, input as Record<string, unknown>, {
           callId: call.id,
+          idempotencyKey,
           signal: AbortSignal.any([signal, AbortSignal.timeout(deps.settings.toolCallTimeoutMs)]),
           inputSchema: tool.definition.inputSchema,
         });
@@ -216,11 +222,11 @@ function runnable(
       const tool = byName.get(name);
       if (tool && tool.server.kind !== "builtin") await sessionFor(tool.server, signal);
     },
-    async execute(call, signal) {
+    async execute(call, signal, idempotencyKey) {
       const tool = byName.get(call.name);
       if (!tool) return errorResult(`unknown tool "${call.name}"`);
       if (tool.server.kind === "builtin") return runBuiltin(tool.tool, call, signal, judge);
-      return callRemote(tool, call, signal);
+      return callRemote(tool, call, signal, idempotencyKey);
     },
     async close() {
       const open = [...sessions.values()];

@@ -25,6 +25,7 @@ import type { WorkerDeps } from "../types/index.ts";
 import { experienceForTurn, userText } from "./experience.ts";
 import { enqueueAfterTurn } from "./follow-up.ts";
 import { checkUserMessage, guardToolCall } from "./guardrails.ts";
+import { loadToolResult, storeToolResult } from "./tool-results.ts";
 import { interruptedResult, turnTools } from "./tools.ts";
 import { TraceRecorder, traceOf } from "./trace.ts";
 
@@ -303,22 +304,30 @@ export async function runTurn(
       history: history.messages.map((s) => s.message),
       tools: tools.specs,
       // The only way a tool runs: an Absurd step keyed by the call id, so a retried turn gets the stored result and
-      // does not repeat a side effect. `recordToolExecution` counts real runs inside the step: a second one means an
-      // earlier attempt began this call and never stored its result, so a write tool is reported, not run again.
-      executeTool: (call, signal): Promise<ToolResult> =>
-        run.step(`tool:${call.id}`, async () => {
+      // does not repeat a side effect. The step checkpoints a reference to the result in S3, never its content
+      // (Plan 0001 M7); `recordToolExecution` counts real runs inside the step: a second one means an earlier attempt
+      // began this call and never stored its result, so a write tool is reported, not run again.
+      executeTool: async (call, signal): Promise<ToolResult> => {
+        const stored = await run.step(`tool:${call.id}`, async () => {
           // A guardrail that stops the call answers in the tool's place: the model reads why, and the tool never runs.
           const stopped = await guardToolCall(deps, ctx.tenantId, conversation, call, signal);
-          if (stopped) return stopped;
+          if (stopped) {
+            return storeToolResult(deps.blobs, ctx, conversationId, call.id, stopped);
+          }
           await tools.prepare(call.name, signal);
           const runs = await recordToolExecution(ctx.db, {
             conversationId,
             callId: call.id,
             name: call.name,
           });
-          if (runs > 1 && !tools.repeatable(call.name)) return interruptedResult(call.name);
-          return tools.execute(call, signal);
-        }),
+          const result =
+            runs > 1 && !tools.repeatable(call.name)
+              ? interruptedResult(call.name)
+              : await tools.execute(call, signal, `${run.taskId}:${call.id}`);
+          return storeToolResult(deps.blobs, ctx, conversationId, call.id, result);
+        });
+        return loadToolResult(deps.blobs, ctx, stored);
+      },
       readBlob: async (blobId) => (await deps.blobs.get(ctx, blobId)).body,
       signal: run.signal,
     };

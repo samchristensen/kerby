@@ -230,7 +230,11 @@ describe("a 2026-07-28 server", () => {
     const server = await fixture({ mode: "stateless", tools: [{ name: "echo" }] });
     const client = session(server.url);
     await client.listTools(signal());
-    await client.callTool("echo", {}, { callId: "c1", signal: signal() });
+    await client.callTool(
+      "echo",
+      {},
+      { callId: "c1", idempotencyKey: "task-1:call-1", signal: signal() },
+    );
     await client.close();
     expect(server.requests.map((request) => [request.httpMethod, request.method])).toEqual([
       ["POST", "tools/list"],
@@ -246,7 +250,10 @@ describe("a 2026-07-28 server", () => {
       });
     }
     expect(server.requests[1]?.headers["mcp-name"]).toBe("echo");
-    expect(server.calls[0]?.meta).toMatchObject({ "kerby/callId": "c1" });
+    expect(server.calls[0]?.meta).toMatchObject({
+      "kerby/callId": "c1",
+      "kerby/idempotencyKey": "task-1:call-1",
+    });
   });
 
   it("mirrors x-mcp-header arguments into headers and drops tools whose annotations are invalid", async () => {

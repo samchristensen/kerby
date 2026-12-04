@@ -8,6 +8,7 @@ import {
   isRecord,
   LEGACY_VERSIONS,
   MCP_CALL_ID_META_KEY,
+  MCP_IDEMPOTENCY_KEY_META_KEY,
   META_CLIENT_CAPABILITIES,
   META_CLIENT_INFO,
   META_PROTOCOL_VERSION,
@@ -85,14 +86,20 @@ export interface McpSession {
     limits?: { maxTools: number; maxBytes: number },
   ): Promise<McpToolListing[]>;
   /**
-   * Calls a tool; `callId` goes in `params._meta["kerby/callId"]` for servers that deduplicate. `inputSchema` (the
-   * definition the model saw) lets a 2026-07-28 server's `x-mcp-header` arguments be mirrored into `Mcp-Param-*`
-   * headers. A tool that ran and failed is `isError: true`, not a throw.
+   * Calls a tool; `callId` goes in `params._meta["kerby/callId"]` and `idempotencyKey` in
+   * `params._meta["kerby/idempotencyKey"]` for servers that deduplicate. `inputSchema` (the definition the model saw)
+   * lets a 2026-07-28 server's `x-mcp-header` arguments be mirrored into `Mcp-Param-*` headers. A tool that ran and
+   * failed is `isError: true`, not a throw.
    */
   callTool(
     name: string,
     args: Record<string, unknown>,
-    options: { callId: string; signal: AbortSignal; inputSchema?: Record<string, unknown> },
+    options: {
+      callId: string;
+      idempotencyKey?: string;
+      signal: AbortSignal;
+      inputSchema?: Record<string, unknown>;
+    },
   ): Promise<McpCallOutcome>;
   /** Ends a handshake session (HTTP DELETE); nothing to do for a stateless server. Never throws. */
   close(): Promise<void>;
@@ -706,12 +713,21 @@ export function openMcpSession(options: {
       );
     },
 
-    async callTool(name, args, { callId, signal, inputSchema }) {
+    async callTool(name, args, { callId, idempotencyKey, signal, inputSchema }) {
       const headerParams = inputSchema ? mcpHeaderParams(inputSchema) : undefined;
       const result = await rpc(
         {
           method: "tools/call",
-          params: { name, arguments: args, _meta: { [MCP_CALL_ID_META_KEY]: callId } },
+          params: {
+            name,
+            arguments: args,
+            _meta: {
+              [MCP_CALL_ID_META_KEY]: callId,
+              ...(idempotencyKey === undefined
+                ? {}
+                : { [MCP_IDEMPOTENCY_KEY_META_KEY]: idempotencyKey }),
+            },
+          },
           name,
           paramHeaders:
             headerParams && "params" in headerParams

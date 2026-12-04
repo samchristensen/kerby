@@ -816,8 +816,55 @@ describe("a turn's tools", () => {
       expect(fixture.calls).toEqual([
         expect.objectContaining({ name: "search", arguments: { q: "ada" }, callId: "call-1" }),
       ]);
+      // The idempotency key names the turn and the call, so a retried attempt's repeat is the server's to drop.
+      const { rows: tasks } = await t.ctx.db.query<{ task_id: string }>(
+        "select task_id from absurd.t_turns where task_name = 'run-turn'",
+      );
+      expect(fixture.calls[0]?.meta).toMatchObject({
+        "kerby/idempotencyKey": `${tasks[0]?.task_id}:call-1`,
+      });
     },
   );
+
+  it("checkpoints a reference to a tool result in S3, never the result itself", async () => {
+    const h = await harness();
+    const t = await h.tenant("acme");
+    const conversation = await h.conversation(t, ["kerby/echo"]);
+    const text = "z".repeat(20_000);
+    await h.post(t, conversation.id, `echo ${text}`);
+    const all = await h.settled(t, conversation.id, 4);
+
+    // The model read the whole result and the tool message records it, as before.
+    expect(textOf(all[2])).toBe(text);
+    const { rows } = await t.ctx.db.query<{ checkpoint_name: string; state: unknown }>(
+      "select checkpoint_name, state from absurd.c_turns where checkpoint_name like 'tool:%'",
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.checkpoint_name).toMatch(/^tool:/);
+    // The checkpoint is a reference: small, and none of the result's text.
+    expect(rows[0]?.state).toEqual({ blobId: expect.any(String) });
+    expect(JSON.stringify(rows[0]?.state)).not.toContain(text);
+    const checkpoint = rows[0];
+    if (!checkpoint) throw new Error("the tool step checkpoint is missing");
+    const blobId = (checkpoint.state as { blobId: string }).blobId;
+    const stored = await t.ctx.db.query<{
+      kind: string;
+      size: string;
+      conversation_id: string | null;
+      object_key: string;
+    }>("select kind, size, conversation_id, object_key from blobs where id = $1", [blobId]);
+    expect(stored.rows[0]).toMatchObject({
+      kind: "tool-result",
+      conversation_id: conversation.id,
+    });
+    expect(Number(stored.rows[0]?.size)).toBeGreaterThan(text.length);
+    expect(stored.rows[0]?.object_key).toContain(`conversations/${conversation.id}/tool-results/`);
+    const body = await h.blobs.get(t.ctx, blobId);
+    expect(JSON.parse(new TextDecoder().decode(body.body))).toEqual({
+      content: [{ type: "text", text }],
+      isError: false,
+    });
+  });
 
   it("offers only the named tools that are enabled and listed, each as an admin approved it", async () => {
     const into = seen();

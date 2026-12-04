@@ -217,9 +217,12 @@ flowchart LR
    Alongside it the supervisor records the run's complete events in the trace ([ADR 0018](docs/adr/0018-trace.md)); resume
    never reads it (see **Trace** below).
 5. **Tools run once.** `AgentRun.executeTool` is an Absurd step keyed by conversation and tool-call id: a retry gets the
-   stored result instead of repeating a side effect. A step that finds the call already began in an earlier attempt
-   (`tool_executions` counts runs) runs it again only for a `read` tool; a `write` tool answers that it was interrupted
-   and may or may not have taken effect (ADR 0022).
+   stored result instead of repeating a side effect. The step checkpoints a reference to the result, whose bytes (already
+   cut at 256 KiB) are an object under `conversations/<id>/tool-results/`, so a large result never bloats the checkpoint.
+   A step that finds the call already began in an earlier attempt (`tool_executions` counts runs) runs it again only for
+   a `read` tool; a `write` tool answers that it was interrupted and may or may not have taken effect. A remote call
+   carries `<taskId>:<callId>` in `_meta` as its idempotency key, so a server that deduplicates drops the repeat when a
+   stalled worker and the one that took its lease overlap (ADR 0022).
 6. **Retry** is a rerun of step 2 onward. The conversation resumes after its last persisted message.
 
 - **One turn at a time per conversation.** Posting a message while a turn is queued or running is a 409; the check and the
@@ -308,8 +311,8 @@ flowchart LR
   one and posting to one need the caller's integration to hold every tool it names (403 `tool_not_granted`). A turn
   offers the named tools that are enabled and available (at most 64, else `last_error`), as `<server>__<tool>` with the
   pinned definition; a remote call runs in its tool step after the guardrails, one MCP session per server per run,
-  `TOOL_CALL_TIMEOUT_MS` (60 s) each, the call id in `_meta`, text passed and cut at 256 KiB, and any failure is an error
-  result the model reads, never a turn retry. `GET /v1/tools` lists what the caller may name. `make tools-e2e` is the
+  `TOOL_CALL_TIMEOUT_MS` (60 s) each, the call id and the idempotency key `<taskId>:<callId>` in `_meta`, text passed
+  and cut at 256 KiB, and any failure is an error result the model reads, never a turn retry. `GET /v1/tools` lists what the caller may name. `make tools-e2e` is the
   proof on the real stack. OAuth: the api runs discovery, client registration (Kerby's Client ID Metadata Document on
   the console, or dynamic registration), PKCE and the code exchange through the egress guard, keeping the pending flow in
   `tool_oauth_flows` for 10 minutes; the console's callback page finishes it; the tokens are sealed like any credential,
