@@ -110,3 +110,8 @@ Tick M2 to M6 in plan 0001, move nothing, and stop. M7 onward needs product deci
   session ... ends with the session or the tenant" (an expired session answered 200 once) and `packages/durable`
   "heartbeats for the whole run" (claimed twice once). Neither code path changed in plans 0009 or 0010. Same for
   `services/console` "counts live keys and subscriptions per integration ..." (failed once at line 351, during R2).
+- 2026-12-04 Plan 0010 R6 (proof on a real stack) is blocked for the same reason as 0009 E7: no real chat, judgment or
+  embedding key in this environment. R1–R5 ran on faux providers in tests and on the fake model on the Compose stack,
+  where the reflector echoes and proposes nothing, so the curator's rounds have only been seen in tests and in a page
+  render. To finish: a fresh project with `KERBY_FAKE_MODEL=0`, real keys, `approval = auto`, and R6's script; R0's
+  similarity floor can be measured on the same stack.

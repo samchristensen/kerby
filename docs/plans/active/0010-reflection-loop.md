@@ -184,3 +184,5 @@ retiring probe replay and ablation (they stay until evals have measured enough t
   reasoning, the floor, per-prompt rates). Observed in a browser on the Compose stack: the chat turn's markers, the
   reflection page, a suite run started from the case file, a refinement accepted there (timeline diff, then the re-run's
   `failed → failed`), settings saved, the effect view's cost and sampling.
+- 2026-12-04 R6 blocked: no real model keys here (plan 0002, Blocked). Everything before it is done and observed as far
+  as the fake model allows.
