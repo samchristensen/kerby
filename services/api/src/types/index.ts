@@ -99,6 +99,11 @@ export class NotFoundError extends Error {
   override name = "NotFoundError";
 }
 
+/** A message posted to an eval case's or a reflection's conversation, which take none (ADR 0027, 0028). */
+export class NotAChatError extends Error {
+  override name = "NotAChatError";
+}
+
 /** A worker could not build the experience preview in time, or its result was malformed (Plan 0008 E4). */
 export class ExperiencePreviewUnavailableError extends Error {
   override name = "ExperiencePreviewUnavailableError";

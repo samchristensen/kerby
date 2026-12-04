@@ -74,10 +74,11 @@ import {
   type Principal,
 } from "../types/index.ts";
 
-/** A worker's answer to `reflect-conversation`: written by Kerby's own handler, still checked before its fields are read. */
+/** A worker's answer to `reflect-turn`: written by Kerby's own handler, still checked before its fields are read. */
 const ReflectionResultSchema = z.object({
   outcome: z.enum(["recorded", "declined", "nothing_proposed", "failed", "error"]),
   lessonId: z.uuid().nullable(),
+  reflectionConversationId: z.uuid().nullable(),
 });
 
 /** A worker's answer to `preview-experience`: the formatted block, its lines, and the settings it was built under. */
@@ -148,6 +149,7 @@ type ReflectionView =
       status: "completed";
       outcome: "recorded" | "declined" | "nothing_proposed" | "failed" | "error";
       lessonId: string | null;
+      reflectionConversationId: string | null;
     })
   | (ReflectionIdentity & { status: "failed"; error: string });
 
@@ -526,7 +528,7 @@ export async function reflectOnTurn(
   const { taskId } = await ctx.db.transaction((tx) =>
     spawnInTx(
       tx,
-      "reflect-conversation",
+      "reflect-turn",
       { conversationId: body.conversationId, seq: body.seq },
       { idempotencyKey: `reflect:${body.conversationId}:${body.seq}` },
     ),
@@ -753,7 +755,7 @@ export async function getReflection(
   principal: Principal,
   id: string,
 ): Promise<ReflectionView> {
-  const task = await readTask(ctx.db, "reflect-conversation", id);
+  const task = await readTask(ctx.db, "reflect-turn", id);
   if (!task) throw new NotFoundError("reflection not found");
   const params = ReflectRequestSchema.safeParse(task.params);
   if (!params.success) {
@@ -789,6 +791,7 @@ export async function getReflection(
         status: "completed",
         outcome: result.data.outcome,
         lessonId: result.data.lessonId,
+        reflectionConversationId: result.data.reflectionConversationId,
       };
     }
     case "failed":

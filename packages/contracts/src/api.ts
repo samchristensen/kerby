@@ -58,6 +58,11 @@ export const ConversationSchema = z.object({
   /** The integration that started it (ADR 0020); null when a person started it in the console. */
   integrationId: z.uuid().nullable(),
   kind: ConversationKindSchema.default("chat"),
+  /** A reflection's source turn (ADR 0028): the conversation and its user message; null for any other kind. */
+  reflects: z
+    .object({ conversationId: z.uuid(), seq: z.number().int().positive() })
+    .nullable()
+    .default(null),
   model: z.string(),
   /** The reasoning level its turns run at (ADR 0027); null for the provider's default. */
   reasoning: ReasoningLevelSchema.nullable().default(null),
@@ -80,6 +85,7 @@ export type Conversation = z.infer<typeof ConversationSchema>;
 const ConversationSummarySchema = ConversationSchema.omit({
   system: true,
   reasoning: true,
+  reflects: true,
   guardrails: true,
   tools: true,
 }).extend({

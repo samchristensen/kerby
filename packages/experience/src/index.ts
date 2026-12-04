@@ -19,14 +19,8 @@ export {
   type LintProblemCode,
   lintLesson,
 } from "./lint.ts";
-/** @public The curator's prompt and reply parser for a reflection task (Plan 0008 E2). */
-export {
-  CURATOR_SYSTEM_PROMPT,
-  type CuratorEntry,
-  CuratorReplyError,
-  MAX_EVIDENCE_TEXT,
-  parseCuratorReply,
-} from "./prompt.ts";
+/** @public The reflection loop's agents' instructions, from markdown in git (ADR 0028). */
+export { REFLECTOR_PROMPT } from "./prompts.ts";
 /** @public Scoped retrieval and formatting for turn injection and console preview (Plan 0008 E3–E4). */
 export {
   EXPERIENCE_BLOCK_FOOTER,
@@ -53,6 +47,7 @@ export {
   findNearestLiveLessonTo,
   getLesson,
   getReflection,
+  getReflectionDecision,
   type LessonAtRevision,
   type LessonCounts,
   type LessonsPage,
@@ -62,18 +57,28 @@ export {
   listLessonEvents,
   listLessons,
   listLessonsPage,
+  listReflectionOverrides,
+  listToolProposals,
+  type ReflectionClass,
+  type ReflectionDecisionRecord,
+  type ReflectionOverride,
   readExperienceEffect,
   readExperienceSettings,
   readLessonRevisions,
+  readReflectionOverride,
   readTurnExperience,
   recordLessonUses,
   recordReflection,
+  recordReflectionDecision,
+  recordToolProposal,
   recordTurnExperience,
   refineLesson,
   rejectLesson,
   rejectRevision,
   retireLesson,
   setLessonEmbedding,
+  setReflectionOverride,
+  type ToolProposalRecord,
   type TurnExperienceInput,
   type UpdateExperienceSettingsInput,
   type UpdateLessonInput,
@@ -114,7 +119,6 @@ export {
   MAX_CUE_TEXT,
   MAX_LESSON_TEXT,
   MAX_LESSONS,
-  MAX_REFLECTIONS_PER_TURN,
   PROBE_VERDICTS,
   type ProbeVerdict,
   REASONING_LEVELS,
@@ -122,6 +126,7 @@ export {
   type ReasoningLevel,
   type ReflectionOutcome,
   type ReflectionRecord,
+  reflectionDraw,
   STALE_LESSON_DAYS,
   scopesForConversation,
 } from "./types.ts";

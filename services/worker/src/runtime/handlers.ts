@@ -6,7 +6,7 @@ import { runEmbedLesson, runExperiencePreview } from "../service/experience.ts";
 import { runIndexBackfill, runIndexConversation, runSearchTask } from "../service/indexing.ts";
 import { runJudgmentTask } from "../service/judgments.ts";
 import { runAblateLesson, runProbeLesson } from "../service/probe.ts";
-import { runReflection } from "../service/reflection.ts";
+import { runReflectTurn } from "../service/reflect.ts";
 import type { WorkerQueue } from "../service/scheduler.ts";
 import { syncToolServer } from "../service/tool-sync.ts";
 import { runTurn } from "../service/turn.ts";
@@ -32,8 +32,8 @@ export function createHandlers(
       withTenant(ctx.tenantId, () => runEmbedLesson(deps, ctx, params, run)),
     "sync-tool-server": (params, run) =>
       withTenant(ctx.tenantId, () => syncToolServer(deps, ctx, params, run)),
-    "reflect-conversation": (params, run) =>
-      withTenant(ctx.tenantId, () => runReflection(deps, ctx, params, run)),
+    "reflect-turn": (params, run) =>
+      withTenant(ctx.tenantId, () => runReflectTurn(deps, ctx, params, run)),
     "probe-lesson": (params, run) =>
       withTenant(ctx.tenantId, () => runProbeLesson(deps, ctx, params, run)),
     "ablate-lesson": (params, run) =>

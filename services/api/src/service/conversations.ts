@@ -33,7 +33,7 @@ import type { TenantContext } from "@kerby/db";
 import { announceEvents, notifyDispatchers } from "@kerby/events";
 import { errorFields, log } from "@kerby/observability";
 import { listConversationTools, setConversationTools, toolPatterns } from "@kerby/tools";
-import { type ApiDeps, NotFoundError, type Principal } from "../types/index.ts";
+import { type ApiDeps, NotAChatError, NotFoundError, type Principal } from "../types/index.ts";
 import { assertJudgmentModel, InvalidModelError } from "./models.ts";
 import { renderChatPrompt } from "./prompts.ts";
 import { assertHolds, conversationToolRefs, holdsEveryTool } from "./tools.ts";
@@ -44,6 +44,7 @@ function conversationResource(
     externalUserId: string | null;
     integrationId: string | null;
     kind: Conversation["kind"];
+    reflects: Conversation["reflects"];
     model: string;
     reasoning: Conversation["reasoning"];
     system: string;
@@ -60,6 +61,7 @@ function conversationResource(
     externalUserId: record.externalUserId,
     integrationId: record.integrationId,
     kind: record.kind,
+    reflects: record.reflects,
     model: record.model,
     reasoning: record.reasoning,
     system: record.system,
@@ -175,8 +177,13 @@ export async function postMessage(
   request: PostMessageRequest,
   storageBytes: number,
 ): Promise<PostMessageResponse> {
-  if (!(await findConversation(ctx.db, conversationId, principal.visibility)))
-    throw new NotFoundError("conversation not found");
+  const conversation = await findConversation(ctx.db, conversationId, principal.visibility);
+  if (!conversation) throw new NotFoundError("conversation not found");
+  // An eval case's or a reflection's conversation is Kerby's own record of a run: nobody adds to it (ADR 0027, 0028).
+  if (conversation.kind !== "chat")
+    throw new NotAChatError(
+      `this is ${conversation.kind === "eval" ? "an eval case's" : "a reflection's"} conversation: it takes no new messages`,
+    );
   if (!holdsEveryTool(principal))
     await assertHolds(ctx.db, principal, await listConversationTools(ctx.db, conversationId));
   let seq: number;

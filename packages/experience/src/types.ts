@@ -11,8 +11,6 @@ export const MAX_CUE_TEXT = 500;
 export const EXPERIENCE_BUDGET_CHARS = 1_200;
 /** @public Cosine similarity threshold above which a cue is flagged as already known (Plan 0008 E3). */
 export const ALREADY_KNOWN_SIMILARITY = 0.92;
-/** @public Reflections one finished turn may spawn in the background: the curator writes at most one entry (Plan 0008 E5). */
-export const MAX_REFLECTIONS_PER_TURN = 1;
 /** @public A live lesson with no application for this many days is stale in the effect view (Plan 0008 E5). */
 export const STALE_LESSON_DAYS = 30;
 /** @public The window injection characters are measured over (Plan 0008 E5). */
@@ -253,4 +251,14 @@ export function vectorLiteral(vector: readonly number[]): string {
     }
   }
   return `[${vector.join(",")}]`;
+}
+
+/**
+ * @public The sampling draw for a turn (ADR 0028), in [0, 1): the first 48 bits of `sha256(conversationId:seq)`. The same
+ * turn always draws the same number, so a retried turn decides the same way; a turn is sampled when its draw is below
+ * its class's rate.
+ */
+export function reflectionDraw(conversationId: string, seq: number): number {
+  const digest = createHash("sha256").update(`${conversationId}:${seq}`).digest();
+  return digest.readUIntBE(0, 6) / 2 ** 48;
 }

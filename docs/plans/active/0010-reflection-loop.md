@@ -55,21 +55,21 @@ depend on it and can start at once.
 
 ### R2 Sampling and the reflector
 
-- [ ] `enqueueAfterTurn` classifies every finished `chat`/`eval` turn (`failed_check`, `signal`, `passed`), applies the
+- [x] `enqueueAfterTurn` classifies every finished `chat`/`eval` turn (`failed_check`, `signal`, `passed`), applies the
   rate (override by prompt, else the tenant's), draws deterministically from `hash(conversationId:seq)`, writes
   `reflection_decisions`, and spawns `reflect-turn` when sampled. Failed and refused turns are classified too (today only
   completed turns reach follow-up work). An eval case's result reaches the classification (the case task records it
   before the decision, or the decision waits for it; the implementer's call, in the Log).
-- [ ] `reflect-turn` replaces `reflect-conversation` (clean cutover, the api's `POST /v1/experience/reflect` and the
+- [x] `reflect-turn` replaces `reflect-conversation` (clean cutover, the api's `POST /v1/experience/reflect` and the
   console's button spawn it): create the `kind = 'reflection'` conversation, write the source-turn message (transcript,
   trace, tool errors, guardrail blocks, outcome, and for an eval the checks with expected/actual/semantic level), and run
   it through `runTurn` with the reflector's model and reasoning, no tenant tools, no injection, no follow-up.
-- [ ] `packages/experience/src/prompts/reflector.md`: the reflector's prompt (state the mistake in your own words, why it
+- [x] `packages/experience/src/prompts/reflector.md`: the reflector's prompt (state the mistake in your own words, why it
   happened, what would have prevented it; propose a lesson or a tool, or finish with nothing; answer the questions you
   are asked).
-- [ ] Built-ins `kerby/propose_lesson` and `kerby/propose_tool`, offered only in reflection conversations;
+- [x] Built-ins `kerby/propose_lesson` and `kerby/propose_tool`, offered only in reflection conversations;
   `propose_tool` writes `tool_proposals`.
-- [ ] Tests (faux provider): a failed eval case and a refused turn are sampled at rate 1 and a passed turn at rate 0; the
+- [x] Tests (faux provider): a failed eval case and a refused turn are sampled at rate 1 and a passed turn at rate 0; the
   draw is stable across retries; a reflection conversation is never classified; the reflection's transcript is readable
   through the conversations API.
 
@@ -141,3 +141,13 @@ retiring probe replay and ablation (they stay until evals have measured enough t
   the old one-shot `reflect-conversation` still runs only where injection is on (as `enabled` did), records `failed`
   for a full library, and refines (pending under `human`) instead of superseding. `EXPERIENCE_APPROVAL` (control) sets a
   new tenant's approval; Compose sets `auto`.
+- 2026-12-04 R2 done. A chat turn is classified in `runTurn`'s `finish`, on every outcome (a blocked user message is
+  `passed`: not the agent's mistake); an eval case's turn is classified by its case task right after `recordResult`, so
+  the checks decide (`failed_check` for a case that did not pass), and `runTurn` leaves eval turns alone. Tool trouble is
+  read from the stored tool messages (a harness answers a call to a tool it was not offered itself, without
+  `executeTool`), with an earlier attempt's counted on retry. The draw is the first 48 bits of `sha256(conversationId:seq)`;
+  reflection off is rate 0, still recorded. `reflect-turn` makes the reflection conversation and its first message in
+  one step and runs `runTurn` inline in the reflect task (the `reflect` lane), so a reflection never takes a turn slot.
+  Until R3, `propose_lesson` checks its input and answers `not recorded: the curator is not connected yet`. A post to an
+  eval or reflection conversation is a 409 `not_a_chat`. Observed on the Compose stack: a failed tool call sampled as
+  `signal`, its reflection readable at `/v1/conversations/:id`, a post to it refused.

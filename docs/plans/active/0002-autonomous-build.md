@@ -108,4 +108,5 @@ Tick M2 to M6 in plan 0001, move nothing, and stop. M7 onward needs product deci
   make up`, put both keys, and follow E7.
 - 2026-12-04 Also flaky under a full `make test` only (each passes alone, repeatedly): `services/api` "accepts a console
   session ... ends with the session or the tenant" (an expired session answered 200 once) and `packages/durable`
-  "heartbeats for the whole run" (claimed twice once). Neither code path changed in plans 0009 or 0010.
+  "heartbeats for the whole run" (claimed twice once). Neither code path changed in plans 0009 or 0010. Same for
+  `services/console` "counts live keys and subscriptions per integration ..." (failed once at line 351, during R2).

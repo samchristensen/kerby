@@ -42,6 +42,7 @@ import { renderTemplate } from "@kerby/prompts";
 import { resolveToolPatterns, setConversationTools } from "@kerby/tools";
 import type { WorkerDeps } from "../types/index.ts";
 import { caseOutcome, runCheck, type TurnObserved } from "./eval-checks.ts";
+import { classify, decideReflection } from "./follow-up.ts";
 import { runJudgment } from "./judgments.ts";
 import { readTurn } from "./turn-read.ts";
 
@@ -388,6 +389,20 @@ export async function runEvalCase(
       error: unevaluated?.reason ?? null,
     });
     return verdict;
+  });
+  // Now that its checks are known, the case's turn is classified for reflection (ADR 0028): a failed or errored case is
+  // the clearest reason to reflect. Recorded once; a retry decides the same way.
+  const turn = await readTurn(deps, ctx, conversation.id, seq);
+  const toolTrouble = turn.messages.some(
+    (stored) => stored.message.role === "tool" && stored.message.isError,
+  );
+  await decideReflection(
+    ctx,
+    conversation,
+    seq,
+    classify({ outcome, toolTrouble }, result !== "passed"),
+  ).catch((error: unknown) => {
+    log("warn", "could not decide on reflecting on an eval case", errorFields(error));
   });
   log("info", "eval case finished", { runId, caseId, outcome: result, attempt: run.attempt });
   return { outcome: result };

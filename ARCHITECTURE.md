@@ -329,6 +329,16 @@ flowchart LR
   fixture and runs nothing, and a `write` tool with no fixture answers an error. A `regex` check runs on RE2 (`re2js`);
   a `semantic` check is one nine-level `score` judgment (the grader is `eval_settings.grader_model` or the check's own),
   stored with its position, level, confidence and distribution.
+- **Reflection** ([ADR 0028](docs/adr/0028-reflection-loop.md)). Every finished `chat` turn, whatever its outcome, is
+  classified (`signal` for a failed or refused turn or one whose tool call errored, else `passed`); an eval case's turn
+  is classified by its case task once its checks are known (`failed_check` when the case did not pass). The rate is the
+  prompt's `reflection_overrides` row, else the tenant's; the draw is `sha256(conversationId:seq)` in [0, 1), so a retry
+  decides the same way. Each decision is a `reflection_decisions` row, and a sampled one spawns `reflect-turn` (queue
+  `reflect`) in the same transaction. The task makes a `kind = 'reflection'` conversation (`reflects` names the source
+  turn; the reflector's model and reasoning from `experience_settings`), writes the source turn as its first message
+  (transcript, tool errors, guardrail blocks, outcome, and an eval case's checks) and runs it inline through `runTurn`,
+  which offers only `kerby__propose_lesson` and `kerby__propose_tool`, injects no lessons and queues no follow-up. The
+  api refuses a message posted to an eval or reflection conversation (409 `not_a_chat`).
 
 Source of truth for a conversation is the tenant's index plus S3, never Absurd checkpoints: Absurd's retention
 cleanup may delete those. Checkpoint values stay small JSON (references, not bodies).

@@ -50,6 +50,7 @@ export {
 export {
   type ConversationRecord,
   findConversation,
+  findReflectionConversation,
   insertConversation,
   insertConversationInTx,
   isBusy,

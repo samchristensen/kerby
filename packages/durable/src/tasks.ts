@@ -29,10 +29,10 @@ export const TASKS = {
    */
   "embed-lesson": { queue: "search" },
   /**
-   * Curate one finished turn into at most one lesson (ADR 0026): its own queue, so reflection never takes a turn's,
-   * an index's or a search's slot.
+   * Reflect on one finished turn (ADR 0028): the reflector's own conversation runs here, inline, so reflection never takes
+   * a turn's, an index's or a search's slot.
    */
-  "reflect-conversation": { queue: "reflect" },
+  "reflect-turn": { queue: "reflect" },
   /**
    * Replay one finished turn without and with a lesson and compare the two answers (Plan 0008 E5): two model calls on
    * the reflection lane, never a turn's.
@@ -113,8 +113,8 @@ export type TaskParams = {
   };
   /** The tool server (`tool_servers.id`) whose tools to list; a server deleted since is nothing to do. */
   "sync-tool-server": { serverId: string };
-  /** Curate the turn named by its user message (`seq`) into at most one proposed lesson (ADR 0026). */
-  "reflect-conversation": { conversationId: string; seq: number };
+  /** Reflect on the turn named by its user message (`seq`): at most one lesson recorded (ADR 0028). */
+  "reflect-turn": { conversationId: string; seq: number };
   /** Build the block the conversation's next turn would receive; the newest user message is the query (Plan 0008 E4). */
   "preview-experience": { conversationId: string };
   /** Embed the lesson's cue, unless it changed again since (`cueKey` is the cue this task was spawned for). */
@@ -150,9 +150,11 @@ export type TaskResults = {
   /**
    * How the reflection ended (ADR 0028): `recorded` with its lesson, or why not; `lessonId` is null unless recorded.
    */
-  "reflect-conversation": {
+  "reflect-turn": {
     outcome: "recorded" | "declined" | "nothing_proposed" | "failed" | "error";
     lessonId: string | null;
+    /** The reflector's own conversation; null when it was never made (the source turn is gone). */
+    reflectionConversationId: string | null;
   };
   /** The formatted block, its lessons in order, and the settings in force when it was built (Plan 0008 E4). */
   "preview-experience": {

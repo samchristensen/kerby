@@ -73,6 +73,7 @@ const ReflectionSchema = z.discriminatedUnion("status", [
     createdAt: z.iso.datetime(),
     status: z.literal("completed"),
     outcome: z.enum(["recorded", "declined", "nothing_proposed", "failed", "error"]),
+    reflectionConversationId: z.uuid().nullable(),
     lessonId: z.uuid().nullable(),
   }),
   z.object({

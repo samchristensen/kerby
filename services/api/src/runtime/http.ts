@@ -220,6 +220,7 @@ import {
   LessonEmbeddingUnavailableError,
   LessonLintError,
   LookupRefusedError,
+  NotAChatError,
   NotFoundError,
   type Principal,
   TenantUnavailableError,
@@ -402,6 +403,8 @@ export function createApiApp(deps: ApiDeps): FetchHandler {
               throw new HttpError(413, "storage_quota_exceeded", error.message);
             if (error instanceof ConversationBusyError)
               throw new HttpError(409, "conversation_busy", error.message);
+            if (error instanceof NotAChatError)
+              throw new HttpError(409, "not_a_chat", error.message);
             if (error instanceof InvalidCursorError || error instanceof ReservedLabelError)
               throw new HttpError(400, "invalid_request", error.message);
             if (error instanceof InvalidReflectionTargetError)

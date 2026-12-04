@@ -831,3 +831,16 @@ export async function updateEvalSettings(
   ]);
   return readEvalSettings(db, fallback);
 }
+
+/** @public The result of the case that ran in `conversationId`, if it was an eval case's and has one (ADR 0028). */
+export async function findEvalResultByConversation(
+  db: TenantQueryable,
+  conversationId: string,
+): Promise<EvalResult | undefined> {
+  if (!isUuid(conversationId)) return undefined;
+  const { rows } = await db.query<ResultRow>(
+    `select ${RESULT_COLUMNS} from eval_results where conversation_id = $1 order by created_at desc limit 1`,
+    [conversationId],
+  );
+  return rows[0] ? resultFromRow(rows[0]) : undefined;
+}

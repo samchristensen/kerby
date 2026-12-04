@@ -45,7 +45,7 @@ import {
   setTenantStatus,
 } from "@kerby/control-plane";
 import { createTestControlDb } from "@kerby/control-plane/testing";
-import { appendTrace, notifyLive } from "@kerby/conversations";
+import { appendTrace, insertConversation, notifyLive } from "@kerby/conversations";
 import { completeTurnWith, createTestTenant, type TestTenant } from "@kerby/conversations/testing";
 import { LISTEN_APPLICATION_NAME, type TenantDb, TenantPools } from "@kerby/db";
 import { createTenantExecutor, readTask, type TaskHandlers } from "@kerby/durable";
@@ -2158,7 +2158,7 @@ describe("reflections over http", () => {
     expect(again.status).toBe(202);
     expect(((await again.json()) as { id: string }).id).toBe(id);
 
-    const task = await readTask(t.ctx.db, "reflect-conversation", id);
+    const task = await readTask(t.ctx.db, "reflect-turn", id);
     expect(task?.state).toBe("pending");
     const polled = await h.call(t.secret, "GET", `/v1/experience/reflections/${id}`);
     expect(polled.status).toBe(200);
@@ -2197,6 +2197,34 @@ describe("reflections over http", () => {
       (await h.call(t.secret, "GET", `/v1/experience/reflections/${crypto.randomUUID()}`)).status,
     ).toBe(404);
     expect((await h.call(t.secret, "GET", "/v1/experience/reflections/nonsense")).status).toBe(404);
+  });
+
+  it("shows a reflection's conversation like any other, and refuses a message posted to it", async () => {
+    const h = await harness();
+    const t = await h.tenant("acme");
+    const source = await newConversation(h, t.secret);
+    const reflection = await insertConversation(t.ctx.db, {
+      integrationId: null,
+      kind: "reflection",
+      reflects: { conversationId: source.id, seq: 1 },
+      model: "dev/echo",
+      system: "reflect",
+    });
+    const read = await h.call(t.secret, "GET", `/v1/conversations/${reflection.id}`);
+    expect(read.status).toBe(200);
+    expect(((await read.json()) as { conversation: unknown }).conversation).toMatchObject({
+      kind: "reflection",
+      reflects: { conversationId: source.id, seq: 1 },
+    });
+    const listed = await h.call(t.secret, "GET", "/v1/conversations?kind=reflection");
+    expect(
+      ((await listed.json()) as { conversations: { id: string }[] }).conversations.map((c) => c.id),
+    ).toEqual([reflection.id]);
+    const posted = await h.call(t.secret, "POST", `/v1/conversations/${reflection.id}/messages`, {
+      content: "hello",
+    });
+    expect(posted.status).toBe(409);
+    expect((await codeOf(posted)).code).toBe("not_a_chat");
   });
 });
 

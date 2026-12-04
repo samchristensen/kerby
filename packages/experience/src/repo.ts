@@ -1617,3 +1617,226 @@ export async function updateExperienceSettings(
   );
   return onlySettings(rows);
 }
+
+/** @public The class of a finished turn, for sampling (ADR 0028). */
+export type ReflectionClass = "failed_check" | "signal" | "passed";
+
+/** @public Why a finished turn was or was not reflected on (ADR 0028). */
+export type ReflectionDecisionRecord = {
+  conversationId: string;
+  seq: number;
+  class: ReflectionClass;
+  rate: number;
+  draw: number;
+  sampled: boolean;
+  promptName: string | null;
+  createdAt: Date;
+};
+
+type DecisionRow = {
+  conversation_id: string;
+  seq: number;
+  class: ReflectionClass;
+  rate: number;
+  draw: number;
+  sampled: boolean;
+  prompt_name: string | null;
+  created_at: Date;
+};
+
+const decisionFromRow = (row: DecisionRow): ReflectionDecisionRecord => ({
+  conversationId: row.conversation_id,
+  seq: row.seq,
+  class: row.class,
+  rate: row.rate,
+  draw: row.draw,
+  sampled: row.sampled,
+  promptName: row.prompt_name,
+  createdAt: row.created_at,
+});
+
+/**
+ * @public Record why a finished turn was or was not reflected on, once: a retried turn's repeat keeps the first decision
+ * (whose draw is the same anyway). True when this call recorded it.
+ */
+export async function recordReflectionDecision(
+  db: TenantQueryable,
+  input: Omit<ReflectionDecisionRecord, "createdAt">,
+): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `insert into reflection_decisions (conversation_id, seq, class, rate, draw, sampled, prompt_name)
+     values ($1, $2, $3, $4, $5, $6, $7)
+     on conflict (conversation_id, seq) do nothing`,
+    [
+      input.conversationId,
+      input.seq,
+      input.class,
+      input.rate,
+      input.draw,
+      input.sampled,
+      input.promptName,
+    ],
+  );
+  return rowCount > 0;
+}
+
+/** @public The decision recorded for a turn, if it finished (ADR 0028). */
+export async function getReflectionDecision(
+  db: TenantQueryable,
+  conversationId: string,
+  seq: number,
+): Promise<ReflectionDecisionRecord | undefined> {
+  if (!isUuid(conversationId)) return undefined;
+  const { rows } = await db.query<DecisionRow>(
+    `select conversation_id, seq, class, rate, draw, sampled, prompt_name, created_at
+       from reflection_decisions where conversation_id = $1 and seq = $2`,
+    [conversationId, seq],
+  );
+  return rows[0] ? decisionFromRow(rows[0]) : undefined;
+}
+
+/** @public A chat prompt's own sampling rates (ADR 0028). */
+export type ReflectionOverride = {
+  promptName: string;
+  failedCheckRate: number;
+  signalRate: number;
+  passedRate: number;
+};
+
+/** @public The prompt's own rates, if it has any; else the tenant's apply. */
+export async function readReflectionOverride(
+  db: TenantQueryable,
+  promptName: string,
+): Promise<ReflectionOverride | undefined> {
+  const { rows } = await db.query<{
+    prompt_name: string;
+    failed_check_rate: number;
+    signal_rate: number;
+    passed_rate: number;
+  }>(
+    "select prompt_name, failed_check_rate, signal_rate, passed_rate from reflection_overrides where prompt_name = $1",
+    [promptName],
+  );
+  const row = rows[0];
+  return row
+    ? {
+        promptName: row.prompt_name,
+        failedCheckRate: row.failed_check_rate,
+        signalRate: row.signal_rate,
+        passedRate: row.passed_rate,
+      }
+    : undefined;
+}
+
+/** @public Every prompt's own rates, by name. */
+export async function listReflectionOverrides(db: TenantQueryable): Promise<ReflectionOverride[]> {
+  const { rows } = await db.query<{
+    prompt_name: string;
+    failed_check_rate: number;
+    signal_rate: number;
+    passed_rate: number;
+  }>(
+    "select prompt_name, failed_check_rate, signal_rate, passed_rate from reflection_overrides order by prompt_name",
+  );
+  return rows.map((row) => ({
+    promptName: row.prompt_name,
+    failedCheckRate: row.failed_check_rate,
+    signalRate: row.signal_rate,
+    passedRate: row.passed_rate,
+  }));
+}
+
+/** @public Set a prompt's own rates (a person developing it wants every turn), or remove them (`null`). */
+export async function setReflectionOverride(
+  db: TenantQueryable,
+  promptName: string,
+  rates: Omit<ReflectionOverride, "promptName"> | null,
+): Promise<void> {
+  if (rates === null) {
+    await db.query("delete from reflection_overrides where prompt_name = $1", [promptName]);
+    return;
+  }
+  rate("failedCheckRate", rates.failedCheckRate);
+  rate("signalRate", rates.signalRate);
+  rate("passedRate", rates.passedRate);
+  await db.query(
+    `insert into reflection_overrides (prompt_name, failed_check_rate, signal_rate, passed_rate)
+     values ($1, $2, $3, $4)
+     on conflict (prompt_name) do update
+       set failed_check_rate = excluded.failed_check_rate, signal_rate = excluded.signal_rate,
+           passed_rate = excluded.passed_rate, updated_at = now()`,
+    [promptName, rates.failedCheckRate, rates.signalRate, rates.passedRate],
+  );
+}
+
+/** @public A tool the reflector says would have helped (ADR 0028): a suggestion for a person, never built by Kerby. */
+export type ToolProposalRecord = {
+  id: string;
+  reflectionConversationId: string;
+  name: string;
+  purpose: string;
+  inputs: Record<string, unknown>;
+  evidence: string;
+  createdAt: Date;
+};
+
+/** @public Record a tool proposal once per tool call (a retried step writes nothing more). */
+export async function recordToolProposal(
+  db: TenantQueryable,
+  input: Omit<ToolProposalRecord, "id" | "createdAt"> & { callId: string },
+): Promise<ToolProposalRecord> {
+  const { rows } = await db.query<{ id: string; created_at: Date }>(
+    `insert into tool_proposals (reflection_conversation_id, call_id, name, purpose, inputs, evidence)
+     values ($1, $2, $3, $4, $5::jsonb, $6)
+     on conflict (reflection_conversation_id, call_id) do update set name = tool_proposals.name
+     returning id, created_at`,
+    [
+      input.reflectionConversationId,
+      input.callId,
+      input.name,
+      input.purpose,
+      JSON.stringify(input.inputs),
+      input.evidence,
+    ],
+  );
+  const row = rows[0];
+  if (!row) throw new Error("recording a tool proposal returned no row");
+  return {
+    id: row.id,
+    reflectionConversationId: input.reflectionConversationId,
+    name: input.name,
+    purpose: input.purpose,
+    inputs: input.inputs,
+    evidence: input.evidence,
+    createdAt: row.created_at,
+  };
+}
+
+/** @public Tool proposals, newest first. */
+export async function listToolProposals(
+  db: TenantQueryable,
+  limit = 100,
+): Promise<ToolProposalRecord[]> {
+  const { rows } = await db.query<{
+    id: string;
+    reflection_conversation_id: string;
+    name: string;
+    purpose: string;
+    inputs: Record<string, unknown>;
+    evidence: string;
+    created_at: Date;
+  }>(
+    `select id, reflection_conversation_id, name, purpose, inputs, evidence, created_at
+       from tool_proposals order by created_at desc, id desc limit $1`,
+    [limit],
+  );
+  return rows.map((row) => ({
+    id: row.id,
+    reflectionConversationId: row.reflection_conversation_id,
+    name: row.name,
+    purpose: row.purpose,
+    inputs: row.inputs,
+    evidence: row.evidence,
+    createdAt: row.created_at,
+  }));
+}

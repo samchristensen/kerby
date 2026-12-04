@@ -260,6 +260,8 @@ export type ReflectionView =
       createdAt: string;
       status: "completed";
       outcome: "recorded" | "declined" | "nothing_proposed" | "failed" | "error";
+      /** The reflector's own conversation, to read. */
+      reflectionConversationId: string | null;
       lessonId: string | null;
     }
   | {
@@ -437,7 +439,7 @@ export type ConsoleService = {
     access: ChatAccess,
     id: string,
   ): Promise<{ ok: true; lesson: MemoryLessonView } | FormFailure>;
-  /** Ask for one turn to be reflected on; the id is a `reflect-conversation` task. */
+  /** Ask for one turn to be reflected on; the id is a `reflect-turn` task. */
   reflect(
     access: ChatAccess,
     conversationId: string,

@@ -76,6 +76,8 @@ async function refusal(response: Response): Promise<FormFailure> {
       return refuse("A reply is still being written. Wait for it to finish.");
     case "conversation_full":
       return refuse("This conversation is full. Start a new chat.");
+    case "not_a_chat":
+      return refuse("This is a record of an eval case or a reflection: it takes no messages.");
     case "not_found":
       return refuse("This conversation no longer exists.");
     case "rate_limited":

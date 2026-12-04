@@ -1627,6 +1627,7 @@ describe("memory", () => {
   const error = (status: number, code: string, message = code) =>
     json(status, { error: { code, message } });
   const LESSON_ID = "7a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+  const REFLECTION_ID = "5b2e3d4c-6f7a-4b8c-9d0e-1f2a3b4c5d6e";
   const CONVERSATION_ID = "0b6c1f7e-2a4d-4e8b-9c3a-5d7e9f1a2b3c";
   const lesson = {
     id: LESSON_ID,
@@ -1815,11 +1816,13 @@ describe("memory", () => {
         status: "completed",
         outcome: "recorded",
         lessonId: LESSON_ID,
+        reflectionConversationId: REFLECTION_ID,
       });
     expect(await h.service.reflection(h.access, "task-1")).toMatchObject({
       status: "completed",
       outcome: "recorded",
       lessonId: LESSON_ID,
+      reflectionConversationId: REFLECTION_ID,
     });
 
     reply = () => error(404, "not_found");

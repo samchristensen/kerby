@@ -26,6 +26,7 @@ import type { WorkerDeps } from "../types/index.ts";
 import { chooseTurnLessons, type TurnLessons, turnBlock, userText } from "./experience.ts";
 import { enqueueAfterTurn } from "./follow-up.ts";
 import { checkUserMessage, guardToolCall } from "./guardrails.ts";
+import { reflectionTools } from "./reflection-tools.ts";
 import { loadToolResult, storeToolResult } from "./tool-results.ts";
 import { interruptedResult, turnTools } from "./tools.ts";
 import { TraceRecorder, traceOf } from "./trace.ts";
@@ -105,10 +106,25 @@ export async function runTurn(
   if (!conversation) throw new Error(`conversation ${conversationId} does not exist`);
   await recordTurnStarted(ctx, conversation, params.seq);
   await notifyDispatchers(deps.control, ctx.tenantId);
-  /** The turn's one outcome; a run that lost its task records nothing (the fence is inside). */
+  /** A tool call of this turn returned an error, or a guardrail stopped one: a signal worth reflecting on (ADR 0028). */
+  let toolTrouble = false;
+  /**
+   * The turn's one outcome, then what follows it (the index, the reflection decision) on whatever path the turn ended;
+   * a run that lost its task records nothing (the fence is inside) and queues nothing.
+   */
   const finish = async (outcome: TurnOutcome): Promise<void> => {
-    await recordTurnOutcome(ctx, { conversation, seq: params.seq, run, outcome });
+    const recorded = await recordTurnOutcome(ctx, { conversation, seq: params.seq, run, outcome });
     await notifyDispatchers(deps.control, ctx.tenantId);
+    if (!recorded) return;
+    await enqueueAfterTurn(deps, ctx, conversation, {
+      seq: params.seq,
+      lastSeq: outcome.type === "completed" ? outcome.lastSeq : null,
+      end: {
+        outcome:
+          outcome.type === "failed" && outcome.reason === "refused" ? "refused" : outcome.type,
+        toolTrouble,
+      },
+    });
   };
 
   // Rehydrate: the newest whole turns that fit the history budget, and the position of the next message.
@@ -129,6 +145,10 @@ export async function runTurn(
     });
   }
   let nextSeq = history.lastSeq + 1;
+  // A retried turn's tool results from an earlier attempt count too.
+  toolTrouble = history.messages.some(
+    (stored) => stored.seq > params.seq && stored.message.role === "tool" && stored.message.isError,
+  );
   const live = new LiveEvents(ctx, conversationId, run.runId, () => nextSeq);
 
   /** Bill an answer once: the dedupe key is its position. */
@@ -151,15 +171,19 @@ export async function runTurn(
   for (const stored of history.messages) {
     if (stored.seq > params.seq) await meter(stored.seq, stored.message);
   }
-  // An eval case's turn (ADR 0027) answers tool calls from the case's fixtures and never runs an unfixed write.
-  const tools = await turnTools(
-    deps,
-    ctx,
-    conversationId,
-    conversation.kind === "eval"
-      ? { fixtures: (await readEvalConversation(ctx.db, conversationId))?.fixtures ?? [] }
-      : undefined,
-  );
+  // A reflection's turn (ADR 0028) is offered the reflector's own tools and nothing else; an eval case's turn (ADR 0027)
+  // answers tool calls from the case's fixtures and never runs an unfixed write.
+  const tools =
+    conversation.kind === "reflection"
+      ? reflectionTools(deps, ctx, conversation, run)
+      : await turnTools(
+          deps,
+          ctx,
+          conversationId,
+          conversation.kind === "eval"
+            ? { fixtures: (await readEvalConversation(ctx.db, conversationId))?.fixtures ?? [] }
+            : undefined,
+        );
   if ("refused" in tools) {
     // The same tools give the same answer until the conversation changes: no retry.
     await live.send({ type: "run_end", reason: "refused", error: tools.refused });
@@ -242,18 +266,20 @@ export async function runTurn(
     // One step decides which lessons, by id and revision; a retried turn rebuilds the same block from those revisions,
     // so the record, the `uses` counter and what the model saw agree (ADR 0028).
     const userMessage = history.messages.find((stored) => stored.seq === params.seq)?.message;
-    const chosen: TurnLessons = userMessage
-      ? await run.step("experience:block", () =>
-          chooseTurnLessons(
-            deps,
-            ctx,
-            conversation,
-            userText(userMessage),
-            run.signal,
-            `experience:${conversationId}:${params.seq}`,
-          ),
-        )
-      : { enabled: false, mode: "shadow", lessons: [] };
+    // A reflection sees no lessons: it reflects on the turn as it was (ADR 0028).
+    const chosen: TurnLessons =
+      userMessage && conversation.kind !== "reflection"
+        ? await run.step("experience:block", () =>
+            chooseTurnLessons(
+              deps,
+              ctx,
+              conversation,
+              userText(userMessage),
+              run.signal,
+              `experience:${conversationId}:${params.seq}`,
+            ),
+          )
+        : { enabled: false, mode: "shadow", lessons: [] };
     const block = await turnBlock(ctx, chosen);
     let system = conversation.system;
     if (chosen.enabled) {
@@ -363,6 +389,8 @@ export async function runTurn(
       );
       nextSeq = seq + 1;
       persisted++;
+      // Read from what is stored, not from `executeTool`: a harness answers a call to a tool it was not offered itself.
+      if (event.message.role === "tool" && event.message.isError) toolTrouble = true;
       await notifyDispatchers(deps.control, ctx.tenantId);
       if (event.message.role !== "user") {
         trace.record({ type: "message_end", seq, role: event.message.role });
@@ -377,9 +405,6 @@ export async function runTurn(
       messages: persisted,
       attempt: run.attempt,
     });
-    // The search index and (when experience is on) a background reflection follow on their own queues; the turn is
-    // done whatever happens there (ADR 0021, Plan 0008 E5).
-    await enqueueAfterTurn(deps, ctx, conversation, nextSeq - 1, params.seq);
   } catch (caught) {
     const error =
       caught instanceof Error && scrub(caught.message) !== caught.message

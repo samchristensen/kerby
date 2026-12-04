@@ -16,6 +16,8 @@ export type ConversationRecord = {
   integrationId: string | null;
   /** What it is for (ADR 0027): `chat`, `eval` or `reflection`. */
   kind: ConversationKind;
+  /** A reflection's source turn (ADR 0028): the conversation and its user message; null for any other kind. */
+  reflects: { conversationId: string; seq: number } | null;
   model: string;
   /** The reasoning level its turns run at (ADR 0027); null for the provider's default. */
   reasoning: ReasoningLevel | null;
@@ -34,6 +36,8 @@ type ConversationRow = {
   external_user_id: string | null;
   integration_id: string | null;
   kind: ConversationKind;
+  reflects_conversation_id: string | null;
+  reflects_seq: number | null;
   model: string;
   reasoning: ReasoningLevel | null;
   system: string;
@@ -47,7 +51,7 @@ type ConversationRow = {
 };
 
 const COLUMNS =
-  "id, external_user_id, integration_id, kind, model, reasoning, system, title, last_error, created_at, updated_at, guardrails, prompt_name, prompt_version";
+  "id, external_user_id, integration_id, kind, reflects_conversation_id, reflects_seq, model, reasoning, system, title, last_error, created_at, updated_at, guardrails, prompt_name, prompt_version";
 
 /** The `$n` filter of a visibility: null sees the tenant, an id sees that integration's rows only. */
 const visibleTo = (visibility: Visibility): string | null =>
@@ -63,6 +67,10 @@ const fromRow = (row: ConversationRow): ConversationRecord => ({
   externalUserId: row.external_user_id,
   integrationId: row.integration_id,
   kind: row.kind,
+  reflects:
+    row.reflects_conversation_id === null || row.reflects_seq === null
+      ? null
+      : { conversationId: row.reflects_conversation_id, seq: row.reflects_seq },
   model: row.model,
   reasoning: row.reasoning,
   system: row.system,
@@ -77,7 +85,7 @@ const fromRow = (row: ConversationRow): ConversationRecord => ({
 /** A conversation in a list: no system prompt (it may be 100 000 characters), with how many messages it holds. */
 export type ConversationSummaryRecord = Omit<
   ConversationRecord,
-  "system" | "lastError" | "guardrails" | "reasoning"
+  "system" | "lastError" | "guardrails" | "reasoning" | "reflects"
 > & {
   messageCount: number;
 };
@@ -121,7 +129,10 @@ export async function listConversations(
     if (!after) throw new InvalidCursorError("cursor is not one this API returned");
   }
   const { rows } = await db.query<
-    Omit<ConversationRow, "system" | "last_error" | "reasoning"> & {
+    Omit<
+      ConversationRow,
+      "system" | "last_error" | "reasoning" | "reflects_conversation_id" | "reflects_seq"
+    > & {
       cursor_at: string;
       message_count: number;
     }
@@ -171,6 +182,8 @@ type NewConversation = {
   externalUserId?: string | undefined;
   /** Default `chat`. */
   kind?: ConversationKind | undefined;
+  /** A reflection's source turn (ADR 0028). */
+  reflects?: { conversationId: string; seq: number } | undefined;
   model: string;
   reasoning?: ReasoningLevel | null | undefined;
   system: string;
@@ -199,8 +212,8 @@ export async function insertConversationInTx(
 ): Promise<ConversationRecord> {
   const { rows } = await tx.query<ConversationRow>(
     `insert into conversations (integration_id, external_user_id, model, system, guardrails, prompt_name, prompt_version,
-                                reasoning, kind)
-     values ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9) returning ${COLUMNS}`,
+                                reasoning, kind, reflects_conversation_id, reflects_seq)
+     values ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11) returning ${COLUMNS}`,
     [
       input.integrationId,
       input.externalUserId ?? null,
@@ -211,6 +224,8 @@ export async function insertConversationInTx(
       input.prompt?.version ?? null,
       input.reasoning ?? null,
       input.kind ?? "chat",
+      input.reflects?.conversationId ?? null,
+      input.reflects?.seq ?? null,
     ],
   );
   const row = rows[0];
@@ -338,4 +353,19 @@ export async function recordToolExecution(
     [input.conversationId, input.callId, input.name],
   );
   return rows[0]?.executions ?? 1;
+}
+
+/** The reflection conversation made for a turn, if one was (ADR 0028): a retried reflection finds the one it made. */
+export async function findReflectionConversation(
+  db: TenantQueryable,
+  source: { conversationId: string; seq: number },
+): Promise<ConversationRecord | undefined> {
+  if (!isUuid(source.conversationId)) return undefined;
+  const { rows } = await db.query<ConversationRow>(
+    `select ${COLUMNS} from conversations
+      where kind = 'reflection' and reflects_conversation_id = $1 and reflects_seq = $2
+      order by created_at limit 1`,
+    [source.conversationId, source.seq],
+  );
+  return rows[0] ? fromRow(rows[0]) : undefined;
 }

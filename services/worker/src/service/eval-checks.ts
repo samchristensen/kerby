@@ -4,6 +4,7 @@
 import {
   type Check,
   type CheckResult,
+  type EvalResult,
   type EvalTurnOutcome,
   MAX_EVAL_REGEX_CHARS,
 } from "@kerby/contracts";
@@ -192,4 +193,26 @@ export function runCheck(check: Check, observed: TurnObserved): CheckResult {
 export function caseOutcome(results: readonly CheckResult[]): "passed" | "failed" | "errored" {
   if (results.some((result) => result.passed === null)) return "errored";
   return results.every((result) => result.passed === true) ? "passed" : "failed";
+}
+
+/**
+ * An eval case's result as the reflector reads it (ADR 0028): how the case came out and, for each check, what was
+ * expected, what happened, and a semantic check's level and distribution.
+ */
+export function describeEvalResult(result: EvalResult): string {
+  const lines = [`This turn was eval case "${result.caseName}"; it ${result.outcome}.`];
+  if (result.error) lines.push(`Why it could not be checked: ${result.error}`);
+  for (const [index, check] of result.checks.entries()) {
+    const verdict =
+      check.passed === true ? "passed" : check.passed === false ? "FAILED" : "not evaluated";
+    lines.push(
+      `Check ${index + 1} (${verdict}): expected ${JSON.stringify(check.check)}; ${check.reason}`,
+    );
+    if (check.semantic) {
+      lines.push(
+        `  judged level ${check.semantic.level} on −4…4 (score ${check.semantic.score.toFixed(2)}, distribution ${check.semantic.distribution.map((p) => p.toFixed(2)).join(" ")})`,
+      );
+    }
+  }
+  return lines.join("\n");
 }

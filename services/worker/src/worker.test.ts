@@ -26,6 +26,7 @@ import {
 import { createTestControlDb } from "@kerby/control-plane/testing";
 import {
   conversationChannel,
+  findConversation,
   insertConversation,
   isBusy,
   MAX_PAGE_MESSAGES,
@@ -42,16 +43,16 @@ import { createEgressFetch } from "@kerby/egress";
 import { createFakeEmbeddings } from "@kerby/embeddings/fake";
 import { createCase, createSuite, getRun, getSuite, insertRunInTx, startRun } from "@kerby/evals";
 import {
-  CURATOR_SYSTEM_PROMPT,
   formatExperienceBlock,
   formatLessonLine,
   getLesson,
   getReflection,
-  listLessons,
-  MAX_LESSONS,
-  readExperienceSettings,
-  readLessonRevisions,
+  getReflectionDecision,
+  listToolProposals,
+  REFLECTOR_PROMPT,
+  reflectionDraw,
   retireLesson,
+  setReflectionOverride,
   type UpsertLessonInput,
   updateExperienceSettings,
   updateLesson,
@@ -92,6 +93,7 @@ import {
   toolFetches,
   type WorkerDeps,
 } from "./index.ts";
+import { decideReflection } from "./service/follow-up.ts";
 import { toolServerHeaders } from "./service/mcp.ts";
 import type { WorkerQueue } from "./service/scheduler.ts";
 import type { ToolCredentials } from "./types/index.ts";
@@ -147,6 +149,11 @@ type Options = {
   handlers?: (ctx: TenantContext) => Partial<TaskHandlers<WorkerQueue>>;
   /** Wrap the control database the worker uses (the test keeps the real one), to make part of it fail. */
   wrapControl?: (control: ControlDb) => ControlDb;
+  /**
+   * Reflect on sampled turns (ADR 0028). Off by default: a reflection is a turn of its own on the same runtime, which a
+   * test about something else would see in its spies and counts.
+   */
+  reflect?: boolean;
 };
 
 async function harness(options: Options = {}) {
@@ -227,6 +234,7 @@ async function harness(options: Options = {}) {
     const database = await createTestTenant();
     cleanups.push(() => database[Symbol.asyncDispose]());
     urls.set(row.id, database.url);
+    if (!options.reflect) await updateExperienceSettings(database.db, { reflectionEnabled: false });
     return {
       id: row.id,
       integrationId: integration.id,
@@ -2058,7 +2066,12 @@ describe("bring your own key", () => {
     expect((await t.ctx.db.query("select attempts from absurd.t_turns")).rows).toEqual([
       { attempts: 1 },
     ]);
-    expect((await eventsOf(t)).filter((e) => e.type.startsWith("turn."))).toEqual([
+    // This conversation's turn only.
+    expect(
+      (await eventsOf(t)).filter(
+        (e) => e.type.startsWith("turn.") && e.data.conversationId === conversation.id,
+      ),
+    ).toEqual([
       {
         type: "turn.started",
         integration_id: null,
@@ -3087,105 +3100,76 @@ describe("judgments", () => {
   });
 });
 
-describe("reflections (reflect-conversation)", () => {
+describe("reflections (reflect-turn)", () => {
   type Harness = Awaited<ReturnType<typeof harness>>;
   type Tenant = Awaited<ReturnType<Harness["tenant"]>>;
 
-  /** A curator reply: one lesson with the same cue each time, so a test changes only the operation. */
-  function entry(lesson: string, cue = "a customer asks to cancel a subscription") {
-    return JSON.stringify({
-      cue,
-      lesson,
-      kind: "procedure",
-      component: "system",
-      evidence:
-        "the agent refunded first and the customer asked again; checking the plan first would have ended it",
-    });
-  }
-
-  /** The scripted curator's answer per run, and what it was shown. */
-  type Curated = {
-    replies: string[];
-    runs: {
-      system: string;
-      tools: string[];
-      history: string;
-    }[];
-  };
-
   /**
-   * The development runtime answers turns; a run whose system prompt is the curator's is answered from `replies`,
-   * in order. A run is a turn or a reflection here, so the script needs no other switch.
+   * Chat turns: `refuse` is refused by the provider, `oops` gets a failing tool call, anything else the development
+   * model's answer. The reflector (its system prompt is `REFLECTOR_PROMPT`) runs `reflector`'s calls in order, then
+   * ends; it records what it was shown.
    */
-  function scripted(curated: Curated): AgentRuntime {
+  function scripted(reflector: {
+    calls: { name: string; input: unknown }[];
+    shown: string[];
+  }): AgentRuntime {
     const turns = createDevelopmentRuntime();
     return {
-      name: "scripted-curator",
+      name: "scripted",
       async *run(run) {
-        if (run.system !== CURATOR_SYSTEM_PROMPT) {
-          yield* turns.run(run);
+        const said = textOf(run.history.at(-1));
+        if (run.system === REFLECTOR_PROMPT) {
+          reflector.shown.push(said);
+          yield { type: "run_start" };
+          for (const [index, call] of reflector.calls.entries()) {
+            const toolCall = {
+              type: "tool_call",
+              id: `r-${index}`,
+              name: call.name,
+              input: call.input,
+            } as const;
+            yield {
+              type: "message_end",
+              message: {
+                role: "assistant",
+                model: run.model,
+                stopReason: "tool_use",
+                content: [toolCall],
+              },
+            };
+            const result = await run.executeTool(toolCall, run.signal);
+            yield {
+              type: "message_end",
+              message: {
+                role: "tool",
+                toolCallId: toolCall.id,
+                content: result.content,
+                isError: result.isError,
+              },
+            };
+          }
+          yield {
+            type: "message_end",
+            message: {
+              role: "assistant",
+              model: run.model,
+              stopReason: "end",
+              content: [{ type: "text", text: "Done reflecting." }],
+              usage: { inputTokens: 10, outputTokens: 5 },
+            },
+          };
+          yield { type: "run_end", reason: "done" };
           return;
         }
-        curated.runs.push({
-          system: run.system,
-          tools: run.tools.map((tool) => tool.name),
-          history: run.history
-            .flatMap((message) =>
-              message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])),
-            )
-            .join("\n"),
-        });
-        const reply = curated.replies[curated.runs.length - 1] ?? "NO_ENTRY";
-        yield { type: "run_start" };
-        yield {
-          type: "message_end",
-          message: {
-            role: "assistant",
-            model: run.model,
-            stopReason: "end",
-            content: [{ type: "text", text: reply }],
-            usage: { inputTokens: 100, outputTokens: 20 },
-          },
-        };
-        yield { type: "run_end", reason: "done" };
+        if (said === "refuse") {
+          yield { type: "run_start" };
+          yield { type: "run_end", reason: "refused", error: "the provider refused" };
+          return;
+        }
+        yield* turns.run(run);
       },
     };
   }
-
-  /** A provider that says the turn helped, with a confidence of 7 of 9: calibrated trust, from the port (ADR 0015). */
-  function verdict(calls: JudgmentRequest[]): JudgmentProvider {
-    return {
-      id: "typesafe",
-      async judge(run) {
-        calls.push(run);
-        return {
-          type: "answered",
-          model: "jev-test",
-          answers: {
-            verdict: {
-              type: "choice",
-              choice: "helped",
-              confidence: 0.8,
-              probabilities: { helped: 0.8, hurt: 0.05, no_observed_effect: 0.1, confounded: 0.05 },
-            },
-            confidence: {
-              type: "score",
-              score: 7,
-              confidence: 0.8,
-              probabilities: [0, 0, 0, 0, 0, 0, 0.8, 0.2, 0, 0],
-            },
-          },
-          usage: { inputTokens: 200, outputTokens: 10 },
-        };
-      },
-    };
-  }
-
-  const reflected = (t: Tenant, id: string) =>
-    eventually("the reflection to finish", async () => {
-      const task = await readTask(t.ctx.db, "reflect-conversation", id);
-      return task && ["completed", "failed"].includes(task.state) ? task : false;
-    });
 
   /** A finished turn: one user message and one answer, on the development fake. Returns the user message's seq. */
   async function finishedTurn(
@@ -3199,99 +3183,166 @@ describe("reflections (reflect-conversation)", () => {
     return { id: conversation.id, seq };
   }
 
-  it("curates one finished turn into one proposed lesson with its evidence", async () => {
-    const curated: Curated = {
-      replies: [entry("check the plan before refunding; the refund tool is the system's")],
-      runs: [],
-    };
-    const calls: JudgmentRequest[] = [];
-    const h = await harness({
-      runtime: scripted(curated),
-      judgments: [verdict(calls)],
-      modelKeys: async () => "key-0123456789",
-      echo: false,
+  const reflections = async (t: Tenant) =>
+    (
+      await t.ctx.db.query<{ task_id: string; params: { conversationId: string; seq: number } }>(
+        "select task_id, params from absurd.t_reflect where task_name = 'reflect-turn'",
+      )
+    ).rows;
+
+  const reflected = (t: Tenant, id: string) =>
+    eventually("the reflection to finish", async () => {
+      const task = await readTask(t.ctx.db, "reflect-turn", id);
+      return task && ["completed", "failed"].includes(task.state) ? task : false;
     });
+
+  it("samples a refused turn at its signal rate and a passed one at 0, and records why for each", async () => {
+    const reflector = { calls: [], shown: [] as string[] };
+    const h = await harness({ reflect: true, runtime: scripted(reflector), echo: false });
     const t = await h.tenant("acme");
-    const turn = await finishedTurn(h, t, "I want to cancel");
+    const refused = await h.conversation(t, []);
+    await h.post(t, refused.id, "refuse");
+    const passed = await h.conversation(t, []);
+    await h.post(t, passed.id, "hello");
+    await h.settled(t, passed.id, 2);
 
-    const id = await h.spawn(t, "reflect-conversation", {
-      conversationId: turn.id,
-      seq: turn.seq,
+    const decision = (id: string) =>
+      eventually("the decision", () => getReflectionDecision(t.ctx.db, id, 1));
+    expect(await decision(refused.id)).toMatchObject({
+      class: "signal",
+      rate: 1,
+      sampled: true,
+      draw: reflectionDraw(refused.id, 1),
     });
-    const task = await reflected(t, id);
-    expect(task.state).toBe("completed");
-    const lessonId = (task.result as { lessonId: string }).lessonId;
-    expect(task.result).toEqual({ outcome: "recorded", lessonId });
+    expect(await decision(passed.id)).toMatchObject({ class: "passed", rate: 0, sampled: false });
+    const spawned = await eventually("the reflection", async () => {
+      const rows = await reflections(t);
+      return rows.length > 0 ? rows : false;
+    });
+    expect(spawned.map((row) => row.params)).toEqual([{ conversationId: refused.id, seq: 1 }]);
+    const task = await reflected(t, spawned[0]?.task_id ?? "");
+    expect(task.result).toMatchObject({ outcome: "nothing_proposed", lessonId: null });
 
-    const lessons = await listLessons(t.ctx.db);
-    expect(lessons).toHaveLength(1);
-    expect(lessons[0]).toMatchObject({
-      id: lessonId,
-      kind: "procedure",
-      component: "system",
-      cue: "a customer asks to cancel a subscription",
-      lesson: "check the plan before refunding; the refund tool is the system's",
-      scope: "global",
-      // A proposal: nothing reaches a turn until a person accepts it.
-      status: "proposed",
-      observations: 1,
+    // Its transcript is any chat's: the turn it reflects on, then the reflector's answer.
+    const reflectionId = (task.result as { reflectionConversationId: string })
+      .reflectionConversationId;
+    const conversation = await findConversation(t.ctx.db, reflectionId, "tenant");
+    expect(conversation).toMatchObject({
+      kind: "reflection",
+      reflects: { conversationId: refused.id, seq: 1 },
+      system: REFLECTOR_PROMPT,
     });
-
-    const lesson = await getLesson(t.ctx.db, lessonId);
-    expect(lesson?.evidence).toHaveLength(1);
-    expect(lesson?.evidence[0]).toMatchObject({
-      conversationId: turn.id,
-      seq: turn.seq,
-      kind: "contrast",
+    const transcript = await h.messages(t, reflectionId);
+    expect(transcript.map((m) => m.role)).toEqual(["user", "assistant"]);
+    expect(textOf(transcript[0])).toContain("run ended: refused");
+    expect(reflector.shown[0]).toContain("refuse");
+    expect(await getReflection(t.ctx.db, refused.id, 1)).toMatchObject({
+      outcome: "nothing_proposed",
+      reflectionConversationId: reflectionId,
     });
-    expect(await getReflection(t.ctx.db, turn.id, turn.seq)).toMatchObject({
-      outcome: "recorded",
-      lessonId,
-    });
-
-    // No verdict is asked for any more: the lesson's effect is measured by evals (ADR 0028).
-    expect(calls).toHaveLength(0);
-    // The curator's call is billed, once, under the task.
-    const usage = await h.control.db.query<{ dedupe_key: string }>(
-      "select dedupe_key from usage where tenant_id = $1 and dedupe_key like 'reflection:%' order by dedupe_key",
-      [t.id],
-    );
-    expect(usage.rows).toEqual([{ dedupe_key: `reflection:${id}:curator:1` }]);
+    // A reflection is never classified, nor reflected on.
+    expect(await getReflectionDecision(t.ctx.db, reflectionId, 1)).toBeUndefined();
   });
 
-  it("embeds a lesson's cue with the tenant's search model and remembers the model", async () => {
-    const curated: Curated = {
-      replies: [entry("check the plan before refunding; the refund tool is the system's")],
-      runs: [],
-    };
-    const calls: JudgmentRequest[] = [];
-    const h = await harness({
-      runtime: scripted(curated),
-      judgments: [verdict(calls)],
-      modelKeys: async () => "key-0123456789",
-      embeddings: [createFakeEmbeddings()],
-      echo: false,
-    });
+  it("classifies a completed turn whose tool call failed as a signal", async () => {
+    const h = await harness({ echo: false });
     const t = await h.tenant("acme");
-    await t.ctx.db.transaction((tx) => setEmbeddingModel(tx, "fake/lesson"));
-    const turn = await finishedTurn(h, t, "I want to cancel");
+    // Nothing is sampled, so only the class is under test.
+    await updateExperienceSettings(t.ctx.db, { signalRate: 0 });
+    const conversation = await h.conversation(t, []);
+    await h.post(t, conversation.id, "call kerby__nope {}");
+    expect(
+      await eventually("the decision", () => getReflectionDecision(t.ctx.db, conversation.id, 1)),
+    ).toMatchObject({ class: "signal", sampled: false });
+  });
 
-    const id = await h.spawn(t, "reflect-conversation", {
-      conversationId: turn.id,
-      seq: turn.seq,
-    });
-    const task = await reflected(t, id);
-    expect(task.state).toBe("completed");
-    const lessonId = (task.result as { lessonId: string }).lessonId;
-    const lesson = await getLesson(t.ctx.db, lessonId);
-    expect(lesson?.embeddingModel).toBe("fake/lesson");
-    // The open question's recommendation: the tenant's search model, resolved once and kept in experience_settings.
-    expect((await readExperienceSettings(t.ctx.db)).embeddingModel).toBe("fake/lesson");
-    const usage = await h.control.db.query<{ dedupe_key: string }>(
-      "select dedupe_key from usage where tenant_id = $1 and dedupe_key like 'reflection:%' order by dedupe_key",
-      [t.id],
+  it("draws the same for a turn every time, and decides once however often it is asked", async () => {
+    const h = await harness({ reflect: true, echo: false });
+    const t = await h.tenant("acme");
+    const conversation = await h.conversation(t, []);
+    await updateExperienceSettings(t.ctx.db, { passedRate: 0.5 });
+    const record = await findConversation(t.ctx.db, conversation.id, "tenant");
+    if (!record) throw new Error("no conversation");
+    const first = await decideReflection(t.ctx, record, 7, "passed");
+    const again = await decideReflection(t.ctx, record, 7, "passed");
+    expect(again).toBe(first);
+    expect(first).toBe(reflectionDraw(conversation.id, 7) < 0.5);
+    const { rows } = await t.ctx.db.query<{ count: number }>(
+      "select count(*)::int as count from reflection_decisions where conversation_id = $1",
+      [conversation.id],
     );
-    expect(usage.rows.map((row) => row.dedupe_key)).toContain(`reflection:${id}:cue`);
+    expect(rows[0]?.count).toBe(1);
+    // Off is off: a turn still gets its decision, at rate 0.
+    await updateExperienceSettings(t.ctx.db, { reflectionEnabled: false, passedRate: 1 });
+    expect(await decideReflection(t.ctx, record, 9, "passed")).toBe(false);
+    expect(await getReflectionDecision(t.ctx.db, conversation.id, 9)).toMatchObject({ rate: 0 });
+    // A prompt's own rates win over the tenant's.
+    await updateExperienceSettings(t.ctx.db, { reflectionEnabled: true, passedRate: 0 });
+    await setReflectionOverride(t.ctx.db, "support", {
+      failedCheckRate: 1,
+      signalRate: 1,
+      passedRate: 1,
+    });
+    expect(
+      await decideReflection(
+        t.ctx,
+        { ...record, prompt: { name: "support", version: 1 } },
+        11,
+        "passed",
+      ),
+    ).toBe(true);
+  });
+
+  it("records a tool the reflector proposes, and answers a lesson proposal while no curator is connected", async () => {
+    const reflector = {
+      calls: [
+        {
+          name: "kerby__propose_tool",
+          input: {
+            name: "lookup_plan",
+            purpose: "Read a customer's plan.",
+            evidence: "it guessed the plan",
+          },
+        },
+        {
+          name: "kerby__propose_lesson",
+          input: {
+            mistake: "refunded before checking the plan",
+            why: "the plan was unknown",
+            cue: "a customer asks to cancel",
+            lesson: "check the plan first; the plan lookup is the system's",
+            kind: "procedure",
+            component: "system",
+          },
+        },
+        { name: "kerby__propose_lesson", input: { cue: "x" } },
+      ],
+      shown: [] as string[],
+    };
+    const h = await harness({ reflect: true, runtime: scripted(reflector), echo: false });
+    const t = await h.tenant("acme");
+    const conversation = await h.conversation(t, []);
+    await h.post(t, conversation.id, "refuse");
+    const spawned = await eventually("the reflection", async () => {
+      const rows = await reflections(t);
+      return rows.length > 0 ? rows : false;
+    });
+    const task = await reflected(t, spawned[0]?.task_id ?? "");
+    const reflectionId = (task.result as { reflectionConversationId: string })
+      .reflectionConversationId;
+    expect(await listToolProposals(t.ctx.db)).toMatchObject([
+      {
+        reflectionConversationId: reflectionId,
+        name: "lookup_plan",
+        purpose: "Read a customer's plan.",
+      },
+    ]);
+    const tools = (await h.messages(t, reflectionId)).filter((m) => m.role === "tool").map(textOf);
+    expect(tools).toEqual([
+      "proposed: a person will read it",
+      "not recorded: the curator is not connected yet",
+      expect.stringContaining("kerby__propose_lesson input is invalid"),
+    ]);
   });
 
   it("embeds an edited lesson's cue (embed-lesson), and leaves a cue that changed again to its own task", async () => {
@@ -3329,176 +3380,6 @@ describe("reflections (reflect-conversation)", () => {
       embedded: false,
       reason: "the lesson's cue changed since",
     });
-  });
-
-  it("records NO_ENTRY as a reflection with no lesson and asks for no verdict", async () => {
-    const curated: Curated = { replies: ["NO_ENTRY"], runs: [] };
-    const calls: JudgmentRequest[] = [];
-    const h = await harness({
-      runtime: scripted(curated),
-      judgments: [verdict(calls)],
-      modelKeys: async () => "key-0123456789",
-      echo: false,
-    });
-    const t = await h.tenant("acme");
-    const turn = await finishedTurn(h, t, "thanks");
-
-    const id = await h.spawn(t, "reflect-conversation", {
-      conversationId: turn.id,
-      seq: turn.seq,
-    });
-    const task = await reflected(t, id);
-    expect(task.state).toBe("completed");
-    expect(task.result).toEqual({ outcome: "nothing_proposed", lessonId: null });
-    expect(await getReflection(t.ctx.db, turn.id, turn.seq)).toMatchObject({
-      outcome: "nothing_proposed",
-      lessonId: null,
-    });
-    expect(await listLessons(t.ctx.db)).toEqual([]);
-    expect(calls).toEqual([]);
-  });
-
-  it("records a full library as the reflection's outcome, on its first attempt", async () => {
-    const curated: Curated = {
-      replies: [entry("check the plan before refunding; the refund tool is the system's")],
-      runs: [],
-    };
-    const h = await harness({
-      runtime: scripted(curated),
-      judgments: [verdict([])],
-      modelKeys: async () => "key-0123456789",
-      echo: false,
-    });
-    const t = await h.tenant("acme");
-    const turn = await finishedTurn(h, t, "I want to cancel");
-    await t.ctx.db.query(
-      `insert into lessons (kind, component, cue, lesson, scope, status, cue_key)
-       select 'fact', 'system', 'cue ' || i, 'Use system prompt rule ' || i, 'global', 'proposed', 'key-' || i
-         from generate_series(1, $1) as i`,
-      [MAX_LESSONS],
-    );
-
-    const id = await h.spawn(t, "reflect-conversation", { conversationId: turn.id, seq: turn.seq });
-    const task = await reflected(t, id);
-    expect(task.state).toBe("completed");
-    expect(task.result).toEqual({ outcome: "failed", lessonId: null });
-    expect(await getReflection(t.ctx.db, turn.id, turn.seq)).toMatchObject({
-      outcome: "failed",
-      error: "the experience library is full: retire stale lessons",
-    });
-    const attempts = await t.ctx.db.query<{ attempts: number }>(
-      "select attempts from absurd.t_reflect where task_id = $1",
-      [id],
-    );
-    expect(attempts.rows).toEqual([{ attempts: 1 }]);
-  });
-
-  it("writes once for a turn, however many reflections are spawned", async () => {
-    const curated: Curated = {
-      replies: [entry("check the plan before refunding; the refund tool is the system's")],
-      runs: [],
-    };
-    const h = await harness({
-      runtime: scripted(curated),
-      judgments: [verdict([])],
-      modelKeys: async () => "key-0123456789",
-      echo: false,
-    });
-    const t = await h.tenant("acme");
-    const turn = await finishedTurn(h, t, "I want to cancel");
-
-    const first = await h.spawn(t, "reflect-conversation", {
-      conversationId: turn.id,
-      seq: turn.seq,
-    });
-    const done = await reflected(t, first);
-    // A second task for the same turn is a retry of the same work: the stored reflection answers, the curator is not paid again.
-    const second = await h.spawn(t, "reflect-conversation", {
-      conversationId: turn.id,
-      seq: turn.seq,
-    });
-    const again = await reflected(t, second);
-    expect(again.result).toEqual(done.result);
-    expect(curated.runs).toHaveLength(1);
-    expect(await listLessons(t.ctx.db)).toHaveLength(1);
-  });
-
-  it("refines a lesson when the same cue carries a different operation, pending under human approval", async () => {
-    const curated: Curated = {
-      replies: [
-        entry("check the plan before refunding; the refund tool is the system's"),
-        entry("ask for the account id before any refund; the account lookup is the system's"),
-      ],
-      runs: [],
-    };
-    const h = await harness({
-      runtime: scripted(curated),
-      judgments: [verdict([])],
-      modelKeys: async () => "key-0123456789",
-      echo: false,
-    });
-    const t = await h.tenant("acme");
-    const cancellation = await finishedTurn(h, t, "I want to cancel");
-
-    const firstId = await h.spawn(t, "reflect-conversation", {
-      conversationId: cancellation.id,
-      seq: cancellation.seq,
-    });
-    const firstTask = await reflected(t, firstId);
-    const firstLesson = (firstTask.result as { lessonId: string }).lessonId;
-
-    const second = await finishedTurn(h, t, "I want to cancel again");
-    const secondId = await h.spawn(t, "reflect-conversation", {
-      conversationId: second.id,
-      seq: second.seq,
-    });
-    const secondTask = await reflected(t, secondId);
-    const secondLesson = (secondTask.result as { lessonId: string }).lessonId;
-    // The same lesson, refined: under human approval the better text waits as its next revision (ADR 0028).
-    expect(secondLesson).toBe(firstLesson);
-    const current = await getLesson(t.ctx.db, firstLesson);
-    expect(current).toMatchObject({
-      status: "proposed",
-      revision: 1,
-      pendingRevision: 2,
-      observations: 2,
-      cue: "a customer asks to cancel a subscription",
-      lesson: "check the plan before refunding; the refund tool is the system's",
-    });
-    expect(await readLessonRevisions(t.ctx.db, [{ id: firstLesson, revision: 2 }])).toMatchObject([
-      { lesson: "ask for the account id before any refund; the account lookup is the system's" },
-    ]);
-    expect((await listLessons(t.ctx.db)).map((lesson) => lesson.id)).toEqual([firstLesson]);
-  });
-
-  it("shows the curator the turn only: no grader, rubric or score, and no tools", async () => {
-    const curated: Curated = {
-      replies: [entry("check the plan before refunding; the refund tool is the system's")],
-      runs: [],
-    };
-    const h = await harness({
-      runtime: scripted(curated),
-      judgments: [verdict([])],
-      modelKeys: async () => "key-0123456789",
-      echo: false,
-    });
-    const t = await h.tenant("acme");
-    const turn = await finishedTurn(h, t, "I want to cancel");
-
-    const id = await h.spawn(t, "reflect-conversation", {
-      conversationId: turn.id,
-      seq: turn.seq,
-    });
-    await reflected(t, id);
-
-    const run = curated.runs[0];
-    expect(run?.tools).toEqual([]);
-    // The prompt's contract, in git: at most one entry, and trust calibrated elsewhere.
-    expect(run?.system).toContain("There is no grader, rubric, or score in a turn");
-    expect(run?.system).toContain("whether it helps is measured later, by evals, not by you");
-    // What the curator read is this turn's transcript, not a score or a hidden answer.
-    expect(run?.history).toContain("I want to cancel");
-    expect(run?.history).toContain("outcome: completed");
   });
 });
 
@@ -3825,40 +3706,6 @@ describe("experience evaluation (Plan 0008 E5)", () => {
     };
   }
 
-  /** A curator whose one reply is the same lesson each time. */
-  function curating(reply: string): AgentRuntime {
-    const turns = createDevelopmentRuntime();
-    return {
-      name: "curating",
-      async *run(run) {
-        if (run.system !== CURATOR_SYSTEM_PROMPT) {
-          yield* turns.run(run);
-          return;
-        }
-        yield { type: "run_start" };
-        yield {
-          type: "message_end",
-          message: {
-            role: "assistant",
-            model: run.model,
-            stopReason: "end",
-            content: [{ type: "text", text: reply }],
-            usage: { inputTokens: 100, outputTokens: 20 },
-          },
-        };
-        yield { type: "run_end", reason: "done" };
-      },
-    };
-  }
-
-  const entry = JSON.stringify({
-    cue: "a customer asks to cancel a subscription",
-    lesson: "check the plan before refunding; the refund tool is the system's",
-    kind: "procedure",
-    component: "system",
-    evidence: "the agent refunded first and the customer asked again",
-  });
-
   async function liveLesson(t: Tenant, conversationId: string) {
     return (
       await upsertLesson(t.ctx.db, {
@@ -3881,41 +3728,15 @@ describe("experience evaluation (Plan 0008 E5)", () => {
     return { id: conversation.id, seq };
   }
 
-  it("spawns one background reflection after a turn only when experience is enabled", async () => {
+  it("indexes only a chat, and decides on reflecting only on a chat (an eval case's turn is its case's to decide)", async () => {
     const h = await harness({
-      runtime: curating(entry),
+      reflect: true,
       modelKeys: async () => "key-0123456789",
-      judgments: [compares(["helped"])],
       echo: false,
     });
     const t = await h.tenant("acme");
-    await updateExperienceSettings(t.ctx.db, { injectionEnabled: true, mode: "inject" });
-    const turn = await finished(h, t);
-
-    const reflection = await eventually("the background reflection", async () => {
-      const { rows } = await t.ctx.db.query<{ task_id: string }>(
-        "select task_id from absurd.t_reflect where task_name = 'reflect-conversation'",
-      );
-      const id = rows[0]?.task_id;
-      if (!id) return false;
-      const task = await readTask(t.ctx.db, "reflect-conversation", id);
-      return task && ["completed", "failed"].includes(task.state) ? task : false;
-    });
-    expect(reflection.state).toBe("completed");
-    expect(reflection.params).toEqual({ conversationId: turn.id, seq: turn.seq });
-    expect(reflection.result).toMatchObject({ outcome: "recorded" });
-    expect(await listLessons(t.ctx.db)).toHaveLength(1);
-    // One turn is one reflection, whatever the retry or the console's own click: the idempotency key is the turn.
-    const { rows } = await t.ctx.db.query<{ count: number }>(
-      "select count(*)::int as count from absurd.t_reflect where task_name = 'reflect-conversation'",
-    );
-    expect(rows[0]?.count).toBe(1);
-  });
-
-  it("indexes only a chat, and never reflects on a reflection", async () => {
-    const h = await harness({ modelKeys: async () => "key-0123456789", echo: false });
-    const t = await h.tenant("acme");
-    await updateExperienceSettings(t.ctx.db, { injectionEnabled: true, mode: "shadow" });
+    // Every passed turn is sampled here, so only the kind decides.
+    await updateExperienceSettings(t.ctx.db, { passedRate: 1 });
     const followUps: Record<string, string[]> = {};
     for (const kind of ["chat", "eval", "reflection"] as const) {
       const conversation = await insertConversation(t.ctx.db, {
@@ -3936,21 +3757,10 @@ describe("experience evaluation (Plan 0008 E5)", () => {
       followUps[kind] = rows.map((row) => row.task_name);
     }
     expect(followUps).toEqual({
-      chat: ["index-conversation", "reflect-conversation"],
-      eval: ["reflect-conversation"],
+      chat: ["index-conversation", "reflect-turn"],
+      eval: [],
       reflection: [],
     });
-  });
-
-  it("spawns no reflection when experience is off", async () => {
-    const h = await harness({ runtime: curating(entry), modelKeys: async () => "key-0123456789" });
-    const t = await h.tenant("acme");
-    await finished(h, t);
-    await sleep(300);
-    const { rows } = await t.ctx.db.query<{ count: number }>(
-      "select count(*)::int as count from absurd.t_reflect where task_name = 'reflect-conversation'",
-    );
-    expect(rows[0]?.count).toBe(0);
   });
 
   it("probes a read-only turn, compares the two answers, and adds a contrast evidence row", async () => {
@@ -4220,7 +4030,7 @@ describe("eval runs (run-eval, run-eval-case)", () => {
 
   it("runs each case as a real eval turn and completes the run with its totals", async () => {
     const systems: string[] = [];
-    const h = await harness({ runtime: scriptedModel(systems), echo: false });
+    const h = await harness({ reflect: true, runtime: scriptedModel(systems), echo: false });
     const t = await h.tenant("acme");
     const { run } = await startedRun(h, t, [
       userCase("nfl", "Which NFL team plays in Minnesota? The Vikings", [
@@ -4250,7 +4060,12 @@ describe("eval runs (run-eval, run-eval-case)", () => {
     const wrong = done.results.find((result) => result.caseName === "wrong");
     expect(wrong?.checks[0]?.reason).toContain("does not contain");
     // Each case ran in an eval conversation of its own, rendered from the run's body with the case's variables.
-    expect(systems.sort()).toEqual(["You help Ada.", "You help everyone.", "You help everyone."]);
+    // (The failed case's reflection runs on the same model; its run is not a case's.)
+    expect(systems.filter((system) => system !== REFLECTOR_PROMPT).sort()).toEqual([
+      "You help Ada.",
+      "You help everyone.",
+      "You help everyone.",
+    ]);
     const history = done.results.find((result) => result.caseName === "history");
     expect(history?.seq).toBe(3);
     if (!history?.conversationId) throw new Error("the case has no conversation");
@@ -4260,8 +4075,17 @@ describe("eval runs (run-eval, run-eval-case)", () => {
       "user",
       "assistant",
     ]);
+    // A failed case is the clearest reason to reflect (ADR 0028): sampled at its rate of 1; a passed one at 0.
+    const decided = async (caseName: string) => {
+      const result = done.results.find((r) => r.caseName === caseName);
+      return eventually(`${caseName}'s decision`, () =>
+        getReflectionDecision(t.ctx.db, result?.conversationId ?? "", result?.seq ?? 0),
+      );
+    };
+    expect(await decided("wrong")).toMatchObject({ class: "failed_check", rate: 1, sampled: true });
+    expect(await decided("nfl")).toMatchObject({ class: "passed", rate: 0, sampled: false });
     const kinds = await t.ctx.db.query<{ kind: string; count: number }>(
-      "select kind, count(*)::int as count from conversations group by kind",
+      "select kind, count(*)::int as count from conversations where kind = 'eval' group by kind",
     );
     expect(kinds.rows).toEqual([{ kind: "eval", count: 3 }]);
   });

@@ -1,61 +1,113 @@
-// A finished turn's follow-up work (Plan 0008 E5): the chat search index, and — only when the tenant turned experience
-// on — a background reflection of the turn. Both are spawned in one tenant transaction, each idempotent per turn, so a
-// retried turn or a person's own reflection is the same task. Neither can fail the turn: they are logged and dropped.
+// A finished turn's follow-up work (ADR 0021, 0028): the chat search index for a completed chat, and the reflection
+// decision for every finished `chat` turn (an eval case's turn is decided by its case task, once its checks are known;
+// a reflection's never). The decision is sampled per class of turn, recorded whether or not it samples, and spawns
+// `reflect-turn` when it does, in one tenant transaction. Nothing here can fail the turn: it is logged and dropped.
+
 import { hintTenantWork } from "@kerby/control-plane";
 import type { ConversationRecord } from "@kerby/conversations";
 import type { TenantContext } from "@kerby/db";
 import { spawnInTx } from "@kerby/durable";
-import { MAX_REFLECTIONS_PER_TURN, readExperienceSettings } from "@kerby/experience";
+import {
+  type ReflectionClass,
+  readExperienceSettings,
+  readReflectionOverride,
+  recordReflectionDecision,
+  reflectionDraw,
+} from "@kerby/experience";
 import { errorFields, log } from "@kerby/observability";
 import type { WorkerDeps } from "../types/index.ts";
 
-/** Whether the tenant's experience library is on; an unmigrated tenant is off, never a failed turn. */
-async function experienceEnabled(ctx: TenantContext): Promise<boolean> {
-  try {
-    // Until sampling (plan 0010 R2), a turn is reflected on only where injection is on, as before the switches split.
-    return (await readExperienceSettings(ctx.db)).injectionEnabled;
-  } catch (error) {
-    log("warn", "could not read experience settings after a turn", errorFields(error));
-    return false;
-  }
+/** How a turn ended, as its class reads it. */
+export type TurnEnd = {
+  outcome: "completed" | "failed" | "refused" | "blocked";
+  /** A tool call returned an error, or a guardrail stopped one. */
+  toolTrouble: boolean;
+};
+
+/**
+ * A finished turn's class (ADR 0028): an eval case that failed is `failed_check`; a turn that failed or was refused, or
+ * whose tool call errored or was stopped, is a `signal`; anything else (a blocked user message too: not the agent's
+ * mistake) `passed`.
+ */
+export function classify(end: TurnEnd, failedCheck = false): ReflectionClass {
+  if (failedCheck) return "failed_check";
+  if (end.outcome === "failed" || end.outcome === "refused" || end.toolTrouble) return "signal";
+  return "passed";
 }
 
 /**
- * Queue what follows a turn: `index-conversation` through `lastSeq` for a chat (an eval case or a reflection is not
- * something to search, ADR 0027), and when experience is enabled one `reflect-conversation` for the turn that started at
- * `turnSeq`, never of a reflection. The task idempotency keys make repeats free.
+ * Decide whether to reflect on the turn that started at `seq`, record the decision and, when sampled, spawn its
+ * `reflect-turn` (idempotency `reflect:<conversation>:<seq>`), in one transaction. The rate is the prompt's own when
+ * it has one, else the tenant's; 0 while reflection is off. Never for a reflection. Returns whether it was sampled.
+ */
+export async function decideReflection(
+  ctx: TenantContext,
+  conversation: Pick<ConversationRecord, "id" | "kind" | "prompt">,
+  seq: number,
+  kind: ReflectionClass,
+): Promise<boolean> {
+  if (conversation.kind === "reflection") return false;
+  const settings = await readExperienceSettings(ctx.db);
+  const promptName = conversation.prompt?.name ?? null;
+  const rates =
+    (promptName ? await readReflectionOverride(ctx.db, promptName) : undefined) ?? settings;
+  const rate = !settings.reflectionEnabled
+    ? 0
+    : kind === "failed_check"
+      ? rates.failedCheckRate
+      : kind === "signal"
+        ? rates.signalRate
+        : rates.passedRate;
+  const draw = reflectionDraw(conversation.id, seq);
+  const sampled = draw < rate;
+  await ctx.db.transaction(async (tx) => {
+    await recordReflectionDecision(tx, {
+      conversationId: conversation.id,
+      seq,
+      class: kind,
+      rate,
+      draw,
+      sampled,
+      promptName,
+    });
+    if (sampled) {
+      await spawnInTx(
+        tx,
+        "reflect-turn",
+        { conversationId: conversation.id, seq },
+        { idempotencyKey: `reflect:${conversation.id}:${seq}` },
+      );
+    }
+  });
+  return sampled;
+}
+
+/**
+ * Queue what follows a finished turn: `index-conversation` through `lastSeq` for a completed chat (an eval case or a
+ * reflection is not something to search, ADR 0027), and the reflection decision for a chat. Repeats are free: the index
+ * task's key is its position, the decision is recorded once.
  */
 export async function enqueueAfterTurn(
   deps: WorkerDeps,
   ctx: TenantContext,
-  conversation: Pick<ConversationRecord, "id" | "kind">,
-  lastSeq: number,
-  turnSeq: number,
+  conversation: Pick<ConversationRecord, "id" | "kind" | "prompt">,
+  turn: { seq: number; lastSeq: number | null; end: TurnEnd },
 ): Promise<void> {
+  if (conversation.kind !== "chat") return;
   const conversationId = conversation.id;
   try {
-    const reflect = conversation.kind !== "reflection" && (await experienceEnabled(ctx));
-    const index = conversation.kind === "chat";
-    if (!reflect && !index) return;
-    await ctx.db.transaction(async (tx) => {
-      if (index) {
-        await spawnInTx(
+    if (turn.lastSeq !== null) {
+      const lastSeq = turn.lastSeq;
+      await ctx.db.transaction((tx) =>
+        spawnInTx(
           tx,
           "index-conversation",
           { conversationId },
           { idempotencyKey: `index:${conversationId}:${lastSeq}` },
-        );
-      }
-      // At most one reflection per turn: the cap the plan sets, and the turn's one idempotency key.
-      if (reflect && MAX_REFLECTIONS_PER_TURN > 0) {
-        await spawnInTx(
-          tx,
-          "reflect-conversation",
-          { conversationId, seq: turnSeq },
-          { idempotencyKey: `reflect:${conversationId}:${turnSeq}` },
-        );
-      }
-    });
+        ),
+      );
+    }
+    await decideReflection(ctx, conversation, turn.seq, classify(turn.end));
     // Mark the tenant due, so the due sweep finds the tasks even if the doorbell's NOTIFY is lost.
     await hintTenantWork(deps.control, ctx.tenantId).catch((error: unknown) => {
       log(

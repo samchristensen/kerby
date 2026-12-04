@@ -162,7 +162,8 @@ export class Conversations {
   /**
    * Add a user message and start the turn that answers it (`POST /v1/conversations/:id/messages`, 202). Returns at once
    * with the message's `seq`; the answer arrives later (see `ask`, `stream`, `waitForTurn`, or subscribe to events).
-   * 409 `conversation_busy` while a turn is queued or running: one turn at a time per conversation.
+   * 409 `conversation_busy` while a turn is queued or running: one turn at a time per conversation. 409 `not_a_chat` for
+   * an eval case's or a reflection's conversation, which take no messages.
    */
   post(id: string, content: MessageContent, options: Options = {}) {
     return this.#http.request({

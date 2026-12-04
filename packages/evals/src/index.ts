@@ -22,6 +22,7 @@ export {
   exportSuite,
   failRun,
   findEvalConversation,
+  findEvalResultByConversation,
   getCase,
   getRun,
   getSuite,
