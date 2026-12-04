@@ -102,3 +102,7 @@ Tick M2 to M6 in plan 0001, move nothing, and stop. M7 onward needs product deci
   message.created ... once each" failed 2 of 8 full `make test` runs with the assistant's `message.created` ordered before
   `conversation.created` (order is `(tx xid8, position)`, which should make that impossible). Four heavy reruns of the
   file did not reproduce it. Next step: log each row's `tx` when it fails.
+- 2026-12-04 Plan 0009 E7 (proof on a real stack) is blocked: it needs a real chat key and a real judgment key, and this
+  environment has neither (no provider variable, no key file). Everything else in it ran on the fake model (`make sdk-e2e`,
+  the console in a browser). To finish: `KERBY_FAKE_MODEL=0 KERBY_KEYLESS_PROVIDERS= KERBY_DEFAULT_MODEL=<provider>/<model>
+  make up`, put both keys, and follow E7.
