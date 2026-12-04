@@ -5,7 +5,7 @@ import { formatDateTime } from "../../../_components/format.ts";
 import { Badge, Card, DetailList, PageHeader } from "../../../_components/ui.tsx";
 import { consoleService } from "../../../_lib/console.ts";
 import { requireChatAccess } from "../../../_lib/session.ts";
-import { LessonActions, LessonEditor } from "../_components/case-file.tsx";
+import { LessonActions, LessonEditor, ProbeControl } from "../_components/case-file.tsx";
 import { parseMemorySearch } from "../query.ts";
 import { MemoryShell } from "../shell.tsx";
 
@@ -126,6 +126,14 @@ export default async function LessonPage({
                           {JSON.stringify(evidence.edit, null, 2)}
                         </pre>
                       ) : null}
+                      <span className="mt-2 block">
+                        <ProbeControl
+                          lessonId={lesson.id}
+                          conversationId={evidence.conversationId}
+                          seq={evidence.seq}
+                          disabled={lesson.status === "retired"}
+                        />
+                      </span>
                     </span>
                     <span className="text-xs text-muted">
                       {evidence.kind} · {formatDateTime(evidence.createdAt)}

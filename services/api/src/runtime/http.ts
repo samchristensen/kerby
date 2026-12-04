@@ -1,6 +1,7 @@
 // The tenant-facing API. Every route but /healthz authenticates a bearer credential (an API key, or the console's session
 // token for a signed-in person), runs as that credential's tenant, and declares the scope it needs (ADR 0020).
 import {
+  AblationRequestSchema,
   CreateConversationRequestSchema,
   CreatePromptRequestSchema,
   CreateSubscriptionRequestSchema,
@@ -18,6 +19,7 @@ import {
   ListPromptsQuerySchema,
   ModelProviderSchema,
   PostMessageRequestSchema,
+  ProbeLessonRequestSchema,
   PromptLabelSchema,
   PromptNameSchema,
   PromptVersionParamSchema,
@@ -109,12 +111,17 @@ import {
   type StreamItem,
 } from "../service/conversations.ts";
 import {
+  ablateExperienceLesson,
   acceptExperienceLesson,
+  getExperienceAblation,
+  getExperienceEffect,
   getExperienceLesson,
+  getExperienceProbe,
   getExperienceSettings,
   getReflection,
   listExperienceLessons,
   previewExperience,
+  probeExperienceLesson,
   putExperienceSettings,
   reflectOnTurn,
   rejectExperienceLesson,
@@ -200,6 +207,9 @@ const REFLECT_BODY_BYTES = 1_024;
 
 /** Body limit for a lesson edit: a cue and an operation, both far under their caps. */
 const LESSON_BODY_BYTES = 16_384;
+
+/** Body limit for an ablation: at most ten conversation ids. */
+const ABLATION_BODY_BYTES = 2_048;
 
 const encoder = new TextEncoder();
 
@@ -820,6 +830,14 @@ export function createApiApp(deps: ApiDeps): FetchHandler {
     ],
     [
       "GET",
+      "/v1/experience/effect",
+      // The effect view is tenant-wide, like the library itself: scope `admin`.
+      authed("GET /v1/experience/effect", "admin", async (_request, _params, principal) =>
+        json(200, await inTenant(principal, (ctx) => getExperienceEffect(ctx))),
+      ),
+    ],
+    [
+      "GET",
       "/v1/experience/lessons",
       // The review loop is tenant-wide, beside judgments and model keys: scope `admin`.
       authed("GET /v1/experience/lessons", "admin", async (request, _params, principal) => {
@@ -896,6 +914,48 @@ export function createApiApp(deps: ApiDeps): FetchHandler {
     ],
     [
       "POST",
+      "/v1/experience/lessons/:id/probe",
+      authed(
+        "POST /v1/experience/lessons/:id/probe",
+        "admin",
+        async (request, params, principal) => {
+          const id = z.uuid().safeParse(params.id);
+          if (!id.success) throw new HttpError(404, "not_found", "lesson not found");
+          const body = await readJson(request, ProbeLessonRequestSchema, {
+            maxBytes: REFLECT_BODY_BYTES,
+          });
+          return json(
+            202,
+            await inTenant(principal, (ctx) =>
+              probeExperienceLesson(deps, ctx, principal, id.data, body),
+            ),
+          );
+        },
+      ),
+    ],
+    [
+      "POST",
+      "/v1/experience/lessons/:id/ablation",
+      authed(
+        "POST /v1/experience/lessons/:id/ablation",
+        "admin",
+        async (request, params, principal) => {
+          const id = z.uuid().safeParse(params.id);
+          if (!id.success) throw new HttpError(404, "not_found", "lesson not found");
+          const body = await readJson(request, AblationRequestSchema, {
+            maxBytes: ABLATION_BODY_BYTES,
+          });
+          return json(
+            202,
+            await inTenant(principal, (ctx) =>
+              ablateExperienceLesson(deps, ctx, principal, id.data, body),
+            ),
+          );
+        },
+      ),
+    ],
+    [
+      "POST",
       "/v1/experience/lessons/:id/reject",
       authed(
         "POST /v1/experience/lessons/:id/reject",
@@ -957,6 +1017,27 @@ export function createApiApp(deps: ApiDeps): FetchHandler {
           200,
           await inTenant(principal, (ctx) => getReflection(ctx, principal, id.data)),
         );
+      }),
+    ],
+    [
+      "GET",
+      "/v1/experience/probes/:id",
+      authed("GET /v1/experience/probes/:id", "admin", async (_request, params, principal) => {
+        const id = z.uuid().safeParse(params.id);
+        if (!id.success) throw new HttpError(404, "not_found", "probe not found");
+        return json(
+          200,
+          await inTenant(principal, (ctx) => getExperienceProbe(ctx, principal, id.data)),
+        );
+      }),
+    ],
+    [
+      "GET",
+      "/v1/experience/ablations/:id",
+      authed("GET /v1/experience/ablations/:id", "admin", async (_request, params, principal) => {
+        const id = z.uuid().safeParse(params.id);
+        if (!id.success) throw new HttpError(404, "not_found", "ablation not found");
+        return json(200, await inTenant(principal, (ctx) => getExperienceAblation(ctx, id.data)));
       }),
     ],
     [

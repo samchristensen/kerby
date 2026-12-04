@@ -19,12 +19,12 @@ import {
 import type { TenantContext } from "@kerby/db";
 import { holdsRun, type RunContext, type TaskParams } from "@kerby/durable";
 import { notifyDispatchers } from "@kerby/events";
-import { recordLessonEffect, recordLessonUses } from "@kerby/experience";
+import { recordLessonEffect, recordLessonUses, recordTurnExperience } from "@kerby/experience";
 import { alert, errorFields, log } from "@kerby/observability";
 import type { WorkerDeps } from "../types/index.ts";
 import { experienceForTurn, userText } from "./experience.ts";
+import { enqueueAfterTurn } from "./follow-up.ts";
 import { checkUserMessage, guardToolCall } from "./guardrails.ts";
-import { enqueueIndexing } from "./indexing.ts";
 import { interruptedResult, turnTools } from "./tools.ts";
 import { TraceRecorder, traceOf } from "./trace.ts";
 
@@ -256,25 +256,42 @@ export async function runTurn(
         )
       : { enabled: false, mode: "shadow" as const, block: "", lessons: [] };
     let system = conversation.system;
-    if (experience.enabled && experience.block !== "") {
-      if (experience.mode === "shadow") {
-        // What would have been injected, by id and size only: the shadow turn's messages stay identical to today's.
-        log("info", "experience shadow: the block was not injected", {
-          conversationId,
-          lessonIds: experience.lessons.map((lesson) => lesson.id).join(","),
-          characters: experience.block.length,
-        });
-      } else {
-        system =
-          conversation.system === ""
-            ? experience.block
-            : `${conversation.system}\n\n${experience.block}`;
-        injectedLessonIds = experience.lessons.map((lesson) => lesson.id);
-        try {
-          // A step, so a retried turn counts its uses once.
-          await run.step("experience:uses", () => recordLessonUses(ctx.db, injectedLessonIds));
-        } catch (error) {
-          log("warn", "could not count a lesson's use", errorFields(error));
+    if (experience.enabled) {
+      // The effect view's per-turn measurement: the block's size even when nothing matched. A step, so a retried turn
+      // records once, and never a failed turn for a bookkeeping row (Plan 0008 E5).
+      try {
+        await run.step("experience:turn", () =>
+          recordTurnExperience(ctx.db, {
+            conversationId,
+            seq: params.seq,
+            mode: experience.mode,
+            lessons: experience.lessons.length,
+            characters: experience.block.length,
+          }),
+        );
+      } catch (error) {
+        log("warn", "could not record a turn's experience measurement", errorFields(error));
+      }
+      if (experience.block !== "") {
+        if (experience.mode === "shadow") {
+          // What would have been injected, by id and size only: the shadow turn's messages stay identical to today's.
+          log("info", "experience shadow: the block was not injected", {
+            conversationId,
+            lessonIds: experience.lessons.map((lesson) => lesson.id).join(","),
+            characters: experience.block.length,
+          });
+        } else {
+          system =
+            conversation.system === ""
+              ? experience.block
+              : `${conversation.system}\n\n${experience.block}`;
+          injectedLessonIds = experience.lessons.map((lesson) => lesson.id);
+          try {
+            // A step, so a retried turn counts its uses once.
+            await run.step("experience:uses", () => recordLessonUses(ctx.db, injectedLessonIds));
+          } catch (error) {
+            log("warn", "could not count a lesson's use", errorFields(error));
+          }
         }
       }
     }
@@ -353,8 +370,9 @@ export async function runTurn(
       messages: persisted,
       attempt: run.attempt,
     });
-    // The chat search index lags the turn on its own queue (ADR 0021); the turn is done whatever happens there.
-    await enqueueIndexing(deps, ctx, conversationId, nextSeq - 1);
+    // The search index and (when experience is on) a background reflection follow on their own queues; the turn is
+    // done whatever happens there (ADR 0021, Plan 0008 E5).
+    await enqueueAfterTurn(deps, ctx, conversationId, nextSeq - 1, params.seq);
   } catch (caught) {
     const error =
       caught instanceof Error && scrub(caught.message) !== caught.message

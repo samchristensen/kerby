@@ -389,10 +389,14 @@ export async function readHistory(
   blobs: Blobs,
   conversationId: string,
   budgetBytes: number,
+  /** Only messages at or before this seq: the history a turn that started there was given (Plan 0008 E5). */
+  through?: number,
 ): Promise<History> {
   const all = await listMessageRowsNewestFirst(ctx.db, conversationId);
   // A blocked message and its refusal keep their positions in the index but are never shown to the model again.
-  const rows = all.filter((row) => row.blockedBy === null);
+  const rows = all.filter(
+    (row) => row.blockedBy === null && (through === undefined || row.seq <= through),
+  );
   let keep = 0;
   let bytes = 0;
   let pending = 0;

@@ -3367,6 +3367,14 @@ describe("experience injection", () => {
       losses: 0,
       lastUsedAt: expect.any(Date),
     });
+    // The effect view's measurement: one inject row with the line's exact size.
+    const measured = await t.ctx.db.query(
+      "select mode, lessons, characters from experience_turns where conversation_id = $1 and seq = 1",
+      [conversation.id],
+    );
+    expect(measured.rows).toEqual([
+      { mode: "inject", lessons: 1, characters: formatLessonLine(lesson).length },
+    ]);
   });
 
   it("never injects a proposed lesson", async () => {
@@ -3444,6 +3452,14 @@ describe("experience injection", () => {
       lessonIds: lesson.id,
       characters: formatLessonLine(lesson).length,
     });
+    // Shadow is measured too, so the effect view can say what enabling would cost; it is never counted as injected.
+    const measured = await t.ctx.db.query(
+      "select mode, lessons, characters from experience_turns where conversation_id = $1 and seq = 1",
+      [conversation.id],
+    );
+    expect(measured.rows).toEqual([
+      { mode: "shadow", lessons: 1, characters: formatLessonLine(lesson).length },
+    ]);
   });
 
   it("leaves a turn without lessons byte-identical to before", async () => {
@@ -3481,6 +3497,326 @@ describe("experience injection", () => {
       block: formatLessonLine(lesson),
       lessons: [{ id: lesson.id, line: formatLessonLine(lesson) }],
     });
+  });
+});
+
+describe("experience evaluation (Plan 0008 E5)", () => {
+  type Harness = Awaited<ReturnType<typeof harness>>;
+  type Tenant = Awaited<ReturnType<Harness["tenant"]>>;
+
+  /** The replay runtime: an answer that differs when the injected lesson line is in the system prompt. */
+  function replaying(systems: string[]): AgentRuntime {
+    return {
+      name: "replaying",
+      async *run(run) {
+        systems.push(run.system);
+        const withLesson = run.system.includes("→");
+        yield { type: "run_start" };
+        yield {
+          type: "message_end",
+          message: {
+            role: "assistant",
+            model: run.model,
+            stopReason: "end",
+            content: [
+              { type: "text", text: withLesson ? "the answer with the lesson" : "the base answer" },
+            ],
+            usage: { inputTokens: 10, outputTokens: 5 },
+          },
+        };
+        yield { type: "run_end", reason: "done" };
+      },
+    };
+  }
+
+  /** A judgment that answers a reflection's verdict or a probe's comparison; comparisons use `choices` in order. */
+  function compares(choices: string[]): JudgmentProvider {
+    let call = 0;
+    return {
+      id: "typesafe",
+      async judge(run) {
+        if ("verdict" in run.questions) {
+          return {
+            type: "answered",
+            model: "jev-test",
+            answers: {
+              verdict: {
+                type: "choice",
+                choice: "helped",
+                confidence: 0.8,
+                probabilities: {
+                  helped: 0.8,
+                  hurt: 0.05,
+                  no_observed_effect: 0.1,
+                  confounded: 0.05,
+                },
+              },
+              confidence: {
+                type: "score",
+                score: 7,
+                confidence: 0.8,
+                probabilities: [0, 0, 0, 0, 0, 0, 0.8, 0.2, 0, 0],
+              },
+            },
+            usage: { inputTokens: 50, outputTokens: 5 },
+          };
+        }
+        const choice = choices[call++] ?? "confounded";
+        return {
+          type: "answered",
+          model: "jev-test",
+          answers: {
+            comparison: {
+              type: "choice",
+              choice,
+              confidence: 0.8,
+              probabilities: { better: 0.8, same: 0.05, worse: 0.05, confounded: 0.1 },
+            },
+          },
+          usage: { inputTokens: 50, outputTokens: 5 },
+        };
+      },
+    };
+  }
+
+  /** A curator whose one reply is the same lesson each time. */
+  function curating(reply: string): AgentRuntime {
+    const turns = createDevelopmentRuntime();
+    return {
+      name: "curating",
+      async *run(run) {
+        if (run.system !== CURATOR_SYSTEM_PROMPT) {
+          yield* turns.run(run);
+          return;
+        }
+        yield { type: "run_start" };
+        yield {
+          type: "message_end",
+          message: {
+            role: "assistant",
+            model: run.model,
+            stopReason: "end",
+            content: [{ type: "text", text: reply }],
+            usage: { inputTokens: 100, outputTokens: 20 },
+          },
+        };
+        yield { type: "run_end", reason: "done" };
+      },
+    };
+  }
+
+  const entry = JSON.stringify({
+    cue: "a customer asks to cancel a subscription",
+    lesson: "check the plan before refunding; the refund tool is the system's",
+    kind: "procedure",
+    component: "system",
+    evidence: "the agent refunded first and the customer asked again",
+  });
+
+  async function liveLesson(t: Tenant, conversationId: string) {
+    return (
+      await upsertLesson(t.ctx.db, {
+        kind: "procedure",
+        component: "system",
+        cue: "a customer asks to cancel a subscription",
+        lesson: "check the plan before refunding; the refund tool is the system's",
+        scope: "global",
+        status: "live",
+        verdict: "confounded",
+        confidence: 0.6,
+        evidence: { conversationId, seq: 1, kind: "adopted" },
+      })
+    ).lesson;
+  }
+
+  async function finished(h: Harness, t: Tenant): Promise<{ id: string; seq: number }> {
+    const conversation = await h.conversation(t, []);
+    const seq = await h.post(t, conversation.id, "I want to cancel my plan");
+    await h.settled(t, conversation.id, 2);
+    return { id: conversation.id, seq };
+  }
+
+  it("spawns one background reflection after a turn only when experience is enabled", async () => {
+    const h = await harness({
+      runtime: curating(entry),
+      modelKeys: async () => "key-0123456789",
+      judgments: [compares(["helped"])],
+      echo: false,
+    });
+    const t = await h.tenant("acme");
+    await updateExperienceSettings(t.ctx.db, { enabled: true, mode: "inject" });
+    const turn = await finished(h, t);
+
+    const reflection = await eventually("the background reflection", async () => {
+      const { rows } = await t.ctx.db.query<{ task_id: string }>(
+        "select task_id from absurd.t_reflect where task_name = 'reflect-conversation'",
+      );
+      const id = rows[0]?.task_id;
+      if (!id) return false;
+      const task = await readTask(t.ctx.db, "reflect-conversation", id);
+      return task && ["completed", "failed"].includes(task.state) ? task : false;
+    });
+    expect(reflection.state).toBe("completed");
+    expect(reflection.params).toEqual({ conversationId: turn.id, seq: turn.seq });
+    expect(reflection.result).toMatchObject({ outcome: "entry" });
+    expect(await listLessons(t.ctx.db)).toHaveLength(1);
+    // One turn is one reflection, whatever the retry or the console's own click: the idempotency key is the turn.
+    const { rows } = await t.ctx.db.query<{ count: number }>(
+      "select count(*)::int as count from absurd.t_reflect where task_name = 'reflect-conversation'",
+    );
+    expect(rows[0]?.count).toBe(1);
+  });
+
+  it("spawns no reflection when experience is off", async () => {
+    const h = await harness({ runtime: curating(entry), modelKeys: async () => "key-0123456789" });
+    const t = await h.tenant("acme");
+    await finished(h, t);
+    await sleep(300);
+    const { rows } = await t.ctx.db.query<{ count: number }>(
+      "select count(*)::int as count from absurd.t_reflect where task_name = 'reflect-conversation'",
+    );
+    expect(rows[0]?.count).toBe(0);
+  });
+
+  it("probes a read-only turn, compares the two answers, and adds a contrast evidence row", async () => {
+    const systems: string[] = [];
+    const h = await harness({
+      runtime: replaying(systems),
+      judgments: [compares(["better"])],
+      modelKeys: async () => "key-0123456789",
+      echo: false,
+    });
+    const t = await h.tenant("acme");
+    const turn = await finished(h, t);
+    const lesson = await liveLesson(t, turn.id);
+
+    const id = await h.spawn(t, "probe-lesson", {
+      lessonId: lesson.id,
+      conversationId: turn.id,
+      seq: turn.seq,
+    });
+    const task = await eventually("the probe", async () => {
+      const task = await readTask(t.ctx.db, "probe-lesson", id);
+      return task && ["completed", "failed"].includes(task.state) ? task : false;
+    });
+    expect(task.state).toBe("completed");
+    expect(task.result).toMatchObject({ outcome: "probed", verdict: "better" });
+
+    // The base answer, then the same turn with exactly one lesson line, then the comparison.
+    expect(systems).toHaveLength(3);
+    expect(systems[1]).toBe("Be brief.");
+    expect(systems[2]).toBe(`Be brief.\n\n${formatLessonLine(lesson)}`);
+    const stored = await getLesson(t.ctx.db, lesson.id);
+    expect(stored?.evidence).toHaveLength(2);
+    expect(stored?.evidence.at(-1)).toMatchObject({
+      conversationId: turn.id,
+      seq: turn.seq,
+      kind: "contrast",
+      edit: { probe: { verdict: "better", taskId: id } },
+    });
+  });
+
+  it("never replays a turn that called a write tool", async () => {
+    const systems: string[] = [];
+    const writeCall: AgentRuntime = {
+      name: "write-call",
+      async *run(run) {
+        systems.push(run.system);
+        yield { type: "run_start" };
+        yield {
+          type: "message_end",
+          message: {
+            role: "assistant",
+            model: run.model,
+            stopReason: "tool_use",
+            content: [{ type: "tool_call", id: "call-1", name: "crm__send", input: {} }],
+          },
+        };
+        yield { type: "run_end", reason: "done" };
+      },
+    };
+    const h = await harness({
+      runtime: writeCall,
+      judgments: [compares(["better"])],
+      modelKeys: async () => "key-0123456789",
+      echo: false,
+    });
+    const t = await h.tenant("acme");
+    const server = await createToolServer(t.ctx.db, {
+      slug: "crm",
+      url: "https://mcp.invalid/mcp",
+      auth: { kind: "none" },
+    });
+    await recordSync(t.ctx.db, server.id, {
+      tools: [
+        {
+          name: "send",
+          definition: { description: "Send a message.", inputSchema: { type: "object" } },
+        },
+      ],
+    });
+    await updateTool(t.ctx.db, server.id, "send", { enabled: true, effect: "write" });
+    const conversation = await h.conversation(t, ["crm/send"]);
+    const seq = await h.post(t, conversation.id, "send it");
+    await h.settled(t, conversation.id, 2);
+    const lesson = await liveLesson(t, conversation.id);
+
+    const id = await h.spawn(t, "probe-lesson", {
+      lessonId: lesson.id,
+      conversationId: conversation.id,
+      seq,
+    });
+    const task = await eventually("the probe", async () => {
+      const task = await readTask(t.ctx.db, "probe-lesson", id);
+      return task && ["completed", "failed"].includes(task.state) ? task : false;
+    });
+    expect(task.state).toBe("completed");
+    expect(task.result).toEqual({
+      outcome: "skipped",
+      reason: "the turn called crm__send, which is not read-only",
+    });
+    // Only the original turn ran: no replay, no comparison, no evidence copied.
+    expect(systems).toHaveLength(1);
+    expect((await getLesson(t.ctx.db, lesson.id))?.evidence).toHaveLength(1);
+  });
+
+  it("ablates a set of past conversations and reports the delta with its sample size", async () => {
+    const systems: string[] = [];
+    const h = await harness({
+      runtime: replaying(systems),
+      judgments: [compares(["better", "same"])],
+      modelKeys: async () => "key-0123456789",
+      echo: false,
+    });
+    const t = await h.tenant("acme");
+    const first = await finished(h, t);
+    const second = await finished(h, t);
+    const empty = await h.conversation(t, []);
+    const lesson = await liveLesson(t, first.id);
+
+    const id = await h.spawn(t, "ablate-lesson", {
+      lessonId: lesson.id,
+      conversationIds: [first.id, second.id, empty.id],
+    });
+    const task = await eventually("the ablation", async () => {
+      const task = await readTask(t.ctx.db, "ablate-lesson", id);
+      return task && ["completed", "failed"].includes(task.state) ? task : false;
+    });
+    expect(task.state).toBe("completed");
+    expect(task.result).toMatchObject({
+      samples: 2,
+      better: 1,
+      same: 1,
+      worse: 0,
+      confounded: 0,
+      skipped: 1,
+      delta: 0.5,
+    });
+    expect(task.result?.turns).toHaveLength(3);
+    expect(task.result?.turns.map((turn) => turn.verdict)).toEqual(["better", "same", null]);
+    // Each replayed conversation saw its base and then its lesson line; the empty one was never replayed.
+    expect(systems.filter((system) => system.includes("→"))).toHaveLength(2);
+    expect(systems).toHaveLength(2 + 4);
   });
 });
 

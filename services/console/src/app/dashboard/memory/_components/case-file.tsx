@@ -1,10 +1,10 @@
 "use client";
 // The case file's edit form and review actions (Plan 0008 E3): edit with the same lint accept runs, then accept,
 // reject with a reason, or retire. Every action is a server action through the console service.
-import type { Lesson } from "@kerby/contracts";
+import type { ExperienceProbe, Lesson } from "@kerby/contracts";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useActionState, useEffect, useState } from "react";
+import { useActionState, useEffect, useRef, useState } from "react";
 import type { FormFailure } from "../../../../types/index.ts";
 import { SubmitButton } from "../../../_components/client.tsx";
 import { Field } from "../../../_components/field.tsx";
@@ -13,6 +13,8 @@ import {
   acceptLessonAction,
   editLessonAction,
   type MemoryFormState,
+  probeAction,
+  probeLessonAction,
   rejectLessonAction,
   retireLessonAction,
 } from "../actions.ts";
@@ -223,6 +225,121 @@ function RetireButton({ id }: { id: string }) {
       {state && !state.ok && state.error ? <Alert tone="error">{state.error}</Alert> : null}
     </div>
   );
+}
+
+const PROBE_POLL_MS = 2_000;
+const PROBE_POLLS = 90;
+
+type ProbeState = ExperienceProbe | { status: "requesting" } | { status: "error"; error: string };
+
+/** Replay one evidence turn with and without this lesson; the comparison lands as another contrast row. */
+export function ProbeControl({
+  lessonId,
+  conversationId,
+  seq,
+  disabled,
+}: {
+  lessonId: string;
+  conversationId: string;
+  seq: number;
+  disabled: boolean;
+}) {
+  const router = useRouter();
+  const [state, setState] = useState<ProbeState | undefined>();
+  const [asking, setAsking] = useState(false);
+  const timer = useRef(0);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  const refreshOnDone = state?.status === "completed" || state?.status === "failed";
+  useEffect(() => {
+    if (refreshOnDone) router.refresh();
+  }, [refreshOnDone, router]);
+
+  const start = async () => {
+    setAsking(true);
+    setState({ status: "requesting" });
+    const started = await probeLessonAction(lessonId, conversationId, seq);
+    setAsking(false);
+    if (!started.ok) {
+      setState({ status: "error", error: started.error ?? "The probe was refused." });
+      return;
+    }
+    const id = started.id;
+    let polls = 0;
+    const poll = async () => {
+      polls++;
+      const probe = await probeAction(id).catch(() => undefined);
+      if (!probe) {
+        if (polls < PROBE_POLLS) timer.current = window.setTimeout(poll, PROBE_POLL_MS);
+        else setState({ status: "error", error: "The probe did not answer in time." });
+        return;
+      }
+      if (probe.status === "pending" || probe.status === "running") {
+        if (polls < PROBE_POLLS) {
+          setState(probe);
+          timer.current = window.setTimeout(poll, PROBE_POLL_MS);
+        } else {
+          setState({
+            status: "error",
+            error: "The probe did not answer in time; it may still finish.",
+          });
+        }
+        return;
+      }
+      setState(probe);
+    };
+    timer.current = window.setTimeout(poll, PROBE_POLL_MS / 2);
+  };
+
+  if (state === undefined) {
+    return (
+      <button
+        type="button"
+        disabled={disabled || asking}
+        onClick={start}
+        title={
+          disabled
+            ? "Retired lessons are read-only."
+            : "Replay this turn without and with the lesson, then compare the answers."
+        }
+        className="text-xs font-medium text-brand-text hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        Probe this turn
+      </button>
+    );
+  }
+  switch (state.status) {
+    case "requesting":
+    case "pending":
+    case "running":
+      return <span className="text-xs text-muted">Replaying…</span>;
+    case "completed":
+      return state.outcome === "probed" ? (
+        <span className="text-xs">
+          <span className="font-medium text-fg">{state.verdict?.replaceAll("_", " ")}</span>{" "}
+          <span className="text-muted">· contrast added</span>
+        </span>
+      ) : (
+        <span className="text-xs text-muted">Not replayed: {state.reason}</span>
+      );
+    case "failed":
+      return (
+        <span className="flex items-center gap-2 text-xs text-danger">
+          Probe failed
+          <button type="button" className="underline hover:no-underline" onClick={start}>
+            Try again
+          </button>
+        </span>
+      );
+    case "error":
+      return (
+        <span className="flex items-center gap-2 text-xs text-danger">
+          {state.error}
+          <button type="button" className="underline hover:no-underline" onClick={start}>
+            Try again
+          </button>
+        </span>
+      );
+  }
 }
 
 export function LessonActions({ lesson }: { lesson: Lesson }) {

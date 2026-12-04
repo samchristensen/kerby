@@ -10,6 +10,7 @@ import type { Answer, JudgmentOutcome, Question } from "@kerby/judgment";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import type { z } from "zod";
 import {
+  AblationRequestSchema,
   type AgentEventSchema,
   type AgentMessageSchema,
   type AnswerSchema,
@@ -17,6 +18,7 @@ import {
   CreateConversationRequestSchema,
   CreateToolServerRequestSchema,
   EventEnvelopeSchema,
+  ExperienceEffectSchema,
   ExperiencePreviewQuerySchema,
   ExperiencePreviewSchema,
   ExperienceSettingsSchema,
@@ -31,8 +33,10 @@ import {
   LessonSchema,
   LessonScopeSchema,
   ListLessonsQuerySchema,
+  MAX_ABLATION_CONVERSATIONS,
   MAX_QUESTIONS,
   PostMessageRequestSchema,
+  ProbeLessonRequestSchema,
   PromptLabelSchema,
   PromptNameSchema,
   PromptVersionParamSchema,
@@ -416,6 +420,55 @@ describe("experience library", () => {
       },
     ],
   };
+
+  it("parses the effect view, a probe and a bounded ablation", () => {
+    const effect = {
+      admission: { total: 4, entries: 1, noEntries: 3, rate: 0.25 },
+      confounding: { lessons: 2, confounded: 1, share: 0.5 },
+      injection: {
+        turns: 2,
+        injectedTurns: 1,
+        characters: 120,
+        averagePerTurn: 60,
+        budget: 1_200,
+        days: 30,
+      },
+      stale: [],
+      contradictions: [],
+      staleDays: 30,
+    };
+    expect(ExperienceEffectSchema.parse(effect)).toEqual(effect);
+    expect(
+      ExperienceEffectSchema.safeParse({
+        ...effect,
+        admission: { ...effect.admission, rate: 2 },
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ProbeLessonRequestSchema.parse({
+        conversationId: lesson.evidence[0]?.conversationId,
+        seq: 3,
+      }),
+    ).toEqual({ conversationId: lesson.evidence[0]?.conversationId, seq: 3 });
+    expect(
+      AblationRequestSchema.safeParse({ conversationIds: [lesson.evidence[0]?.conversationId] })
+        .success,
+    ).toBe(true);
+    expect(AblationRequestSchema.safeParse({ conversationIds: [] }).success).toBe(false);
+    expect(
+      AblationRequestSchema.safeParse({
+        conversationIds: Array.from({ length: MAX_ABLATION_CONVERSATIONS + 1 }, () =>
+          crypto.randomUUID(),
+        ),
+      }).success,
+    ).toBe(false);
+    expect(
+      AblationRequestSchema.safeParse({
+        conversationIds: [lesson.evidence[0]?.conversationId, lesson.evidence[0]?.conversationId],
+      }).success,
+    ).toBe(false);
+  });
 
   it("round-trips a lesson with its evidence and refuses a bad scope or status", () => {
     expect(LessonSchema.parse(lesson)).toEqual(lesson);

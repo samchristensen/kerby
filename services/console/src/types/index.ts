@@ -2,6 +2,9 @@ import type {
   AvailableTool,
   ConversationSummary,
   DeliveryAttempt,
+  ExperienceAblation,
+  ExperienceEffect,
+  ExperienceProbe,
   GetConversationResponse,
   Judgment,
   Lesson,
@@ -430,6 +433,25 @@ export type ConsoleService = {
   ): Promise<{ ok: true; id: string } | FormFailure>;
   /** One reflection's state for the chat's poll; undefined when the tenant has no such task. */
   reflection(access: ChatAccess, id: string): Promise<ReflectionView | undefined>;
+  /** The effect view's measurements (Plan 0008 E5). */
+  experienceEffect(access: ChatAccess): Promise<ExperienceEffect>;
+  /** Replay one finished turn without and with a lesson; the id is a `probe-lesson` task. */
+  probeLesson(
+    access: ChatAccess,
+    lessonId: string,
+    conversationId: string,
+    seq: number,
+  ): Promise<{ ok: true; id: string } | FormFailure>;
+  /** One probe's state for the case file's poll; undefined when the tenant has no such task. */
+  probe(access: ChatAccess, id: string): Promise<ExperienceProbe | undefined>;
+  /** Replay a set of conversations without and with a live lesson; the id is an `ablate-lesson` task. */
+  ablateLesson(
+    access: ChatAccess,
+    lessonId: string,
+    conversationIds: string[],
+  ): Promise<{ ok: true; id: string } | FormFailure>;
+  /** One ablation's state for the effect view's poll; undefined when the tenant has no such task. */
+  ablation(access: ChatAccess, id: string): Promise<ExperienceAblation | undefined>;
 
   // The Studio (ADR 0017): prompts and decision models, through the api with the person's session token.
   /** Every prompt of the tenant, by name; of one kind when `kind` is given. */

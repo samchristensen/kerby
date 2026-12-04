@@ -1827,4 +1827,111 @@ describe("memory", () => {
     reply = () => error(404, "not_found");
     expect(await h.service.reflection(h.access, "task-1")).toBeUndefined();
   });
+
+  it("reads the effect view, probes a turn, and ablates a set of conversations", async () => {
+    let reply: (request: Parameters<ApiClient>[0]) => Response = () => json(200, {});
+    const h = await memoryHarness((request) => reply(request));
+    const evidenceId = "2d3e4f5a-6b7c-4d8e-9f0a-1b2c3d4e5f60";
+    const createdAt = "2026-12-04T10:00:00.000Z";
+
+    reply = () =>
+      json(200, {
+        admission: { total: 4, entries: 1, noEntries: 3, rate: 0.25 },
+        confounding: { lessons: 2, confounded: 1, share: 0.5 },
+        injection: {
+          turns: 2,
+          injectedTurns: 1,
+          characters: 120,
+          averagePerTurn: 60,
+          budget: 1_200,
+          days: 30,
+        },
+        stale: [lesson],
+        contradictions: [],
+        staleDays: 30,
+      });
+    expect(await h.service.experienceEffect(h.access)).toMatchObject({
+      admission: { rate: 0.25 },
+      injection: { averagePerTurn: 60 },
+      stale: [{ id: LESSON_ID }],
+    });
+    expect(h.calls.at(-1)?.path).toBe("/v1/experience/effect");
+
+    reply = () => json(202, { id: "probe-1" });
+    expect(await h.service.probeLesson(h.access, LESSON_ID, CONVERSATION_ID, 3)).toEqual({
+      ok: true,
+      id: "probe-1",
+    });
+    expect(h.calls.at(-1)).toMatchObject({
+      method: "POST",
+      path: `/v1/experience/lessons/${LESSON_ID}/probe`,
+      body: { conversationId: CONVERSATION_ID, seq: 3 },
+    });
+
+    reply = () =>
+      json(200, {
+        id: "probe-1",
+        lessonId: LESSON_ID,
+        conversationId: CONVERSATION_ID,
+        seq: 3,
+        createdAt,
+        status: "completed",
+        outcome: "probed",
+        verdict: "better",
+        evidenceId,
+        reason: null,
+      });
+    expect(await h.service.probe(h.access, "probe-1")).toMatchObject({
+      status: "completed",
+      outcome: "probed",
+      verdict: "better",
+      evidenceId,
+    });
+    expect(h.calls.at(-1)?.path).toBe("/v1/experience/probes/probe-1");
+
+    reply = () => json(202, { id: "ablate-1" });
+    expect(await h.service.ablateLesson(h.access, LESSON_ID, [CONVERSATION_ID])).toEqual({
+      ok: true,
+      id: "ablate-1",
+    });
+    expect(h.calls.at(-1)).toMatchObject({
+      method: "POST",
+      path: `/v1/experience/lessons/${LESSON_ID}/ablation`,
+      body: { conversationIds: [CONVERSATION_ID] },
+    });
+
+    reply = () =>
+      json(200, {
+        id: "ablate-1",
+        lessonId: LESSON_ID,
+        createdAt,
+        status: "completed",
+        samples: 2,
+        better: 1,
+        same: 1,
+        worse: 0,
+        confounded: 0,
+        skipped: 0,
+        delta: 0.5,
+        turns: [
+          { conversationId: CONVERSATION_ID, seq: 3, verdict: "better", reason: null },
+          { conversationId: evidenceId, seq: 1, verdict: "same", reason: null },
+        ],
+      });
+    expect(await h.service.ablation(h.access, "ablate-1")).toMatchObject({
+      status: "completed",
+      samples: 2,
+      delta: 0.5,
+    });
+
+    // A busy turn is a message, not a fault; a task the tenant does not own is undefined.
+    reply = () => error(409, "conversation_busy", "this conversation is running a turn");
+    expect(await h.service.probeLesson(h.access, LESSON_ID, CONVERSATION_ID, 3)).toMatchObject({
+      ok: false,
+      error: "this conversation is running a turn",
+    });
+    reply = () => error(404, "not_found");
+    expect(await h.service.probe(h.access, "probe-1")).toBeUndefined();
+    expect(await h.service.ablation(h.access, "ablate-1")).toBeUndefined();
+  });
 });

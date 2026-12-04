@@ -29,6 +29,16 @@ export const TASKS = {
    */
   "reflect-conversation": { queue: "reflect" },
   /**
+   * Replay one finished turn without and with a lesson and compare the two answers (Plan 0008 E5): two model calls on
+   * the reflection lane, never a turn's.
+   */
+  "probe-lesson": { queue: "reflect" },
+  /**
+   * Replay a set of conversations without and with a lesson and aggregate the comparisons (Plan 0008 E5): the same
+   * lane and the same rule, bounded by the caller's set.
+   */
+  "ablate-lesson": { queue: "reflect" },
+  /**
    * List a remote MCP server's tools (ADR 0022): only a worker can open its credential. On `turns`, which workers claim;
    * like a judgment it counts against the tenant's concurrent turns.
    */
@@ -44,6 +54,18 @@ export type TaskOf<Q extends Queue> = {
 
 /** A chunk a search found, by reference: the api reads its text (ADR 0021). */
 type SearchHitRef = { conversationId: string; seq: number; part: number; score: number };
+
+/** A probe's comparison of a turn replayed without and with a lesson (Plan 0008 E5). */
+type ProbeVerdict = "better" | "same" | "worse" | "confounded";
+
+/** One conversation's share of an ablation; `verdict` is null when its turn was not replayed (Plan 0008 E5). */
+type AblationTurn = {
+  conversationId: string;
+  /** The turn replayed; null when the conversation has no turn. */
+  seq: number | null;
+  verdict: ProbeVerdict | null;
+  reason: string | null;
+};
 
 export type TaskParams = {
   /** Continue a conversation after its message `seq` (the user message that caused this turn). */
@@ -86,6 +108,10 @@ export type TaskParams = {
   "reflect-conversation": { conversationId: string; seq: number };
   /** Build the block the conversation's next turn would receive; the newest user message is the query (Plan 0008 E4). */
   "preview-experience": { conversationId: string };
+  /** Replay a turn without and with one lesson, compare the answers, and store a `contrast` evidence row (Plan 0008 E5). */
+  "probe-lesson": { lessonId: string; conversationId: string; seq: number };
+  /** Replay each conversation's newest user turn without and with one lesson and aggregate the comparisons (Plan 0008 E5). */
+  "ablate-lesson": { lessonId: string; conversationIds: string[] };
 };
 
 /** What a task's handler returns: Absurd stores it as the task's result, readable with `readTask`. Small JSON. */
@@ -121,6 +147,21 @@ export type TaskResults = {
     mode: "shadow" | "inject";
     block: string;
     lessons: { id: string; line: string }[];
+  };
+  /** `skipped` when the turn used a tool that is not read-only, or its tool is no longer offered (Plan 0008 E5). */
+  "probe-lesson":
+    | { outcome: "probed"; verdict: ProbeVerdict; evidenceId: string }
+    | { outcome: "skipped"; reason: string };
+  /** A conversation's share: `verdict` null and `reason` set when its turn was not replayed (Plan 0008 E5). */
+  "ablate-lesson": {
+    samples: number;
+    better: number;
+    same: number;
+    worse: number;
+    confounded: number;
+    skipped: number;
+    delta: number | null;
+    turns: AblationTurn[];
   };
 };
 

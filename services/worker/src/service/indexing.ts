@@ -214,32 +214,6 @@ async function spawnIndexTask<N extends "index-conversation" | "index-backfill">
   });
 }
 
-/**
- * After a turn: index the conversation through `lastSeq`. Best effort, since the turn is done and the next turn's task
- * (or a backfill) covers anything this one misses: a failure here is logged and never fails the turn.
- */
-export async function enqueueIndexing(
-  deps: WorkerDeps,
-  ctx: TenantContext,
-  conversationId: string,
-  lastSeq: number,
-): Promise<void> {
-  try {
-    await spawnIndexTask(
-      deps,
-      ctx,
-      "index-conversation",
-      { conversationId },
-      `index:${conversationId}:${lastSeq}`,
-    );
-  } catch (error) {
-    log("warn", "could not enqueue indexing after a turn", {
-      conversationId,
-      ...errorFields(error),
-    });
-  }
-}
-
 /** The `index-conversation` task body. */
 export async function runIndexConversation(
   deps: WorkerDeps,

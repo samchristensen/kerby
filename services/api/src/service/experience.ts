@@ -6,8 +6,12 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
+  type AblationRequest,
+  type ExperienceAblation,
+  type ExperienceEffect,
   type ExperiencePreview,
   type ExperiencePreviewQuery,
+  type ExperienceProbe,
   type ExperienceSettings,
   type LessonCounts as LessonCountsView,
   type LessonEvidence as LessonEvidenceView,
@@ -15,6 +19,7 @@ import {
   type Lesson as LessonView,
   type ListLessonsQuery,
   type ListLessonsResponse,
+  type ProbeLessonRequest,
   type ReflectRequest,
   ReflectRequestSchema,
   type RejectLessonRequest,
@@ -35,6 +40,7 @@ import {
   acceptLesson,
   countLessons,
   findNearestLiveLessonTo,
+  formatLessonLine,
   getLesson,
   type LessonEvidenceRecord,
   type LessonRecord,
@@ -44,6 +50,7 @@ import {
   type LintProblem,
   lintLesson,
   listLessonsPage,
+  readExperienceEffect,
   readExperienceSettings,
   retireLesson,
   type UpdateLessonInput,
@@ -51,6 +58,7 @@ import {
   updateLesson,
 } from "@kerby/experience";
 import { errorFields, log } from "@kerby/observability";
+import { getPrompt, saveDraft } from "@kerby/prompts";
 import { z } from "zod";
 import {
   type ApiDeps,
@@ -74,6 +82,46 @@ const PreviewResultSchema = z.object({
   mode: z.enum(["shadow", "inject"]),
   block: z.string(),
   lessons: z.array(z.object({ id: z.uuid(), line: z.string() })),
+});
+
+/** A worker's answer to `probe-lesson` (Plan 0008 E5). */
+const ProbeResultSchema = z.discriminatedUnion("outcome", [
+  z.object({
+    outcome: z.literal("probed"),
+    verdict: z.enum(["better", "same", "worse", "confounded"]),
+    evidenceId: z.uuid(),
+  }),
+  z.object({ outcome: z.literal("skipped"), reason: z.string() }),
+]);
+
+/** A worker's answer to `ablate-lesson` (Plan 0008 E5). */
+const AblationResultSchema = z.object({
+  samples: z.number().int().nonnegative(),
+  better: z.number().int().nonnegative(),
+  same: z.number().int().nonnegative(),
+  worse: z.number().int().nonnegative(),
+  confounded: z.number().int().nonnegative(),
+  skipped: z.number().int().nonnegative(),
+  delta: z.number().min(-1).max(1).nullable(),
+  turns: z.array(
+    z.object({
+      conversationId: z.uuid(),
+      seq: z.number().int().positive().nullable(),
+      verdict: z.enum(["better", "same", "worse", "confounded"]).nullable(),
+      reason: z.string().nullable(),
+    }),
+  ),
+});
+
+const ProbeParamsSchema = z.object({
+  lessonId: z.uuid(),
+  conversationId: z.uuid(),
+  seq: z.number().int().positive(),
+});
+
+const AblationParamsSchema = z.object({
+  lessonId: z.uuid(),
+  conversationIds: z.array(z.uuid()),
 });
 
 const FIRST_PREVIEW_POLL_MS = 25;
@@ -163,6 +211,25 @@ export async function listExperienceLessons(
   };
 }
 
+/**
+ * `GET /v1/experience/effect`: admission, confounding, injection characters, stale lessons and undecided
+ * contradictions — the view that ships before enablement (Plan 0008 E5).
+ */
+export async function getExperienceEffect(ctx: TenantContext): Promise<ExperienceEffect> {
+  const effect = await readExperienceEffect(ctx.db);
+  return {
+    admission: effect.admission,
+    confounding: effect.confounding,
+    injection: effect.injection,
+    stale: effect.stale.map(summaryView),
+    contradictions: effect.contradictions.map((contradiction) => ({
+      superseded: summaryView(contradiction.superseded),
+      replacement: summaryView(contradiction.replacement),
+    })),
+    staleDays: effect.staleDays,
+  };
+}
+
 /** `GET /v1/experience/lessons/:id`: the case file, with every observation that supports it (Plan 0008 E3). */
 export async function getExperienceLesson(ctx: TenantContext, id: string): Promise<LessonView> {
   const lesson = await getLesson(ctx.db, id);
@@ -199,6 +266,44 @@ export async function updateExperienceLesson(
 }
 
 /**
+ * The Studio bridge (ADR 0026, Plan 0008 E5): accepting a `component: system` lesson scoped to a chat prompt appends its
+ * line to that prompt's draft, never a publish. A person tries it in the existing draft bar and playground. The accept
+ * already happened, so a missing prompt, a decision model or a full quota is logged and never undoes it.
+ */
+async function draftForAcceptedLesson(
+  deps: ApiDeps,
+  ctx: TenantContext,
+  principal: Principal,
+  lesson: LessonWithEvidence,
+): Promise<void> {
+  if (lesson.component !== "system" || !lesson.scope.startsWith("prompt:")) return;
+  const name = lesson.scope.slice("prompt:".length);
+  try {
+    const stored = await getPrompt(ctx.db, name);
+    if (stored?.prompt.draft.kind !== "chat") return;
+    const line = formatLessonLine(lesson);
+    const text = stored.prompt.draft.text;
+    if (text.includes(line)) return;
+    await saveDraft(
+      ctx.db,
+      name,
+      {
+        revision: stored.prompt.draftRevision,
+        draft: { ...stored.prompt.draft, text: text === "" ? line : `${text}\n\n${line}` },
+        actor: principal.actor,
+      },
+      { storageBytes: principal.limits.storageBytes ?? deps.settings.defaultStorageBytes },
+    );
+  } catch (error) {
+    // The lesson is live whatever happens to the draft; the person can add the line in Studio by hand.
+    log("warn", "could not draft a prompt from an accepted lesson", {
+      lessonId: lesson.id,
+      ...errorFields(error),
+    });
+  }
+}
+
+/**
  * `POST /v1/experience/lessons/:id/accept`: run the specificity lint again, including the nearest live neighbour
  * when the lesson carries an embedding, then make the proposal live. The console's edit form runs the same lint
  * first, but the server never trusts it (Plan 0008 E3).
@@ -229,6 +334,7 @@ export async function acceptExperienceLesson(
     action: "experience.lesson.accept",
     detail: { lessonId: id },
   });
+  await draftForAcceptedLesson(deps, ctx, principal, current);
   return getExperienceLesson(ctx, id);
 }
 
@@ -331,6 +437,204 @@ export async function reflectOnTurn(
     );
   });
   return { id: taskId };
+}
+
+/**
+ * `POST /v1/experience/lessons/:id/probe`: replay one finished turn without and with the lesson, compare the answers,
+ * and add a `contrast` evidence row. Refused when the lesson is retired or the turn is not a finished user message;
+ * whether its tools are all read-only is the worker's decision, since only it knows what the conversation offers now.
+ */
+export async function probeExperienceLesson(
+  deps: ApiDeps,
+  ctx: TenantContext,
+  principal: Principal,
+  id: string,
+  body: ProbeLessonRequest,
+): Promise<{ id: string }> {
+  const lesson = await getLesson(ctx.db, id);
+  if (!lesson) throw new NotFoundError("lesson not found");
+  if (lesson.status === "retired") {
+    throw new LessonValidationError("a retired lesson cannot be probed");
+  }
+  const conversation = await findConversation(ctx.db, body.conversationId, principal.visibility);
+  if (!conversation) throw new NotFoundError("conversation not found");
+  const first = await listMessageRows(ctx.db, body.conversationId, {
+    after: body.seq - 1,
+    limit: 1,
+  });
+  const row = first[0];
+  if (!row || row.seq !== body.seq || row.role !== "user") {
+    throw new InvalidReflectionTargetError(
+      `seq ${body.seq} is not a user message in this conversation`,
+    );
+  }
+  if (await isBusy(ctx.db, body.conversationId)) {
+    throw new ConversationBusyError(
+      "this conversation is running a turn; probe it when it finishes",
+    );
+  }
+  const { taskId } = await ctx.db.transaction((tx) =>
+    spawnInTx(
+      tx,
+      "probe-lesson",
+      { lessonId: id, conversationId: body.conversationId, seq: body.seq },
+      { idempotencyKey: `probe:${id}:${body.conversationId}:${body.seq}` },
+    ),
+  );
+  await audit(deps.control, {
+    tenantId: principal.tenantId,
+    actor: principal.actor,
+    action: "experience.probe",
+    detail: { lessonId: id, conversationId: body.conversationId, seq: body.seq, taskId },
+  });
+  await hintTenantWork(deps.control, ctx.tenantId).catch((error: unknown) => {
+    log("warn", "could not hint workers; the full sweep will find the probe", errorFields(error));
+  });
+  return { id: taskId };
+}
+
+/** `GET /v1/experience/probes/:id`: a probe's state and, once done, its comparison (Plan 0008 E5). */
+export async function getExperienceProbe(
+  ctx: TenantContext,
+  principal: Principal,
+  id: string,
+): Promise<ExperienceProbe> {
+  const task = await readTask(ctx.db, "probe-lesson", id);
+  if (!task) throw new NotFoundError("probe not found");
+  const params = ProbeParamsSchema.safeParse(task.params);
+  if (!params.success) throw new Error(`probe task ${task.id} has params this API did not write`);
+  const conversation = await findConversation(
+    ctx.db,
+    params.data.conversationId,
+    principal.visibility,
+  );
+  if (!conversation) throw new NotFoundError("probe not found");
+  const identity = {
+    id: task.id,
+    lessonId: params.data.lessonId,
+    conversationId: params.data.conversationId,
+    seq: params.data.seq,
+    createdAt: task.createdAt.toISOString(),
+  };
+  switch (task.state) {
+    case "pending":
+    case "sleeping":
+      return { ...identity, status: "pending" };
+    case "running":
+      return { ...identity, status: "running" };
+    case "completed": {
+      const result = ProbeResultSchema.safeParse(task.result);
+      if (!result.success) {
+        return { ...identity, status: "failed", error: "the probe has no result" };
+      }
+      return result.data.outcome === "probed"
+        ? {
+            ...identity,
+            status: "completed",
+            outcome: "probed",
+            verdict: result.data.verdict,
+            evidenceId: result.data.evidenceId,
+            reason: null,
+          }
+        : {
+            ...identity,
+            status: "completed",
+            outcome: "skipped",
+            verdict: null,
+            evidenceId: null,
+            reason: result.data.reason,
+          };
+    }
+    case "failed":
+    case "cancelled":
+      return {
+        ...identity,
+        status: "failed",
+        error: "the probe failed after several attempts; ask for it again",
+      };
+  }
+}
+
+/**
+ * `POST /v1/experience/lessons/:id/ablation`: replay a set of past conversations without and with a live lesson and
+ * aggregate the comparisons. Each call is its own sample: a probe is stochastic, so a repeated set is not the same task.
+ */
+export async function ablateExperienceLesson(
+  deps: ApiDeps,
+  ctx: TenantContext,
+  principal: Principal,
+  id: string,
+  body: AblationRequest,
+): Promise<{ id: string }> {
+  const lesson = await getLesson(ctx.db, id);
+  if (!lesson) throw new NotFoundError("lesson not found");
+  if (lesson.status !== "live") {
+    throw new LessonValidationError("only a live lesson can be ablated: accept it first");
+  }
+  for (const conversationId of body.conversationIds) {
+    const conversation = await findConversation(ctx.db, conversationId, principal.visibility);
+    if (!conversation) throw new NotFoundError(`conversation ${conversationId} not found`);
+  }
+  const { taskId } = await ctx.db.transaction((tx) =>
+    spawnInTx(
+      tx,
+      "ablate-lesson",
+      { lessonId: id, conversationIds: body.conversationIds },
+      { idempotencyKey: `ablate:${randomUUID()}` },
+    ),
+  );
+  await audit(deps.control, {
+    tenantId: principal.tenantId,
+    actor: principal.actor,
+    action: "experience.ablation",
+    detail: { lessonId: id, conversations: body.conversationIds.length, taskId },
+  });
+  await hintTenantWork(deps.control, ctx.tenantId).catch((error: unknown) => {
+    log(
+      "warn",
+      "could not hint workers; the full sweep will find the ablation",
+      errorFields(error),
+    );
+  });
+  return { id: taskId };
+}
+
+/** `GET /v1/experience/ablations/:id`: state, sample counts and the delta once a worker has written them (Plan 0008 E5). */
+export async function getExperienceAblation(
+  ctx: TenantContext,
+  id: string,
+): Promise<ExperienceAblation> {
+  const task = await readTask(ctx.db, "ablate-lesson", id);
+  if (!task) throw new NotFoundError("ablation not found");
+  const params = AblationParamsSchema.safeParse(task.params);
+  if (!params.success)
+    throw new Error(`ablation task ${task.id} has params this API did not write`);
+  const identity = {
+    id: task.id,
+    lessonId: params.data.lessonId,
+    createdAt: task.createdAt.toISOString(),
+  };
+  switch (task.state) {
+    case "pending":
+    case "sleeping":
+      return { ...identity, status: "pending" };
+    case "running":
+      return { ...identity, status: "running" };
+    case "completed": {
+      const result = AblationResultSchema.safeParse(task.result);
+      if (!result.success) {
+        return { ...identity, status: "failed", error: "the ablation has no result" };
+      }
+      return { ...identity, status: "completed", ...result.data };
+    }
+    case "failed":
+    case "cancelled":
+      return {
+        ...identity,
+        status: "failed",
+        error: "the ablation failed after several attempts; ask for it again",
+      };
+  }
 }
 
 /** One reflection's state for the console's poll: the task's result once a worker has written it (ADR 0026). */

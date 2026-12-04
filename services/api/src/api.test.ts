@@ -11,6 +11,7 @@ import type {
   Scope,
 } from "@kerby/contracts";
 import {
+  ExperienceEffectSchema,
   ExperiencePreviewSchema,
   ExperienceSettingsSchema,
   LessonSchema,
@@ -46,9 +47,17 @@ import { completeTurnWith, createTestTenant, type TestTenant } from "@kerby/conv
 import { LISTEN_APPLICATION_NAME, TenantPools } from "@kerby/db";
 import { createTenantExecutor, readTask, type TaskHandlers } from "@kerby/durable";
 import { createEgressFetch } from "@kerby/egress";
-import { formatLessonLine, type UpsertLessonInput, upsertLesson } from "@kerby/experience";
+import {
+  formatLessonLine,
+  recordReflection,
+  recordTurnExperience,
+  retireLesson,
+  type UpsertLessonInput,
+  upsertLesson,
+} from "@kerby/experience";
 import { parseOAuthCredential } from "@kerby/mcp";
 import { startOAuthFixture } from "@kerby/mcp/testing";
+import { createPrompt, getPrompt } from "@kerby/prompts";
 import { chunkText, writeChunks, writeEmbeddings } from "@kerby/search";
 import { createOpener, createSealer, generateSecretsKeyPair } from "@kerby/secrets";
 import { serve } from "@kerby/serve";
@@ -2435,6 +2444,294 @@ describe("experience settings and preview over http", () => {
     expect(
       (await h.call(t.secret, "GET", "/v1/experience/preview?conversationId=nope")).status,
     ).toBe(400);
+  });
+});
+
+describe("experience effect and evaluation over http", () => {
+  const lessonBody = (
+    conversationId: string,
+    overrides: Partial<UpsertLessonInput> = {},
+  ): UpsertLessonInput => ({
+    kind: "procedure",
+    component: "system",
+    cue: "a customer asks to cancel a subscription",
+    lesson: "Check the plan before refunding; the refund tool is the system's.",
+    scope: "global",
+    status: "live",
+    verdict: "confounded",
+    confidence: 0.6,
+    evidence: { conversationId, seq: 1, kind: "adopted" },
+    ...overrides,
+  });
+
+  async function finished(h: Harness, t: Tenant): Promise<{ id: string; seq: number }> {
+    const conversation = await newConversation(h, t.secret);
+    const posted = await h.call(t.secret, "POST", `/v1/conversations/${conversation.id}/messages`, {
+      content: "I want to cancel my plan",
+    });
+    expect(posted.status).toBe(202);
+    await completeTurnWith(t.ctx, h.blobs, conversation.id, [assistant("done")]);
+    return { id: conversation.id, seq: 1 };
+  }
+
+  it("reports admission, confounding, injection, stale lessons and contradictions", async () => {
+    const h = await harness();
+    const t = await h.tenant("acme");
+    const turn = await finished(h, t);
+    await recordReflection(t.ctx.db, { conversationId: turn.id, seq: 1, outcome: "no_entry" });
+    const lesson = (await upsertLesson(t.ctx.db, lessonBody(turn.id))).lesson;
+    await recordReflection(t.ctx.db, {
+      conversationId: turn.id,
+      seq: 3,
+      outcome: "entry",
+      lessonId: lesson.id,
+    });
+    await recordTurnExperience(t.ctx.db, {
+      conversationId: turn.id,
+      seq: 5,
+      mode: "inject",
+      lessons: 1,
+      characters: 84,
+    });
+    const proposal = (
+      await upsertLesson(
+        t.ctx.db,
+        lessonBody(turn.id, {
+          cue: "when a customer asks for a different plan",
+          lesson: "Offer the system prompt's plan comparison before changing a subscription.",
+          status: "proposed",
+          evidence: { conversationId: turn.id, seq: 7, kind: "contrast" },
+        }),
+      )
+    ).lesson;
+
+    const response = await h.call(t.secret, "GET", "/v1/experience/effect");
+    expect(response.status).toBe(200);
+    const effect = ExperienceEffectSchema.parse(await response.json());
+    expect(effect.admission).toEqual({ total: 2, entries: 1, noEntries: 1, rate: 0.5 });
+    expect(effect.confounding).toEqual({ lessons: 2, confounded: 2, share: 1 });
+    expect(effect.injection).toMatchObject({
+      turns: 1,
+      injectedTurns: 1,
+      characters: 84,
+      averagePerTurn: 84,
+      days: 30,
+    });
+    expect(effect.staleDays).toBe(30);
+    expect(effect.stale.map((row) => row.id)).toEqual([]);
+    expect(effect.contradictions).toEqual([]);
+    expect(proposal.id).not.toBe(lesson.id);
+
+    // The effect view is tenant-wide: a key without admin cannot read it.
+    const reader = await h.integration(t.id, ["conversations"]);
+    expect((await h.call(reader.secret, "GET", "/v1/experience/effect")).status).toBe(403);
+  });
+
+  it("probes one turn idempotently and reports its task until a worker writes the result", async () => {
+    const h = await harness();
+    const t = await h.tenant("acme");
+    const turn = await finished(h, t);
+    const lesson = (await upsertLesson(t.ctx.db, lessonBody(turn.id))).lesson;
+
+    const first = await h.call(t.secret, "POST", `/v1/experience/lessons/${lesson.id}/probe`, {
+      conversationId: turn.id,
+      seq: turn.seq,
+    });
+    expect(first.status).toBe(202);
+    const { id } = (await first.json()) as { id: string };
+    // A second click is the same task: the same turn compared with the same lesson.
+    const again = await h.call(t.secret, "POST", `/v1/experience/lessons/${lesson.id}/probe`, {
+      conversationId: turn.id,
+      seq: turn.seq,
+    });
+    expect(((await again.json()) as { id: string }).id).toBe(id);
+    const task = await readTask(t.ctx.db, "probe-lesson", id);
+    expect(task?.params).toEqual({
+      lessonId: lesson.id,
+      conversationId: turn.id,
+      seq: turn.seq,
+    });
+
+    const polled = await h.call(t.secret, "GET", `/v1/experience/probes/${id}`);
+    expect(polled.status).toBe(200);
+    expect(await polled.json()).toEqual({
+      id,
+      lessonId: lesson.id,
+      conversationId: turn.id,
+      seq: turn.seq,
+      createdAt: expect.any(String),
+      status: "pending",
+    });
+    const audit = await h.control.db.query<{ action: string }>(
+      "select action from audit_log where tenant_id = $1 and action = 'experience.probe'",
+      [t.id],
+    );
+    // Both clicks are audited; the second reuses the first task (one idempotency key).
+    expect(audit.rows).toHaveLength(2);
+
+    // Not a user message; an unknown conversation; a running turn that has no finished transcript yet.
+    expect(
+      (
+        await h.call(t.secret, "POST", `/v1/experience/lessons/${lesson.id}/probe`, {
+          conversationId: turn.id,
+          seq: 2,
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await h.call(t.secret, "POST", `/v1/experience/lessons/${lesson.id}/probe`, {
+          conversationId: crypto.randomUUID(),
+          seq: 1,
+        })
+      ).status,
+    ).toBe(404);
+    const running = await newConversation(h, t.secret);
+    expect(
+      (
+        await h.call(t.secret, "POST", `/v1/conversations/${running.id}/messages`, {
+          content: "one more",
+        })
+      ).status,
+    ).toBe(202);
+    const busy = await h.call(t.secret, "POST", `/v1/experience/lessons/${lesson.id}/probe`, {
+      conversationId: running.id,
+      seq: 1,
+    });
+    expect(busy.status).toBe(409);
+
+    // A retired lesson is read-only.
+    await retireLesson(t.ctx.db, lesson.id);
+    expect(
+      (
+        await h.call(t.secret, "POST", `/v1/experience/lessons/${lesson.id}/probe`, {
+          conversationId: turn.id,
+          seq: turn.seq,
+        })
+      ).status,
+    ).toBe(400);
+
+    expect(
+      (await h.call(t.secret, "GET", `/v1/experience/probes/${crypto.randomUUID()}`)).status,
+    ).toBe(404);
+    expect((await h.call(t.secret, "GET", "/v1/experience/probes/nonsense")).status).toBe(404);
+    const rejected = await h.integration(t.id, ["conversations"]);
+    expect((await h.call(rejected.secret, "GET", `/v1/experience/probes/${id}`)).status).toBe(403);
+  });
+
+  it("starts an ablation over a bounded set of conversations", async () => {
+    const h = await harness();
+    const t = await h.tenant("acme");
+    const first = await finished(h, t);
+    const second = await finished(h, t);
+    const lesson = (await upsertLesson(t.ctx.db, lessonBody(first.id))).lesson;
+    const proposal = (
+      await upsertLesson(
+        t.ctx.db,
+        lessonBody(first.id, {
+          cue: "when the customer asks for a different plan",
+          status: "proposed",
+          evidence: { conversationId: first.id, seq: 3, kind: "contrast" },
+        }),
+      )
+    ).lesson;
+
+    const started = await h.call(t.secret, "POST", `/v1/experience/lessons/${lesson.id}/ablation`, {
+      conversationIds: [first.id, second.id],
+    });
+    expect(started.status).toBe(202);
+    const { id } = (await started.json()) as { id: string };
+    const task = await readTask(t.ctx.db, "ablate-lesson", id);
+    expect(task?.params).toEqual({
+      lessonId: lesson.id,
+      conversationIds: [first.id, second.id],
+    });
+    // Each run is its own sample: the same set again is another task.
+    const again = await h.call(t.secret, "POST", `/v1/experience/lessons/${lesson.id}/ablation`, {
+      conversationIds: [first.id, second.id],
+    });
+    expect(((await again.json()) as { id: string }).id).not.toBe(id);
+    expect((await h.call(t.secret, "GET", `/v1/experience/ablations/${id}`)).status).toBe(200);
+
+    // Only a live lesson; at most ten distinct conversations, at least one.
+    expect(
+      (
+        await h.call(t.secret, "POST", `/v1/experience/lessons/${proposal.id}/ablation`, {
+          conversationIds: [first.id],
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await h.call(t.secret, "POST", `/v1/experience/lessons/${lesson.id}/ablation`, {
+          conversationIds: [],
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await h.call(t.secret, "POST", `/v1/experience/lessons/${lesson.id}/ablation`, {
+          conversationIds: [first.id, first.id],
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await h.call(t.secret, "POST", `/v1/experience/lessons/${lesson.id}/ablation`, {
+          conversationIds: Array.from({ length: 11 }, () => crypto.randomUUID()),
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (await h.call(t.secret, "GET", `/v1/experience/ablations/${crypto.randomUUID()}`)).status,
+    ).toBe(404);
+
+    const other = await h.tenant("other");
+    const foreign = await finished(h, other);
+    expect(
+      (
+        await h.call(t.secret, "POST", `/v1/experience/lessons/${lesson.id}/ablation`, {
+          conversationIds: [foreign.id],
+        })
+      ).status,
+    ).toBe(404);
+  });
+
+  it("drafts a chat prompt from an accepted system lesson, never a publish", async () => {
+    const h = await harness();
+    const t = await h.tenant("acme");
+    const turn = await finished(h, t);
+    const made = await createPrompt(
+      t.ctx.db,
+      {
+        name: "support",
+        kind: "chat",
+        draft: { kind: "chat", text: "You are support.", guardrails: [], tools: [], variables: [] },
+        actor: "test",
+      },
+      { storageBytes: 1024 ** 3 },
+    );
+    expect(made.prompt.draftRevision).toBe(0);
+    const lesson = (
+      await upsertLesson(
+        t.ctx.db,
+        lessonBody(turn.id, {
+          scope: "prompt:support",
+          cue: "a customer asks to cancel a subscription",
+          lesson: "Put the refund policy in the system prompt before offering a refund.",
+          status: "proposed",
+        }),
+      )
+    ).lesson;
+
+    const accepted = await h.call(t.secret, "POST", `/v1/experience/lessons/${lesson.id}/accept`);
+    expect(accepted.status).toBe(200);
+    const stored = await getPrompt(t.ctx.db, "support");
+    expect(stored?.prompt.draftRevision).toBe(1);
+    const text = stored?.prompt.draft.kind === "chat" ? stored.prompt.draft.text : "";
+    expect(text).toBe(`You are support.\n\n${formatLessonLine(lesson)}`);
+    // A draft only: the prompt has no published version for a client to pick up.
+    expect(stored?.prompt.versions).toEqual([]);
   });
 });
 

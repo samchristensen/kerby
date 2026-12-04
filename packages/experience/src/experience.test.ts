@@ -23,10 +23,12 @@ import {
   listLessonsPage,
   MAX_LESSONS,
   matchLessons,
+  readExperienceEffect,
   readExperienceSettings,
   recordLessonEffect,
   recordLessonUses,
   recordReflection,
+  recordTurnExperience,
   retireLesson,
   supersedeLesson,
   type UpsertLessonInput,
@@ -740,11 +742,142 @@ describe("reflections, settings, and migrations", () => {
     );
     const db = createTenantDb(before.url, { max: 1 });
     try {
-      expect(await migrate(db, tenantMigrationDirs)).toEqual(["experience/0001_experience.sql"]);
+      expect(await migrate(db, tenantMigrationDirs)).toEqual([
+        "experience/0001_experience.sql",
+        "experience/0002_effect.sql",
+      ]);
       expect((await readExperienceSettings(db)).enabled).toBe(false);
     } finally {
       await db.close();
       await before.drop();
     }
+  });
+});
+
+describe("the effect view", () => {
+  it("measures admission, confounding, injection, stale lessons and undecided contradictions", async () => {
+    await using tenant = await createTestTenant();
+    const conv = await conversation(tenant);
+
+    // Admission: one proposal, one no_entry.
+    await recordReflection(tenant.db, { conversationId: conv, seq: 1, outcome: "no_entry" });
+    const first = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, { status: "live", verdict: "confounded" }),
+    );
+    await recordReflection(tenant.db, {
+      conversationId: conv,
+      seq: 3,
+      outcome: "entry",
+      lessonId: first.lesson.id,
+    });
+
+    // Injection: a retried turn overwrites its row; shadow mode never counts as injected.
+    await recordTurnExperience(tenant.db, {
+      conversationId: conv,
+      seq: 10,
+      mode: "inject",
+      lessons: 1,
+      characters: 100,
+    });
+    await recordTurnExperience(tenant.db, {
+      conversationId: conv,
+      seq: 10,
+      mode: "inject",
+      lessons: 1,
+      characters: 300,
+    });
+    await recordTurnExperience(tenant.db, {
+      conversationId: conv,
+      seq: 12,
+      mode: "shadow",
+      lessons: 1,
+      characters: 999,
+    });
+
+    // A live lesson nobody applied for over 30 days is stale; one applied now is not.
+    await tenant.db.query(
+      "update lessons set created_at = now() - interval '31 days' where id = $1",
+      [first.lesson.id],
+    );
+    const fresh = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        cue: "when a customer asks for a refund",
+        status: "live",
+        verdict: "helped",
+      }),
+    );
+    await tenant.db.query("update lessons set last_used_at = now() where id = $1", [
+      fresh.lesson.id,
+    ]);
+
+    // A contradiction replaced a lesson with a proposal nobody has decided yet.
+    const replaced = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        cue: "when the account is missing",
+        status: "live",
+        verdict: "confounded",
+      }),
+    );
+    const replacement = await supersedeLesson(
+      tenant.db,
+      replaced.lesson.id,
+      sampleInput(conv, {
+        cue: "when the account is missing",
+        lesson: "Search by email before creating an account; the account lookup is the system's.",
+        status: "proposed",
+        verdict: "confounded",
+        evidence: { conversationId: conv, seq: 5, kind: "contrast" },
+      }),
+    );
+
+    const effect = await readExperienceEffect(tenant.db);
+    expect(effect.admission).toEqual({ total: 2, entries: 1, noEntries: 1, rate: 0.5 });
+    expect(effect.confounding).toEqual({ lessons: 3, confounded: 2, share: 2 / 3 });
+    expect(effect.injection).toMatchObject({
+      turns: 1,
+      injectedTurns: 1,
+      characters: 300,
+      averagePerTurn: 300,
+    });
+    expect(effect.stale.map((lesson) => lesson.id)).toEqual([first.lesson.id]);
+    expect(effect.staleDays).toBe(30);
+    expect(effect.contradictions).toHaveLength(1);
+    expect(effect.contradictions[0]?.superseded.id).toBe(replaced.lesson.id);
+    expect(effect.contradictions[0]?.replacement.id).toBe(replacement.lesson.id);
+  });
+
+  it("refuses a malformed measurement and an unknown mode", async () => {
+    await using tenant = await createTestTenant();
+    const conv = await conversation(tenant);
+    await expect(
+      recordTurnExperience(tenant.db, {
+        conversationId: "not-a-uuid",
+        seq: 1,
+        mode: "inject",
+        lessons: 0,
+        characters: 0,
+      }),
+    ).rejects.toThrow(LessonValidationError);
+    await expect(
+      recordTurnExperience(tenant.db, {
+        conversationId: conv,
+        seq: 1,
+        mode: "always" as "inject",
+        lessons: 0,
+        characters: 0,
+      }),
+    ).rejects.toThrow(LessonValidationError);
+    await expect(
+      recordTurnExperience(tenant.db, {
+        conversationId: conv,
+        seq: 1,
+        mode: "inject",
+        lessons: 0,
+        characters: -1,
+      }),
+    ).rejects.toThrow(RangeError);
   });
 });

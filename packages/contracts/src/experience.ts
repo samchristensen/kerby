@@ -72,6 +72,8 @@ export const MAX_LESSON_CUE = 500;
 export const MAX_LESSON_TEXT = 2_000;
 /** @public Lessons one page of the review inbox holds: 1 to 100. */
 export const MAX_LESSONS_PER_PAGE = 100;
+/** @public Conversations one ablation replays at most (Plan 0008 E5). */
+export const MAX_ABLATION_CONVERSATIONS = 10;
 
 const Timestamp = z.iso.datetime();
 
@@ -246,3 +248,123 @@ export const ExperiencePreviewSchema = z.object({
   lessons: z.array(ExperiencePreviewLessonSchema),
 });
 export type ExperiencePreview = z.infer<typeof ExperiencePreviewSchema>;
+
+/** A rate that has no sample yet is null, never zero: no data is not a measurement (Plan 0008 E5). */
+const RateSchema = z.number().min(0).max(1).nullable();
+
+/** @public `GET /v1/experience/effect`: the library's measured effect (Plan 0008 E5). */
+export const ExperienceEffectSchema = z.object({
+  admission: z.object({
+    /** Every reflection attempt, `no_entry` included. */
+    total: z.number().int().nonnegative(),
+    entries: z.number().int().nonnegative(),
+    noEntries: z.number().int().nonnegative(),
+    /** Entries divided by attempts; null before the first reflection. */
+    rate: RateSchema,
+  }),
+  confounding: z.object({
+    /** Proposed and live lessons, superseded rows excluded. */
+    lessons: z.number().int().nonnegative(),
+    confounded: z.number().int().nonnegative(),
+    share: RateSchema,
+  }),
+  injection: z.object({
+    /** Turns with injection on in the window, whether or not anything matched. */
+    turns: z.number().int().nonnegative(),
+    /** Turns whose block held at least one lesson line. */
+    injectedTurns: z.number().int().nonnegative(),
+    characters: z.number().int().nonnegative(),
+    /** Characters divided by turns; null with no turn. */
+    averagePerTurn: z.number().int().nonnegative().nullable(),
+    /** The per-turn block budget the average is read against. */
+    budget: z.number().int().positive(),
+    days: z.number().int().positive(),
+  }),
+  /** Live lessons with no application in `staleDays`. */
+  stale: z.array(LessonSummarySchema),
+  /** A contradiction whose replacement is still a proposal: a person has not decided it. */
+  contradictions: z.array(
+    z.object({ superseded: LessonSummarySchema, replacement: LessonSummarySchema }),
+  ),
+  staleDays: z.number().int().positive(),
+});
+export type ExperienceEffect = z.infer<typeof ExperienceEffectSchema>;
+
+/** @public `POST /v1/experience/lessons/:id/probe`: replay one turn without and with the lesson. */
+export const ProbeLessonRequestSchema = z.strictObject({
+  conversationId: z.uuid(),
+  seq: z.number().int().positive(),
+});
+export type ProbeLessonRequest = z.infer<typeof ProbeLessonRequestSchema>;
+
+/** @public A probe's comparison of the two answers (Plan 0008 E5). */
+export const ProbeVerdictSchema = z.enum(["better", "same", "worse", "confounded"]);
+
+const ProbeIdentitySchema = z.object({
+  id: z.string(),
+  lessonId: z.uuid(),
+  conversationId: z.uuid(),
+  seq: z.number().int().positive(),
+  createdAt: Timestamp,
+});
+
+/** @public `GET /v1/experience/probes/:id`: a probe's state and, once done, what it found. */
+export const ExperienceProbeSchema = z.discriminatedUnion("status", [
+  ProbeIdentitySchema.extend({ status: z.enum(["pending", "running"]) }),
+  ProbeIdentitySchema.extend({
+    status: z.literal("completed"),
+    /** `skipped` when the turn used a tool that is not read-only, or its tool is no longer offered. */
+    outcome: z.enum(["probed", "skipped"]),
+    verdict: ProbeVerdictSchema.nullable(),
+    evidenceId: z.uuid().nullable(),
+    /** Why a turn was not replayed; null when it was. */
+    reason: z.string().nullable(),
+  }),
+  ProbeIdentitySchema.extend({ status: z.literal("failed"), error: z.string() }),
+]);
+export type ExperienceProbe = z.infer<typeof ExperienceProbeSchema>;
+
+/** @public `POST /v1/experience/lessons/:id/ablation`: replay recent conversations with the lesson off and on. */
+export const AblationRequestSchema = z.strictObject({
+  conversationIds: z
+    .array(z.uuid())
+    .min(1)
+    .max(MAX_ABLATION_CONVERSATIONS)
+    .refine((ids) => new Set(ids).size === ids.length, "name each conversation once"),
+});
+export type AblationRequest = z.infer<typeof AblationRequestSchema>;
+
+const AblationIdentitySchema = z.object({
+  id: z.string(),
+  lessonId: z.uuid(),
+  createdAt: Timestamp,
+});
+
+/** @public One conversation's share of an ablation; `verdict` is null when the turn was not replayed. */
+const AblationTurnSchema = z.object({
+  conversationId: z.uuid(),
+  /** The turn replayed; null when the conversation has no turn. */
+  seq: z.number().int().positive().nullable(),
+  verdict: ProbeVerdictSchema.nullable(),
+  reason: z.string().nullable(),
+});
+
+/** @public `GET /v1/experience/ablations/:id`: a whole ablation and its sample size (Plan 0008 E5). */
+export const ExperienceAblationSchema = z.discriminatedUnion("status", [
+  AblationIdentitySchema.extend({ status: z.enum(["pending", "running"]) }),
+  AblationIdentitySchema.extend({
+    status: z.literal("completed"),
+    /** Conversations with a comparable pair; the sample size the delta rests on. */
+    samples: z.number().int().nonnegative(),
+    better: z.number().int().nonnegative(),
+    same: z.number().int().nonnegative(),
+    worse: z.number().int().nonnegative(),
+    confounded: z.number().int().nonnegative(),
+    skipped: z.number().int().nonnegative(),
+    /** (better - worse) / samples, in [-1, 1]; null with no sample. */
+    delta: z.number().min(-1).max(1).nullable(),
+    turns: z.array(AblationTurnSchema),
+  }),
+  AblationIdentitySchema.extend({ status: z.literal("failed"), error: z.string() }),
+]);
+export type ExperienceAblation = z.infer<typeof ExperienceAblationSchema>;

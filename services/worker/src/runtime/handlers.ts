@@ -4,6 +4,7 @@ import { withTenant } from "@kerby/observability";
 import { runExperiencePreview } from "../service/experience.ts";
 import { runIndexBackfill, runIndexConversation, runSearchTask } from "../service/indexing.ts";
 import { runJudgmentTask } from "../service/judgments.ts";
+import { runAblateLesson, runProbeLesson } from "../service/probe.ts";
 import { runReflection } from "../service/reflection.ts";
 import type { WorkerQueue } from "../service/scheduler.ts";
 import { syncToolServer } from "../service/tool-sync.ts";
@@ -30,5 +31,9 @@ export function createHandlers(
       withTenant(ctx.tenantId, () => syncToolServer(deps, ctx, params, run)),
     "reflect-conversation": (params, run) =>
       withTenant(ctx.tenantId, () => runReflection(deps, ctx, params, run)),
+    "probe-lesson": (params, run) =>
+      withTenant(ctx.tenantId, () => runProbeLesson(deps, ctx, params, run)),
+    "ablate-lesson": (params, run) =>
+      withTenant(ctx.tenantId, () => runAblateLesson(deps, ctx, params, run)),
   });
 }

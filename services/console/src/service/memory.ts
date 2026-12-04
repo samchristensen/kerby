@@ -2,6 +2,9 @@
 // Everything goes through the api with the person's session token, like Studio; the console holds no lesson. The
 // edit form runs the same specificity lint as accept, before the api is called, so a rejected edit costs no request.
 import {
+  ExperienceAblationSchema,
+  ExperienceEffectSchema,
+  ExperienceProbeSchema,
   LessonComponentSchema,
   LessonKindSchema,
   LessonLintProblemSchema,
@@ -94,6 +97,11 @@ type Memory = Pick<
   | "retireLesson"
   | "reflect"
   | "reflection"
+  | "experienceEffect"
+  | "probeLesson"
+  | "probe"
+  | "ablateLesson"
+  | "ablation"
 >;
 
 /** What the person is told when the api refuses a review action; a fault on our side is thrown. */
@@ -119,7 +127,9 @@ async function refusal(response: Response): Promise<FormFailure> {
     case "lesson_limit":
       return refuse(message ?? "The library is full.");
     case "not_found":
-      return refuse("This lesson no longer exists. Reload the page.");
+      return refuse("This lesson or turn no longer exists. Reload the page.");
+    case "conversation_busy":
+      return refuse(message ?? "This conversation is running a turn; try again when it finishes.");
     case "rate_limited":
       return refuse("Too many requests. Try again in a moment.");
   }
@@ -257,6 +267,70 @@ export function createMemory(deps: ConsoleDeps): Memory {
       const parsed = ReflectionSchema.safeParse(await response.json());
       if (!parsed.success)
         throw new Error("the api answered a reflection in a shape it does not publish");
+      return parsed.data;
+    },
+
+    async experienceEffect(access) {
+      const response = await api({
+        method: "GET",
+        path: "/v1/experience/effect",
+        token: access.token,
+      });
+      if (!response.ok) throw apiFault("memory", response.status, (await apiError(response)).code);
+      return ExperienceEffectSchema.parse(await response.json());
+    },
+
+    async probeLesson(access, lessonId, conversationId, seq) {
+      const response = await api({
+        method: "POST",
+        path: `/v1/experience/lessons/${encodeURIComponent(lessonId)}/probe`,
+        token: access.token,
+        body: { conversationId, seq },
+      });
+      if (!response.ok) return refusal(response);
+      const body = z.object({ id: z.string() }).safeParse(await response.json());
+      if (!body.success) throw new Error("the api answered a probe with no id");
+      return { ok: true, id: body.data.id };
+    },
+
+    async probe(access, id) {
+      const response = await api({
+        method: "GET",
+        path: `/v1/experience/probes/${encodeURIComponent(id)}`,
+        token: access.token,
+      });
+      if (response.status === 404) return undefined;
+      if (!response.ok) throw apiFault("memory", response.status, (await apiError(response)).code);
+      const parsed = ExperienceProbeSchema.safeParse(await response.json());
+      if (!parsed.success)
+        throw new Error("the api answered a probe in a shape it does not publish");
+      return parsed.data;
+    },
+
+    async ablateLesson(access, lessonId, conversationIds) {
+      const response = await api({
+        method: "POST",
+        path: `/v1/experience/lessons/${encodeURIComponent(lessonId)}/ablation`,
+        token: access.token,
+        body: { conversationIds },
+      });
+      if (!response.ok) return refusal(response);
+      const body = z.object({ id: z.string() }).safeParse(await response.json());
+      if (!body.success) throw new Error("the api answered an ablation with no id");
+      return { ok: true, id: body.data.id };
+    },
+
+    async ablation(access, id) {
+      const response = await api({
+        method: "GET",
+        path: `/v1/experience/ablations/${encodeURIComponent(id)}`,
+        token: access.token,
+      });
+      if (response.status === 404) return undefined;
+      if (!response.ok) throw apiFault("memory", response.status, (await apiError(response)).code);
+      const parsed = ExperienceAblationSchema.safeParse(await response.json());
+      if (!parsed.success)
+        throw new Error("the api answered an ablation in a shape it does not publish");
       return parsed.data;
     },
   };

@@ -1,6 +1,7 @@
 "use server";
 // The experience library's actions (ADR 0026, Plan 0008 E3): edit a lesson, accept, reject or retire it, and ask for
 // one chat turn to be reflected on. Every one goes through the console service and the api with the person's token.
+import type { ExperienceAblation, ExperienceProbe } from "@kerby/contracts";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import type { FormFailure, MemoryLessonView, ReflectionView } from "../../../types/index.ts";
@@ -77,4 +78,29 @@ export async function reflectAction(
 
 export async function reflectionAction(id: string): Promise<ReflectionView | undefined> {
   return consoleService().reflection(await requireChatAccess(), id);
+}
+
+/** Replay one turn without and with a lesson; the case file polls `probeAction`. */
+export async function probeLessonAction(
+  lessonId: string,
+  conversationId: string,
+  seq: number,
+): Promise<{ ok: true; id: string } | FormFailure> {
+  return consoleService().probeLesson(await requireChatAccess(), lessonId, conversationId, seq);
+}
+
+export async function probeAction(id: string): Promise<ExperienceProbe | undefined> {
+  return consoleService().probe(await requireChatAccess(), id);
+}
+
+/** Replay a set of conversations without and with a lesson; the effect view polls `ablationAction`. */
+export async function ablateLessonAction(
+  lessonId: string,
+  conversationIds: string[],
+): Promise<{ ok: true; id: string } | FormFailure> {
+  return consoleService().ablateLesson(await requireChatAccess(), lessonId, conversationIds);
+}
+
+export async function ablationAction(id: string): Promise<ExperienceAblation | undefined> {
+  return consoleService().ablation(await requireChatAccess(), id);
 }

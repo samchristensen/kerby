@@ -13,10 +13,13 @@ setting. E5 measures it.
 - **Which embedding model does a lesson use?** Recommend the tenant's search model (`search_settings.embedding_model`),
   resolved when the lesson is written and stored in `experience_settings`; a tenant with none gets keyword-only review.
   Blocks E1's `matchLessons` (E1 can ship with the exact scan and no semantic list).
+  _Resolved in E3: that model when the tenant has one, keyword-only otherwise._
 - **Who reviews, and how much can they bulk-accept?** One operator per install (ADR 0024). Recommend no bulk accept
   until the effect view exists (E5); until then the inbox is the control. Blocks E3's toolbar.
+  _E5 ships the effect view; bulk accept was not added in this plan._
 - **When does background reflection turn on by default?** Recommend never: `enabled` stays false and reflection is on
   demand (a chat's button) until the review inbox clears faster than it fills. Blocks E5.
+  _Resolved in E5: a finished turn reflects only when `enabled` is on, and its default remains false._
 
 ## Milestones
 
@@ -99,16 +102,16 @@ setting. E5 measures it.
 
 ### E5 Evaluation and background reflection
 
-- [ ] After `run-turn`, spawn `reflect-conversation` beside `enqueueIndexing` in the same transaction, only when
+- [x] After `run-turn`, spawn `reflect-conversation` beside `enqueueIndexing` in the same transaction, only when
   `enabled`; `MAX_REFLECTIONS_PER_TURN` is one and the idempotency key is `reflect:<conversationId>:<seq>`.
-- [ ] The effect view (`/dashboard/memory/effect`): admission rate, `confounded` share, characters injected per turn,
+- [x] The effect view (`/dashboard/memory/effect`): admission rate, `confounded` share, characters injected per turn,
   stale lessons (no application in 30 days), contradictions awaiting a decision. Charts reuse the console's existing
   patterns.
-- [ ] Probe replay for turns whose tool calls were all `readOnly`: rebuild the `AgentRun` twice (base, base + one
+- [x] Probe replay for turns whose tool calls were all `readOnly`: rebuild the `AgentRun` twice (base, base + one
   lesson), compare with `JudgmentProvider`, store a `contrast` evidence row. A turn with any other tool is never replayed.
-- [ ] Studio bridge: accepting a `component: system` lesson creates a **draft** prompt version (the lesson spliced into
+- [x] Studio bridge: accepting a `component: system` lesson creates a **draft** prompt version (the lesson spliced into
   the system text), never a publish; the existing draft bar and chat playground test it.
-- [ ] Ablation: choose a lesson and a set of past conversations, replay with it off and on, and show the delta with its
+- [x] Ablation: choose a lesson and a set of past conversations, replay with it off and on, and show the delta with its
   sample size.
 
 ## Not in this plan
@@ -165,3 +168,22 @@ between installs or tenants, an ANN index (ADR 0021's trigger), and any change t
   (`kerby-e4`) preview returned the 129-character lesson line with injection off, inject counted one use and one win,
   shadow logged the same line and counted nothing, a proposed lesson stayed out of the block, and the control audit
   held both settings PUTs.
+- 2026-12-04 E5: a finished turn now queues its index and, with experience enabled, one background reflection in the
+  same tenant transaction (`services/worker/src/service/follow-up.ts`; `MAX_REFLECTIONS_PER_TURN` is one, keyed
+  `reflect:<conversationId>:<seq>`). `experience/0002_effect.sql` adds `experience_turns`, one row per turn with the
+  block's line count and characters, written in an Absurd step in shadow and inject mode; `readExperienceEffect`
+  aggregates admission (entries over reflections), the `confounded` share of current lessons, characters per turn over
+  thirty days, live lessons unapplied for thirty days, and superseded lessons whose replacement is still proposed.
+  `GET /v1/experience/effect` and `/dashboard/memory/effect` show them with the console's bar pattern. Probe replay
+  (`probe-lesson`) rebuilds a finished turn's `AgentRun` twice — base, then base plus one lesson line — but only when
+  every tool it called is still offered and read-only; a write tool called during the replay answers an error instead
+  of running. The comparison is a calibrated `choice` and lands as a `contrast` evidence row with ids and sizes only.
+  The case file probes each evidence turn. Ablation (`ablate-lesson`) replays up to ten conversations' newest turns and
+  reports better/same/worse/confounded with the sample size and `(better - worse) / samples`; the effect view chooses
+  the lesson and conversations. Accepting a `component: system` lesson scoped to `prompt:<name>` appends its line to
+  that chat prompt's draft (never a publish) and logs rather than undoing the accept if the draft cannot be saved.
+  `make check` and `make test` green (771 tests). On a fresh Compose project (`kerby-e5`) the effect route answered
+  with null rates, enabling inject recorded a zero-character `experience_turns` row and spawned the turn's
+  `reflect-conversation` task, accepting the system lesson turned `support`'s draft to revision 1 with the lesson line
+  and no versions, and the probe/ablation routes answered 202 and reported a task (`skipped` for the ablation, and the
+  probe sleeping, because the development fake model has no judgment key, as in E2).

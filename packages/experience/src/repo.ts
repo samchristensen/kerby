@@ -15,9 +15,11 @@ import {
   cueKey,
   EVIDENCE_KINDS,
   type EvidenceKind,
+  EXPERIENCE_BUDGET_CHARS,
   EXPERIENCE_MODES,
   type ExperienceMode,
   type ExperienceSettingsRecord,
+  INJECTION_WINDOW_DAYS,
   isLessonScope,
   LESSON_COMPONENTS,
   LESSON_KINDS,
@@ -36,6 +38,7 @@ import {
   REFLECTION_OUTCOMES,
   type ReflectionOutcome,
   type ReflectionRecord,
+  STALE_LESSON_DAYS,
   vectorLiteral,
 } from "./types.ts";
 
@@ -93,6 +96,62 @@ export type LessonCounts = {
   pending: number;
   live: number;
   retired: number;
+};
+
+/** @public What one finished turn's injection measured (Plan 0008 E5): its block's size and line count. */
+export type TurnExperienceInput = {
+  conversationId: string;
+  seq: number;
+  mode: ExperienceMode;
+  lessons: number;
+  characters: number;
+};
+
+/** @public The admission gate's record: reflections that proposed a lesson, over every attempt (Plan 0008 E5). */
+export type ExperienceAdmission = {
+  total: number;
+  entries: number;
+  noEntries: number;
+  /** Entries divided by attempts; null before the first reflection. */
+  rate: number | null;
+};
+
+/** @public How many lessons carry the honest `confounded` verdict (Plan 0008 E5). */
+export type ExperienceConfounding = {
+  lessons: number;
+  confounded: number;
+  /** Confounded divided by lessons; null with no lesson. */
+  share: number | null;
+};
+
+/** @public What injection cost over the window: characters per turn, and turns with something injected (Plan 0008 E5). */
+export type ExperienceInjection = {
+  turns: number;
+  injectedTurns: number;
+  characters: number;
+  /** Characters divided by turns, over turns that had injection on; null with no turn. */
+  averagePerTurn: number | null;
+  /** The per-turn block budget the average is read against. */
+  budget: number;
+  /** The window's length in days. */
+  days: number;
+};
+
+/** @public A lesson a contradiction replaced, whose replacement a person has not accepted or rejected yet (Plan 0008 E5). */
+export type ExperienceContradiction = {
+  superseded: LessonRecord;
+  replacement: LessonRecord;
+};
+
+/** @public `GET /v1/experience/effect`: the library's measured effect at a glance (Plan 0008 E5). */
+export type ExperienceEffect = {
+  admission: ExperienceAdmission;
+  confounding: ExperienceConfounding;
+  injection: ExperienceInjection;
+  /** Live lessons with no application in `STALE_LESSON_DAYS` (never used, or last used before that). */
+  stale: LessonRecord[];
+  contradictions: ExperienceContradiction[];
+  staleDays: number;
 };
 
 /** @public The fields a person may correct on a lesson; status changes go through accept, reject or retire (Plan 0008 E3). */
@@ -878,6 +937,149 @@ export async function recordLessonEffect(
     [ids, effect],
   );
   return rowCount ?? 0;
+}
+
+/**
+ * @public Record one finished turn's injection: the block's characters and line count, in shadow or inject mode. One row
+ * per `(conversation_id, seq)`, so a retried turn overwrites what it already wrote (Plan 0008 E5).
+ */
+export async function recordTurnExperience(
+  db: TenantQueryable,
+  input: TurnExperienceInput,
+): Promise<void> {
+  if (!isUuid(input.conversationId)) {
+    throw new LessonValidationError("experience turn conversationId must be a valid UUID");
+  }
+  if (!Number.isInteger(input.seq) || input.seq <= 0) {
+    throw new LessonValidationError(
+      `experience turn seq must be a positive integer, not ${input.seq}`,
+    );
+  }
+  if (!EXPERIENCE_MODES.includes(input.mode)) {
+    throw new LessonValidationError(`unknown experience mode "${String(input.mode)}"`);
+  }
+  if (!Number.isInteger(input.lessons) || input.lessons < 0) {
+    throw new RangeError(`experience turn lessons must be non-negative, not ${input.lessons}`);
+  }
+  if (!Number.isInteger(input.characters) || input.characters < 0) {
+    throw new RangeError(
+      `experience turn characters must be non-negative, not ${input.characters}`,
+    );
+  }
+  await db.query(
+    `insert into experience_turns (conversation_id, seq, mode, lessons, characters)
+     values ($1, $2, $3, $4, $5)
+     on conflict (conversation_id, seq) do update
+       set mode = excluded.mode,
+           lessons = excluded.lessons,
+           characters = excluded.characters,
+           created_at = now()`,
+    [input.conversationId, input.seq, input.mode, input.lessons, input.characters],
+  );
+}
+
+async function lessonsByIds(
+  db: TenantQueryable,
+  ids: readonly string[],
+): Promise<Map<string, LessonRecord>> {
+  const unique = [...new Set(ids.filter((id) => isUuid(id)))];
+  if (unique.length === 0) return new Map();
+  const { rows } = await db.query<LessonRow>(
+    `select ${LESSON_COLUMNS} from lessons where id = any($1::uuid[])`,
+    [unique],
+  );
+  return new Map(rows.map((row) => [row.id, lessonFromRow(row)]));
+}
+
+/**
+ * @public The library's measured effect for `/dashboard/memory/effect` (Plan 0008 E5): the admission rate of every
+ * reflection, the share of honest `confounded` verdicts, the characters injection cost each turn, live lessons with no
+ * application in `STALE_LESSON_DAYS`, and contradictions whose replacement still waits for a person.
+ */
+export async function readExperienceEffect(db: TenantQueryable): Promise<ExperienceEffect> {
+  const admissionRows = await db.query<{ total: number; entries: number; no_entries: number }>(
+    `select count(*)::int as total,
+            count(*) filter (where outcome = 'entry')::int as entries,
+            count(*) filter (where outcome = 'no_entry')::int as no_entries
+       from reflections`,
+  );
+  const admission = admissionRows.rows[0] ?? { total: 0, entries: 0, no_entries: 0 };
+
+  const confoundingRows = await db.query<{ lessons: number; confounded: number }>(
+    `select count(*)::int as lessons,
+            count(*) filter (where verdict = 'confounded')::int as confounded
+       from lessons
+      where status <> 'retired' and superseded_by is null`,
+  );
+  const confounding = confoundingRows.rows[0] ?? { lessons: 0, confounded: 0 };
+
+  const injectionRows = await db.query<{
+    turns: number;
+    injected_turns: number;
+    characters: number;
+  }>(
+    `select count(*)::int as turns,
+            count(*) filter (where characters > 0)::int as injected_turns,
+            coalesce(sum(characters), 0)::int as characters
+       from experience_turns
+      where mode = 'inject'
+        and created_at >= now() - make_interval(days => $1)`,
+    [INJECTION_WINDOW_DAYS],
+  );
+  const injection = injectionRows.rows[0] ?? { turns: 0, injected_turns: 0, characters: 0 };
+
+  const staleRows = await db.query<LessonRow>(
+    `select ${LESSON_COLUMNS} from lessons
+      where status = 'live' and superseded_by is null
+        and coalesce(last_used_at, created_at) < now() - make_interval(days => $1)
+      order by coalesce(last_used_at, created_at) asc, id asc`,
+    [STALE_LESSON_DAYS],
+  );
+
+  const contradictionRows = await db.query<{ superseded_id: string; replacement_id: string }>(
+    `select s.id as superseded_id, r.id as replacement_id
+       from lessons s join lessons r on r.id = s.superseded_by
+      where s.superseded_by is not null
+        and r.status = 'proposed' and r.superseded_by is null
+      order by s.updated_at desc, s.id desc
+      limit 100`,
+  );
+  const contradicted = await lessonsByIds(
+    db,
+    contradictionRows.rows.flatMap((row) => [row.superseded_id, row.replacement_id]),
+  );
+  const contradictions: ExperienceContradiction[] = [];
+  for (const row of contradictionRows.rows) {
+    const superseded = contradicted.get(row.superseded_id);
+    const replacement = contradicted.get(row.replacement_id);
+    if (superseded && replacement) contradictions.push({ superseded, replacement });
+  }
+
+  return {
+    admission: {
+      total: admission.total,
+      entries: admission.entries,
+      noEntries: admission.no_entries,
+      rate: admission.total === 0 ? null : admission.entries / admission.total,
+    },
+    confounding: {
+      lessons: confounding.lessons,
+      confounded: confounding.confounded,
+      share: confounding.lessons === 0 ? null : confounding.confounded / confounding.lessons,
+    },
+    injection: {
+      turns: injection.turns,
+      injectedTurns: injection.injected_turns,
+      characters: injection.characters,
+      averagePerTurn:
+        injection.turns === 0 ? null : Math.round(injection.characters / injection.turns),
+      budget: EXPERIENCE_BUDGET_CHARS,
+      days: INJECTION_WINDOW_DAYS,
+    },
+    stale: staleRows.rows.map(lessonFromRow),
+    contradictions,
+    staleDays: STALE_LESSON_DAYS,
+  };
 }
 
 /**

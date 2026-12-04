@@ -70,4 +70,8 @@ embeddings and pgvector (ADR 0021), versioned prompts (ADR 0017), durable tasks 
 - Harness²'s evidence is the authors' own on document-heavy benchmarks, with no correctness oracle. Here the probe can
   use executable signals (a failed tool call, a guardrail block, a turn outcome) only where they exist, and a written
   judgment elsewhere.
-- Not built: automatic prompt rewriting, probe replay, cross-install sharing, any change to model weights.
+- Plan 0008 E5 adds the measurement side: a per-turn injection record (`experience_turns`), the effect view, probe replay of
+  read-only turns, an ablation over past conversations, and a Studio draft when a system lesson is accepted. Each is
+  described there rather than changing this decision.
+- Not built: automatic prompt rewriting or publishing, replay of a turn that wrote (a non-read-only tool), cross-install
+  sharing, any change to model weights.

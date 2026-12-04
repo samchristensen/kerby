@@ -13,6 +13,19 @@ export const EXPERIENCE_BUDGET_CHARS = 1_200;
 export const ALREADY_KNOWN_SIMILARITY = 0.92;
 /** @public Uses before the console shows a lesson's win rate; below it the sample says nothing (Plan 0008 E4). */
 export const MIN_EFFECT_USES = 10;
+/** @public Reflections one finished turn may spawn in the background: the curator writes at most one entry (Plan 0008 E5). */
+export const MAX_REFLECTIONS_PER_TURN = 1;
+/** @public A live lesson with no application for this many days is stale in the effect view (Plan 0008 E5). */
+export const STALE_LESSON_DAYS = 30;
+/** @public The window injection characters are measured over (Plan 0008 E5). */
+export const INJECTION_WINDOW_DAYS = 30;
+/** @public Conversations one ablation replays at most (Plan 0008 E5). */
+export const MAX_ABLATION_CONVERSATIONS = 10;
+
+/** @public A probe's comparison of a turn replayed without and with one lesson (Plan 0008 E5). */
+export const PROBE_VERDICTS = ["better", "same", "worse", "confounded"] as const;
+/** @public A probe's comparison verdict (Plan 0008 E5). */
+export type ProbeVerdict = (typeof PROBE_VERDICTS)[number];
 
 /** @public Lesson kinds, shared with contracts and reflection in E2–E3 (ADR 0026). */
 export const LESSON_KINDS = ["fact", "procedure", "invariant", "preference"] as const;

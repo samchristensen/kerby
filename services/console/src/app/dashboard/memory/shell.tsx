@@ -45,8 +45,16 @@ export async function MemoryShell({
     <ListPane
       title="Memory"
       actions={
-        <span className="text-xs font-medium text-muted">
-          {counts.pending === 1 ? "1 awaiting review" : `${counts.pending} awaiting review`}
+        <span className="flex items-center gap-3">
+          <span className="text-xs font-medium text-muted">
+            {counts.pending === 1 ? "1 awaiting review" : `${counts.pending} awaiting review`}
+          </span>
+          <Link
+            href="/dashboard/memory/effect"
+            className="text-xs font-medium text-brand-text hover:underline"
+          >
+            Effect →
+          </Link>
         </span>
       }
     >
