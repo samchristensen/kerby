@@ -1620,3 +1620,211 @@ describe("tools", () => {
     expect(h.calls).toHaveLength(sent);
   });
 });
+
+describe("memory", () => {
+  const json = (status: number, body: unknown) =>
+    new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const error = (status: number, code: string, message = code) =>
+    json(status, { error: { code, message } });
+  const LESSON_ID = "7a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+  const CONVERSATION_ID = "0b6c1f7e-2a4d-4e8b-9c3a-5d7e9f1a2b3c";
+  const lesson = {
+    id: LESSON_ID,
+    kind: "procedure",
+    component: "tools",
+    cue: "When the billing tool returns a rate limit error",
+    lesson: "Stop retrying the billing tool and explain the temporary rate limit.",
+    scope: "global",
+    status: "proposed",
+    verdict: "confounded",
+    confidence: 0.5,
+    uses: 0,
+    wins: 0,
+    losses: 0,
+    supersededBy: null,
+    retiredReason: null,
+    lastUsedAt: null,
+    createdAt: "2026-12-03T10:00:00.000Z",
+    updatedAt: "2026-12-03T10:00:00.000Z",
+    evidence: [
+      {
+        id: "1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f",
+        conversationId: CONVERSATION_ID,
+        seq: 1,
+        kind: "adopted",
+        edit: null,
+        createdAt: "2026-12-03T10:00:00.000Z",
+      },
+    ],
+  };
+
+  async function memoryHarness(answer: (request: Parameters<ApiClient>[0]) => Response) {
+    const calls: Parameters<ApiClient>[0][] = [];
+    const h = await harness({}, async (request) => {
+      calls.push(request);
+      return answer(request);
+    });
+    const user = await h.signedIn("acme");
+    return { ...h, calls, access: { session: user.session, token: user.token } };
+  }
+
+  it("lists the shelves with their query, counts, and one lesson with its evidence", async () => {
+    const h = await memoryHarness((request) => {
+      if (request.path.endsWith("/missing")) return error(404, "not_found");
+      if (request.path.includes("/lessons/")) return json(200, lesson);
+      return json(200, {
+        lessons: [lesson],
+        nextCursor: null,
+        counts: { pending: 1, live: 2, retired: 3 },
+      });
+    });
+    expect(await h.service.lessons(h.access, { status: "proposed", q: "billing" })).toMatchObject({
+      lessons: [{ id: LESSON_ID, cue: lesson.cue }],
+      counts: { pending: 1, live: 2, retired: 3 },
+    });
+    expect(h.calls[0]).toEqual({
+      method: "GET",
+      path: "/v1/experience/lessons?status=proposed&q=billing",
+      token: h.access.token,
+    });
+    h.calls.length = 0;
+    expect(await h.service.proposals(h.access)).toHaveLength(1);
+    expect(h.calls[0]?.path).toBe("/v1/experience/lessons?status=proposed");
+    h.calls.length = 0;
+    expect(await h.service.lessonCounts(h.access)).toEqual({ pending: 1, live: 2, retired: 3 });
+    expect(h.calls[0]?.path).toBe("/v1/experience/lessons?limit=1");
+    h.calls.length = 0;
+    expect(await h.service.lesson(h.access, LESSON_ID)).toMatchObject({
+      id: LESSON_ID,
+      evidence: [{ conversationId: CONVERSATION_ID, seq: 1 }],
+    });
+    expect(h.calls[0]?.path).toBe(`/v1/experience/lessons/${LESSON_ID}`);
+    h.calls.length = 0;
+    expect(await h.service.lesson(h.access, "missing")).toBeUndefined();
+  });
+
+  it("lints an edit here so a rejected one never reaches the api", async () => {
+    const h = await memoryHarness(() => json(200, lesson));
+    const refused = await h.service.editLesson(h.access, LESSON_ID, {
+      cue: "Be careful",
+      lesson: "Be careful",
+      kind: "procedure",
+      component: "tools",
+      scope: "global",
+    });
+    expect(refused).toMatchObject({ ok: false, fields: { cue: expect.any(String) } });
+    expect(h.calls).toEqual([]);
+
+    const edited = await h.service.editLesson(h.access, LESSON_ID, {
+      cue: "When the billing tool refuses a request",
+      lesson: "Stop retrying the billing tool and explain the refusal.",
+      kind: "invariant",
+      component: "tools",
+      scope: "prompt:billing",
+    });
+    expect(edited).toMatchObject({ ok: true, lesson: { id: LESSON_ID } });
+    expect(h.calls).toEqual([
+      {
+        method: "PATCH",
+        path: `/v1/experience/lessons/${LESSON_ID}`,
+        token: h.access.token,
+        body: {
+          cue: "When the billing tool refuses a request",
+          lesson: "Stop retrying the billing tool and explain the refusal.",
+          kind: "invariant",
+          component: "tools",
+          scope: "prompt:billing",
+        },
+      },
+    ]);
+  });
+
+  it("accepts, rejects with a reason, retires, and asks for a reflection", async () => {
+    let reply: (request: Parameters<ApiClient>[0]) => Response = () => json(200, lesson);
+    const h = await memoryHarness((request) => reply(request));
+
+    expect(await h.service.acceptLesson(h.access, LESSON_ID)).toMatchObject({ ok: true });
+    expect(h.calls.at(-1)).toMatchObject({
+      method: "POST",
+      path: `/v1/experience/lessons/${LESSON_ID}/accept`,
+    });
+
+    reply = () => error(400, "lesson_lint", "cue uses a generic platitude");
+    expect(await h.service.acceptLesson(h.access, LESSON_ID)).toEqual({
+      ok: false,
+      error: "cue uses a generic platitude",
+    });
+
+    // An already-known cue travels with the live lesson's id, so the case file can link to it.
+    reply = () =>
+      json(400, {
+        error: {
+          code: "lesson_lint",
+          message: "a live lesson already covers this cue (cosine similarity 0.97)",
+          problems: [
+            {
+              code: "already_known",
+              field: "cue",
+              message: "a live lesson already covers this cue (cosine similarity 0.97)",
+              existingLessonId: LESSON_ID,
+              similarity: 0.97,
+            },
+          ],
+        },
+      });
+    expect(await h.service.acceptLesson(h.access, LESSON_ID)).toMatchObject({
+      ok: false,
+      existingLessonId: LESSON_ID,
+      similarity: 0.97,
+    });
+
+    reply = () => json(200, { ...lesson, status: "retired", retiredReason: "not_true" });
+    expect(await h.service.rejectLesson(h.access, LESSON_ID, { reason: "not_true" })).toMatchObject(
+      {
+        ok: true,
+        lesson: { status: "retired", retiredReason: "not_true" },
+      },
+    );
+    expect(h.calls.at(-1)?.body).toEqual({ reason: "not_true" });
+
+    reply = () => error(400, "invalid_request", "reason must be one of the six");
+    expect(await h.service.rejectLesson(h.access, LESSON_ID, { reason: "later" })).toMatchObject({
+      ok: false,
+      fields: { reason: expect.any(String) },
+    });
+
+    reply = () => json(200, { ...lesson, status: "retired" });
+    expect(await h.service.retireLesson(h.access, LESSON_ID)).toMatchObject({ ok: true });
+    expect(h.calls.at(-1)?.path).toBe(`/v1/experience/lessons/${LESSON_ID}/retire`);
+
+    reply = () => json(202, { id: "task-1" });
+    expect(await h.service.reflect(h.access, CONVERSATION_ID, 3)).toEqual({
+      ok: true,
+      id: "task-1",
+    });
+    expect(h.calls.at(-1)).toMatchObject({
+      method: "POST",
+      path: "/v1/experience/reflect",
+      body: { conversationId: CONVERSATION_ID, seq: 3 },
+    });
+
+    reply = () =>
+      json(200, {
+        id: "task-1",
+        conversationId: CONVERSATION_ID,
+        seq: 3,
+        createdAt: "2026-12-03T10:00:00.000Z",
+        status: "completed",
+        outcome: "entry",
+        lessonId: LESSON_ID,
+      });
+    expect(await h.service.reflection(h.access, "task-1")).toMatchObject({
+      status: "completed",
+      outcome: "entry",
+      lessonId: LESSON_ID,
+    });
+
+    reply = () => error(404, "not_found");
+    expect(await h.service.reflection(h.access, "task-1")).toBeUndefined();
+  });
+});

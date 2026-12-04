@@ -11,6 +11,7 @@
     "@kerby/control-plane": "workspace:*",
     "@kerby/db": "workspace:*",
     "@kerby/embeddings-openai": "workspace:*",
+    "@kerby/experience": "workspace:*",
     "@kerby/judgment-systemone": "workspace:*",
     "@kerby/observability": "workspace:*",
     "@kerby/prompts": "workspace:*",

@@ -3,11 +3,22 @@
 // conversation as the server read it; from there the event stream keeps it current, so a message posted by the tenant's
 // own code through the API shows up here too. The persisted messages are the record: live text is only a preview.
 import type { EventEnvelope, PublicMessage } from "@kerby/contracts";
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ChatView } from "../../../../types/index.ts";
+import type { ChatView, ReflectionView } from "../../../../types/index.ts";
 import { formatDateTime } from "../../../_components/format.ts";
 import { Alert, Badge, Mascot } from "../../../_components/ui.tsx";
+import { reflectAction, reflectionAction } from "../../memory/actions.ts";
 import { chatStatusAction, sendMessageAction } from "../actions.ts";
+
+/** A turn's reflect control: a click, the queued task, then what the reflection wrote. */
+type ReflectState =
+  | ReflectionView
+  | { status: "requesting" }
+  | { status: "queued" }
+  | { status: "failed"; error: string };
+const REFLECTION_POLL_MS = 2_000;
+const REFLECTION_POLLS = 150;
 
 type Entry = ChatView["messages"][number];
 type Content = Extract<PublicMessage, { role: "user" }>["content"];
@@ -83,24 +94,97 @@ function ToolCall({
   );
 }
 
+/** A turn's reflect action and its progress: a small poll once the api has queued the task. */
+function ReflectControl({
+  seq,
+  reflection,
+  disabled,
+  onReflect,
+}: {
+  seq: number;
+  reflection: ReflectState | undefined;
+  disabled: boolean;
+  onReflect: (seq: number) => void;
+}) {
+  if (reflection === undefined) {
+    return (
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => onReflect(seq)}
+        title={
+          disabled
+            ? "Wait for the turn to finish before reflecting on it."
+            : "Ask the curator for at most one lesson from this turn."
+        }
+        className="text-xs text-muted hover:text-fg disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        Reflect on this turn
+      </button>
+    );
+  }
+  switch (reflection.status) {
+    case "requesting":
+      return <span className="text-xs text-muted">Asking for a reflection…</span>;
+    case "queued":
+    case "pending":
+    case "running":
+      return <span className="text-xs text-muted">Reflecting…</span>;
+    case "completed":
+      return reflection.outcome === "entry" && reflection.lessonId ? (
+        <Link
+          href={`/dashboard/memory/${reflection.lessonId}`}
+          className="text-xs font-medium text-brand-text hover:underline"
+        >
+          Reflected · a lesson was proposed →
+        </Link>
+      ) : (
+        <span className="text-xs text-muted">Reflected · no lesson</span>
+      );
+    case "failed":
+      return (
+        <span className="flex items-center gap-2 text-xs text-danger">
+          Reflection failed
+          <button
+            type="button"
+            className="underline hover:no-underline"
+            onClick={() => onReflect(seq)}
+          >
+            Try again
+          </button>
+        </span>
+      );
+  }
+}
+
 function MessageView({
   entry,
   results,
   busy,
+  reflection,
+  onReflect,
 }: {
   entry: Entry;
   results: Map<string, ToolResult>;
   busy: boolean;
+  reflection: ReflectState | undefined;
+  onReflect: (seq: number) => void;
 }) {
   const { message } = entry;
   // A tool's result is shown inside the call that asked for it.
   if (message.role === "tool") return null;
   if (message.role === "user") {
     return (
-      <div className="flex justify-end">
+      <div className="flex flex-col items-end gap-1">
         <div className="max-w-[85%] space-y-2 rounded-2xl rounded-br-md bg-brand px-4 py-2.5 text-sm text-on-brand">
           <Parts content={message.content} />
         </div>
+        <ReflectControl
+          seq={entry.seq}
+          reflection={reflection}
+          disabled={busy}
+          onReflect={onReflect}
+        />
       </div>
     );
   }
@@ -128,6 +212,7 @@ export function ChatThread({ chat }: { chat: ChatView }) {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [reflections, setReflections] = useState<Record<number, ReflectState>>({});
   const seen = useRef(chat.messages.at(-1)?.seq ?? 0);
   const scroller = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
@@ -141,6 +226,40 @@ export function ChatThread({ chat }: { chat: ChatView }) {
       setError(status.lastError);
     }
   }, [chat.id]);
+
+  /** Poll one reflection until it completes or fails; the thread shows the proposal (a link) or `no_entry`. */
+  async function pollReflection(id: string, seq: number, attempt = 0) {
+    const view = await reflectionAction(id).catch(() => undefined);
+    if (view !== undefined) {
+      setReflections((all) => ({ ...all, [seq]: view }));
+      if (view.status !== "pending" && view.status !== "running") return;
+    }
+    if (attempt >= REFLECTION_POLLS) {
+      setReflections((all) => ({
+        ...all,
+        [seq]: { status: "failed", error: "the reflection did not finish" },
+      }));
+      return;
+    }
+    setTimeout(() => void pollReflection(id, seq, attempt + 1), REFLECTION_POLL_MS);
+  }
+
+  async function reflect(seq: number) {
+    setReflections((all) => ({ ...all, [seq]: { status: "requesting" } }));
+    const result = await reflectAction(chat.id, seq).catch(() => undefined);
+    if (result === undefined || !result.ok) {
+      setReflections((all) => ({
+        ...all,
+        [seq]: {
+          status: "failed",
+          error: result?.error ?? "Could not ask for a reflection.",
+        },
+      }));
+      return;
+    }
+    setReflections((all) => ({ ...all, [seq]: { status: "queued" } }));
+    void pollReflection(result.id, seq);
+  }
 
   useEffect(() => {
     const apply = ({ seq, at, event }: EventEnvelope) => {
@@ -302,9 +421,19 @@ export function ChatThread({ chat }: { chat: ChatView }) {
               <p>No messages yet. Say something.</p>
             </div>
           ) : null}
-          {messages.map((entry) => (
-            <MessageView key={entry.seq} entry={entry} results={results} busy={busy} />
-          ))}
+          {messages.map((entry) =>
+            entry.message.role === "tool" ? null : (
+              <div key={entry.seq} id={`seq-${entry.seq}`}>
+                <MessageView
+                  entry={entry}
+                  results={results}
+                  busy={busy}
+                  reflection={reflections[entry.seq]}
+                  onReflect={(seq) => void reflect(seq)}
+                />
+              </div>
+            ),
+          )}
           {live ? (
             <div className="flex justify-start">
               <div className="max-w-[85%] rounded-2xl rounded-bl-md border border-line bg-panel px-4 py-2.5 text-sm break-words whitespace-pre-wrap text-fg shadow-sm">

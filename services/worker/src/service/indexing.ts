@@ -40,7 +40,11 @@ type Embedder = { type: "ready"; embed: Embed } | { type: "refused"; error: stri
  * worker does not have, or no key. Those are refusals, not failures: the same task gets the same answer until the tenant
  * changes something. Usage is recorded once per `usageKey`.
  */
-async function openEmbedder(deps: WorkerDeps, tenantId: string, model: string): Promise<Embedder> {
+export async function openEmbedder(
+  deps: WorkerDeps,
+  tenantId: string,
+  model: string,
+): Promise<Embedder> {
   const providerId = parseModelId(model)?.provider;
   if (!providerId)
     return {

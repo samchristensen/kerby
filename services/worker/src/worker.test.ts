@@ -37,7 +37,14 @@ import { createTestTenant } from "@kerby/conversations/testing";
 import { type ControlDb, type TenantContext, type TenantDb, TenantPools } from "@kerby/db";
 import { readTask, spawnInTx, type TaskHandlers, type TaskParams } from "@kerby/durable";
 import { createEgressFetch } from "@kerby/egress";
-import { CURATOR_SYSTEM_PROMPT, getLesson, getReflection, listLessons } from "@kerby/experience";
+import { createFakeEmbeddings } from "@kerby/embeddings/fake";
+import {
+  CURATOR_SYSTEM_PROMPT,
+  getLesson,
+  getReflection,
+  listLessons,
+  readExperienceSettings,
+} from "@kerby/experience";
 import type {
   JudgmentOutcome,
   JudgmentProvider,
@@ -52,6 +59,7 @@ import {
   startOAuthFixture,
 } from "@kerby/mcp/testing";
 import { configureLogging } from "@kerby/observability";
+import { setEmbeddingModel } from "@kerby/search";
 import { createOpener, createSealer, generateSecretsKeyPair } from "@kerby/secrets";
 import {
   createToolServer,
@@ -115,6 +123,7 @@ type Options = {
   settings?: Partial<WorkerDeps["settings"]>;
   modelKeys?: WorkerDeps["modelKeys"];
   judgments?: WorkerDeps["judgments"];
+  embeddings?: WorkerDeps["embeddings"];
   /**
    * Tool credentials: a stand-in reader (header credentials only), or `sealed` for the real store in the control
    * database, sealed with a key pair of the test's (`h.secrets`), as the worker's composition root builds it.
@@ -168,7 +177,7 @@ async function harness(options: Options = {}) {
     runtime,
     modelKeys: options.modelKeys,
     judgments: options.judgments ?? [],
-    embeddings: [],
+    embeddings: options.embeddings ?? [],
     toolCredentials,
     // The egress guard as production builds it, but letting the loopback test servers through.
     ...toolFetches({
@@ -3119,6 +3128,41 @@ describe("reflections (reflect-conversation)", () => {
       { dedupe_key: `reflection:${id}:curator:1` },
       { dedupe_key: `reflection:${id}:verdict` },
     ]);
+  });
+
+  it("embeds a lesson's cue with the tenant's search model and remembers the model", async () => {
+    const curated: Curated = {
+      replies: [entry("check the plan before refunding; the refund tool is the system's")],
+      runs: [],
+    };
+    const calls: JudgmentRequest[] = [];
+    const h = await harness({
+      runtime: scripted(curated),
+      judgments: [verdict(calls)],
+      modelKeys: async () => "key-0123456789",
+      embeddings: [createFakeEmbeddings()],
+      echo: false,
+    });
+    const t = await h.tenant("acme");
+    await t.ctx.db.transaction((tx) => setEmbeddingModel(tx, "fake/lesson"));
+    const turn = await finishedTurn(h, t, "I want to cancel");
+
+    const id = await h.spawn(t, "reflect-conversation", {
+      conversationId: turn.id,
+      seq: turn.seq,
+    });
+    const task = await reflected(t, id);
+    expect(task.state).toBe("completed");
+    const lessonId = (task.result as { lessonId: string }).lessonId;
+    const lesson = await getLesson(t.ctx.db, lessonId);
+    expect(lesson?.embeddingModel).toBe("fake/lesson");
+    // The open question's recommendation: the tenant's search model, resolved once and kept in experience_settings.
+    expect((await readExperienceSettings(t.ctx.db)).embeddingModel).toBe("fake/lesson");
+    const usage = await h.control.db.query<{ dedupe_key: string }>(
+      "select dedupe_key from usage where tenant_id = $1 and dedupe_key like 'reflection:%' order by dedupe_key",
+      [t.id],
+    );
+    expect(usage.rows.map((row) => row.dedupe_key)).toContain(`reflection:${id}:cue`);
   });
 
   it("records NO_ENTRY as a reflection with no lesson and asks for no verdict", async () => {

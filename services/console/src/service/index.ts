@@ -2,6 +2,7 @@ import type { ConsoleDeps, ConsoleService } from "../types/index.ts";
 import { createAccounts } from "./accounts.ts";
 import { createChats } from "./chats.ts";
 import { createIntegrations } from "./integrations.ts";
+import { createMemory } from "./memory.ts";
 import { createSearch } from "./search.ts";
 import { createStudio } from "./studio.ts";
 import { createSubscriptions } from "./subscriptions.ts";
@@ -17,6 +18,7 @@ export function createConsoleService(deps: ConsoleDeps): ConsoleService {
     ...createSubscriptions(deps),
     ...createChats(deps),
     ...createSearch(deps),
+    ...createMemory(deps),
     ...createStudio(deps),
     ...createTools(deps),
   };

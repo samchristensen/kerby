@@ -74,6 +74,36 @@ export type ListLessonsFilter = {
   limit?: number;
 };
 
+/** @public One page of the console's review inbox, library or retired shelf (Plan 0008 E3). */
+export type ListLessonsPageFilter = ListLessonsFilter & {
+  /** Words to find in the cue or the lesson. */
+  q?: string;
+  /** A previous page's `nextCursor`. */
+  cursor?: string;
+};
+
+/** @public A page of lessons plus the cursor for the next, as `GET /v1/experience/lessons` answers (Plan 0008 E3). */
+export type LessonsPage = {
+  lessons: LessonRecord[];
+  nextCursor: string | null;
+};
+
+/** @public The badge counts: proposals waiting, live lessons, retired ones (Plan 0008 E3). */
+export type LessonCounts = {
+  pending: number;
+  live: number;
+  retired: number;
+};
+
+/** @public The fields a person may correct on a lesson; status changes go through accept, reject or retire (Plan 0008 E3). */
+export type UpdateLessonInput = {
+  kind?: LessonKind | undefined;
+  component?: LessonComponent | undefined;
+  cue?: string | undefined;
+  lesson?: string | undefined;
+  scope?: LessonScope | undefined;
+};
+
 /** @public Partial update for `experience_settings` (Plan 0008 E4). */
 export type UpdateExperienceSettingsInput = {
   enabled?: boolean;
@@ -629,6 +659,210 @@ export async function listLessons(
     ],
   );
   return rows.map(lessonFromRow);
+}
+
+/** A page cursor: the last row's `updated_at` to the microsecond and its id (as `GET /v1/conversations`). */
+const CURSOR =
+  /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z)_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+
+/**
+ * @public One page of lessons for the console, most recently updated first, with an optional word filter over the cue
+ * and the lesson. A page's `nextCursor` goes back in as `cursor`; invalid input is a validation error (Plan 0008 E3).
+ */
+export async function listLessonsPage(
+  db: TenantQueryable,
+  filter: ListLessonsPageFilter = {},
+): Promise<LessonsPage> {
+  const { q, cursor, ...rest } = filter;
+  // The same checks `listLessons` makes, so the API can pass a parsed query straight through.
+  if (rest.scope !== undefined && !isLessonScope(rest.scope)) {
+    throw new LessonValidationError(
+      'scope must be "global", "prompt:<name>", or "user:<externalUserId>"',
+    );
+  }
+  const limit = rest.limit ?? MAX_LESSONS;
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new RangeError(`listLessonsPage limit must be a positive integer, not ${limit}`);
+  }
+  let after: RegExpExecArray | null = null;
+  if (cursor !== undefined) {
+    after = CURSOR.exec(cursor);
+    if (!after) throw new LessonValidationError("cursor is not one this API returned");
+  }
+  const search = q?.trim() ? q.trim() : null;
+  const { rows } = await db.query<LessonRow & { cursor_at: string }>(
+    `select ${LESSON_COLUMNS},
+            to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as cursor_at
+       from lessons
+      where ($1::text is null or status = $1)
+        and ($2::text is null or kind = $2)
+        and ($3::text is null or component = $3)
+        and ($4::text is null or scope = $4)
+        and ($5::boolean or superseded_by is null)
+        and ($6::text is null
+             or cue_tsv @@ websearch_to_tsquery('english', $6)
+             or to_tsvector('english', lesson) @@ websearch_to_tsquery('english', $6))
+        and ($7::timestamptz is null or (updated_at, id) < ($7::timestamptz, $8::uuid))
+      order by updated_at desc, id desc
+      limit $9`,
+    [
+      rest.status ?? null,
+      rest.kind ?? null,
+      rest.component ?? null,
+      rest.scope ?? null,
+      rest.includeSuperseded === true,
+      search,
+      after?.[1] ?? null,
+      after?.[2] ?? null,
+      limit + 1,
+    ],
+  );
+  const page = rows.slice(0, limit);
+  const last = page.at(-1);
+  return {
+    lessons: page.map(lessonFromRow),
+    nextCursor: rows.length > limit && last ? `${last.cursor_at}_${last.id}` : null,
+  };
+}
+
+/** @public Count proposals waiting, live lessons, and retired ones for the console's badges (Plan 0008 E3). */
+export async function countLessons(db: TenantQueryable): Promise<LessonCounts> {
+  const { rows } = await db.query<LessonCounts>(
+    `select count(*) filter (where status = 'proposed' and superseded_by is null)::int as pending,
+            count(*) filter (where status = 'live' and superseded_by is null)::int as live,
+            count(*) filter (where status = 'retired')::int as retired
+       from lessons`,
+  );
+  return rows[0] ?? { pending: 0, live: 0, retired: 0 };
+}
+
+/**
+ * @public Correct a lesson's cue, operation, kind, component or scope. A retired lesson is read-only. Editing the cue
+ * clears a stored embedding, which described the old text; the next accept embeds the new cue (Plan 0008 E3).
+ */
+export async function updateLesson(
+  db: TenantDb,
+  lessonId: string,
+  patch: UpdateLessonInput,
+): Promise<LessonRecord> {
+  if (!isUuid(lessonId)) throw new LessonNotFoundError("lesson not found");
+  if (Object.keys(patch).length === 0) {
+    throw new LessonValidationError("name at least one field to change");
+  }
+  if (patch.kind !== undefined && !LESSON_KINDS.includes(patch.kind)) {
+    throw new LessonValidationError(`unknown lesson kind "${String(patch.kind)}"`);
+  }
+  if (patch.component !== undefined && !LESSON_COMPONENTS.includes(patch.component)) {
+    throw new LessonValidationError(`unknown lesson component "${String(patch.component)}"`);
+  }
+  if (patch.scope !== undefined && !isLessonScope(patch.scope)) {
+    throw new LessonValidationError(
+      'scope must be "global", "prompt:<name>", or "user:<externalUserId>"',
+    );
+  }
+  let cue: string | undefined;
+  if (patch.cue !== undefined) {
+    cue = patch.cue.trim();
+    if (cue.length === 0 || cue.length > MAX_CUE_TEXT) {
+      throw new LessonValidationError(
+        `cue must be between 1 and ${MAX_CUE_TEXT} characters, got ${cue.length}`,
+      );
+    }
+  }
+  let lesson: string | undefined;
+  if (patch.lesson !== undefined) {
+    lesson = patch.lesson.trim();
+    if (lesson.length === 0 || lesson.length > MAX_LESSON_TEXT) {
+      throw new LessonValidationError(
+        `lesson must be between 1 and ${MAX_LESSON_TEXT} characters, got ${lesson.length}`,
+      );
+    }
+  }
+  return db.transaction(async (tx) => {
+    const { rows: current } = await tx.query<LessonRow>(
+      `select ${LESSON_COLUMNS} from lessons where id = $1 for update`,
+      [lessonId],
+    );
+    const row = current[0];
+    if (!row) throw new LessonNotFoundError("lesson not found");
+    if (row.status === "retired") {
+      throw new LessonRetiredError("a retired lesson cannot be edited");
+    }
+    const nextCue = cue ?? row.cue;
+    const keyChanged = cueKey(nextCue) !== row.cue_key;
+    let updated: LessonRow | undefined;
+    try {
+      const { rows } = await tx.query<LessonRow>(
+        `update lessons
+            set kind = $2,
+                component = $3,
+                cue = $4,
+                lesson = $5,
+                scope = $6,
+                cue_key = $7,
+                embedding = case when $8 then null else embedding end,
+                embedding_model = case when $8 then null else embedding_model end,
+                updated_at = now()
+          where id = $1
+         returning ${LESSON_COLUMNS}`,
+        [
+          lessonId,
+          patch.kind ?? row.kind,
+          patch.component ?? row.component,
+          nextCue,
+          lesson ?? row.lesson,
+          patch.scope ?? row.scope,
+          cueKey(nextCue),
+          keyChanged,
+        ],
+      );
+      updated = rows[0];
+    } catch (error) {
+      if (errorCode(error) === "23505") {
+        throw new LessonValidationError(
+          "another active lesson already occupies this cue's (scope, component) slot",
+          { cause: error },
+        );
+      }
+      throw error;
+    }
+    if (!updated) throw new LessonNotFoundError("lesson not found");
+    return lessonFromRow(updated);
+  });
+}
+
+/**
+ * @public The nearest other live lesson to this one's stored cue embedding, used by the accept-time `already_known`
+ * check. Undefined when the lesson has no embedding (it is checked then only for its text) or no live neighbour
+ * (Plan 0008 E3).
+ */
+export async function findNearestLiveLessonTo(
+  db: TenantQueryable,
+  lessonId: string,
+): Promise<{ id: string; cue: string; similarity: number } | undefined> {
+  if (!isUuid(lessonId)) return undefined;
+  const { rows } = await db.query<{ id: string; cue: string; similarity: number }>(
+    `with source as (
+       select scope, component, embedding, embedding_model from lessons where id = $1
+     )
+     select l.id,
+            l.cue,
+            (1.0 - (l.embedding <=> s.embedding))::float8 as similarity
+       from lessons l, source s
+      where l.id <> $1
+        and l.status = 'live'
+        and l.superseded_by is null
+        and l.scope = s.scope
+        and l.component = s.component
+        and s.embedding is not null
+        and l.embedding_model = s.embedding_model
+        and l.embedding is not null
+        and vector_dims(l.embedding) = vector_dims(s.embedding)
+      order by l.embedding <=> s.embedding asc, l.id asc
+      limit 1`,
+    [lessonId],
+  );
+  return rows[0];
 }
 
 /**

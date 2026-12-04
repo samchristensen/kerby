@@ -5,7 +5,7 @@ import { CopyButton } from "../_components/client.tsx";
 import { formatBytes, formatDate, quickstart } from "../_components/format.ts";
 import { Badge, Card, CodeBlock, DetailList, PageHeader } from "../_components/ui.tsx";
 import { consoleService } from "../_lib/console.ts";
-import { requireSession } from "../_lib/session.ts";
+import { requireChatAccess } from "../_lib/session.ts";
 
 export const metadata: Metadata = { title: "Overview" };
 
@@ -49,8 +49,14 @@ function Step({
 }
 
 export default async function OverviewPage() {
-  const session = await requireSession();
-  const overview = await consoleService().overview(session);
+  const access = await requireChatAccess();
+  const session = access.session;
+  const service = consoleService();
+  const overview = await service.overview(session);
+  const pendingLessons = await service
+    .lessonCounts(access)
+    .then((counts) => counts.pending)
+    .catch(() => 0);
   const { limits } = overview;
   return (
     <main className="min-w-0 flex-1 overflow-y-auto">
@@ -100,6 +106,23 @@ export default async function OverviewPage() {
                 },
               ]}
             />
+          </Card>
+          <Card title="Memory">
+            <p className="text-sm text-muted">
+              {pendingLessons === 0
+                ? "No lessons are awaiting review."
+                : pendingLessons === 1
+                  ? "1 lesson is awaiting review."
+                  : `${pendingLessons} lessons are awaiting review.`}
+            </p>
+            <p className="mt-3">
+              <Link
+                href="/dashboard/memory"
+                className="text-sm font-medium text-brand-text hover:text-brand-text/80"
+              >
+                Review lessons →
+              </Link>
+            </p>
           </Card>
         </div>
         <div className="mt-6">

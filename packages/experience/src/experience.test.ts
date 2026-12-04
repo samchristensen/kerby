@@ -6,9 +6,11 @@ import { describe, expect, it } from "vitest";
 import {
   acceptLesson,
   addEvidence,
+  countLessons,
   EvidenceRequiredError,
   experienceMigrationsDir,
   findNearestLiveLesson,
+  findNearestLiveLessonTo,
   formatLessonLine,
   formatLessonsBlock,
   getLesson,
@@ -18,6 +20,7 @@ import {
   LessonValidationError,
   listEvidence,
   listLessons,
+  listLessonsPage,
   MAX_LESSONS,
   matchLessons,
   readExperienceSettings,
@@ -26,6 +29,7 @@ import {
   supersedeLesson,
   type UpsertLessonInput,
   updateExperienceSettings,
+  updateLesson,
   upsertLesson,
 } from "./index.ts";
 
@@ -483,6 +487,156 @@ describe("matchLessons", () => {
         maxChars: 10,
       }),
     ).toEqual([]);
+  });
+});
+
+describe("the review loop's reads and edits", () => {
+  it("pages the shelves, counts them, and filters by words and fields", async () => {
+    await using tenant = await createTestTenant();
+    const conv = await conversation(tenant);
+    const proposed = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        cue: "When a renewal invoice is disputed",
+        lesson: "Open the renewal invoice with the billing tool and compare its line items.",
+      }),
+    );
+    const live = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        cue: "When the CRM contact has no owner",
+        component: "system",
+        kind: "fact",
+        status: "live",
+      }),
+    );
+    const retired = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        cue: "When a ticket arrives in another language",
+        component: "memory",
+        kind: "preference",
+        scope: "prompt:support",
+      }),
+    );
+    await retireLesson(tenant.db, retired.lesson.id);
+    expect(await countLessons(tenant.db)).toEqual({ pending: 1, live: 1, retired: 1 });
+
+    const all = await listLessonsPage(tenant.db, { limit: 2 });
+    expect(all.lessons).toHaveLength(2);
+    expect(all.nextCursor).not.toBeNull();
+    const rest = await listLessonsPage(tenant.db, { limit: 2, cursor: all.nextCursor ?? "" });
+    expect(rest.lessons).toHaveLength(1);
+    expect(rest.nextCursor).toBeNull();
+    const ids = [...all.lessons, ...rest.lessons].map((lesson) => lesson.id).sort();
+    expect(ids).toEqual([proposed.lesson.id, live.lesson.id, retired.lesson.id].sort());
+
+    const words = await listLessonsPage(tenant.db, { q: "renewal" });
+    expect(words.lessons.map((lesson) => lesson.id)).toEqual([proposed.lesson.id]);
+    const lessonWords = await listLessonsPage(tenant.db, { q: "line items" });
+    expect(lessonWords.lessons.map((lesson) => lesson.id)).toEqual([proposed.lesson.id]);
+    expect(
+      (await listLessonsPage(tenant.db, { component: "system", kind: "fact" })).lessons.map(
+        (lesson) => lesson.id,
+      ),
+    ).toEqual([live.lesson.id]);
+    expect(
+      (await listLessonsPage(tenant.db, { scope: "prompt:support" })).lessons.map(
+        (lesson) => lesson.id,
+      ),
+    ).toEqual([retired.lesson.id]);
+    await expect(listLessonsPage(tenant.db, { cursor: "nope" })).rejects.toThrow(
+      LessonValidationError,
+    );
+  });
+
+  it("edits a lesson's fields, clears its old embedding, and refuses a retired row or a taken slot", async () => {
+    await using tenant = await createTestTenant();
+    const conv = await conversation(tenant);
+    const first = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        cue: "When the billing tool returns a rate limit error",
+        embedding: { model: "openai/text-embedding-3-small", vector: [0.1, 0.2, 0.3] },
+      }),
+    );
+    expect(first.lesson.embeddingModel).toBe("openai/text-embedding-3-small");
+    const second = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        cue: "When the customer asks for a refund",
+        component: "system",
+        lesson: "Explain the refund policy in the system prompt.",
+      }),
+    );
+
+    const edited = await updateLesson(tenant.db, first.lesson.id, {
+      cue: "When the billing tool refuses a request",
+      kind: "invariant",
+      scope: "prompt:billing",
+    });
+    expect(edited).toMatchObject({
+      cue: "When the billing tool refuses a request",
+      kind: "invariant",
+      scope: "prompt:billing",
+      component: "tools",
+    });
+    // The old cue's embedding cannot describe the new one.
+    expect(edited.embeddingModel).toBeNull();
+    expect(edited.cueKey).not.toBe(first.lesson.cueKey);
+
+    await expect(
+      updateLesson(tenant.db, second.lesson.id, {
+        cue: "When the billing tool refuses a request",
+        component: "tools",
+        scope: "prompt:billing",
+      }),
+    ).rejects.toThrow(LessonValidationError);
+
+    await retireLesson(tenant.db, first.lesson.id);
+    await expect(
+      updateLesson(tenant.db, first.lesson.id, { cue: "Anything else" }),
+    ).rejects.toThrow(LessonRetiredError);
+    await expect(updateLesson(tenant.db, crypto.randomUUID(), { cue: "Anything" })).rejects.toThrow(
+      LessonNotFoundError,
+    );
+  });
+
+  it("finds the nearest live neighbour of a proposal's stored cue embedding", async () => {
+    await using tenant = await createTestTenant();
+    const conv = await conversation(tenant);
+    const near = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        cue: "When the billing tool returns a rate limit error",
+        status: "live",
+        embedding: { model: "m", vector: [1, 0, 0] },
+      }),
+    );
+    await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        cue: "When the customer asks for a refund",
+        status: "live",
+        embedding: { model: "m", vector: [0, 1, 0] },
+      }),
+    );
+    const proposal = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        cue: "When the billing tool answers with a temporary refusal",
+        embedding: { model: "m", vector: [0.99, 0.01, 0] },
+      }),
+    );
+    const neighbour = await findNearestLiveLessonTo(tenant.db, proposal.lesson.id);
+    expect(neighbour?.id).toBe(near.lesson.id);
+    expect(neighbour?.similarity).toBeGreaterThan(0.999);
+    // A lesson with no embedding has no neighbour to compare.
+    const plain = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, { cue: "When a refund is requested by email", component: "system" }),
+    );
+    expect(await findNearestLiveLessonTo(tenant.db, plain.lesson.id)).toBeUndefined();
   });
 });
 

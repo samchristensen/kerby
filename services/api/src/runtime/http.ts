@@ -13,6 +13,7 @@ import {
   ListDeliveriesQuerySchema,
   ListEventsQuerySchema,
   type ListEventsResponse,
+  ListLessonsQuerySchema,
   ListPromptsQuerySchema,
   ModelProviderSchema,
   PostMessageRequestSchema,
@@ -24,6 +25,8 @@ import {
   PutSearchSettingsRequestSchema,
   PutToolCredentialRequestSchema,
   RedeliverRequestSchema,
+  ReflectRequestSchema,
+  RejectLessonRequestSchema,
   RenamePromptRequestSchema,
   RenderPromptRequestSchema,
   SaveDraftRequestSchema,
@@ -36,6 +39,7 @@ import {
   ToolGrantsSchema,
   ToolNameSchema,
   ToolServerSlugSchema,
+  UpdateLessonRequestSchema,
   UpdateSubscriptionRequestSchema,
   UpdateToolRequestSchema,
   UpdateToolServerRequestSchema,
@@ -49,6 +53,12 @@ import {
 } from "@kerby/conversations";
 import { isUuid, type TenantContext, type TenantLease } from "@kerby/db";
 import { pollEvents } from "@kerby/events";
+import {
+  LessonLimitError,
+  LessonNotFoundError,
+  LessonRetiredError,
+  LessonValidationError,
+} from "@kerby/experience";
 import { log, withTenant } from "@kerby/observability";
 import {
   DraftConflictError,
@@ -96,7 +106,16 @@ import {
   postMessage,
   type StreamItem,
 } from "../service/conversations.ts";
-import { getReflection, ReflectRequestSchema, reflectOnTurn } from "../service/experience.ts";
+import {
+  acceptExperienceLesson,
+  getExperienceLesson,
+  getReflection,
+  listExperienceLessons,
+  reflectOnTurn,
+  rejectExperienceLesson,
+  retireExperienceLesson,
+  updateExperienceLesson,
+} from "../service/experience.ts";
 import { getJudgment, submitJudgment } from "../service/judgments.ts";
 import { listTenantModelKeys, removeModelKey, setModelKey } from "../service/model-keys.ts";
 import { InvalidModelError } from "../service/models.ts";
@@ -153,6 +172,7 @@ import {
 import {
   type ApiDeps,
   InvalidReflectionTargetError,
+  LessonLintError,
   LookupRefusedError,
   NotFoundError,
   type Principal,
@@ -171,6 +191,9 @@ const SEARCH_BODY_BYTES = 16_384;
 
 /** Body limit for a reflection: a conversation id and a seq. */
 const REFLECT_BODY_BYTES = 1_024;
+
+/** Body limit for a lesson edit: a cue and an operation, both far under their caps. */
+const LESSON_BODY_BYTES = 16_384;
 
 const encoder = new TextEncoder();
 
@@ -330,6 +353,16 @@ export function createApiApp(deps: ApiDeps): FetchHandler {
               throw new HttpError(400, "invalid_request", error.message);
             if (error instanceof InvalidReflectionTargetError)
               throw new HttpError(400, "invalid_request", error.message);
+            if (error instanceof LessonNotFoundError)
+              throw new HttpError(404, "not_found", error.message);
+            if (error instanceof LessonRetiredError)
+              throw new HttpError(409, "lesson_retired", error.message);
+            if (error instanceof LessonLintError)
+              throw new HttpError(400, "lesson_lint", error.message);
+            if (error instanceof LessonValidationError)
+              throw new HttpError(400, "invalid_request", error.message);
+            if (error instanceof LessonLimitError)
+              throw new HttpError(409, "lesson_limit", error.message);
             if (error instanceof ModelKeyLimitError)
               throw new HttpError(409, "model_key_limit", error.message);
             if (error instanceof SubscriptionLimitError)
@@ -734,6 +767,121 @@ export function createApiApp(deps: ApiDeps): FetchHandler {
           await inTenant(principal, (ctx) => getJudgment(ctx, principal.visibility, id.data)),
         );
       }),
+    ],
+    [
+      "GET",
+      "/v1/experience/lessons",
+      // The review loop is tenant-wide, beside judgments and model keys: scope `admin`.
+      authed("GET /v1/experience/lessons", "admin", async (request, _params, principal) => {
+        const query = ListLessonsQuerySchema.safeParse(
+          Object.fromEntries(new URL(request.url).searchParams),
+        );
+        if (!query.success) {
+          const issue = query.error.issues[0];
+          throw new HttpError(
+            400,
+            "invalid_request",
+            `${String(issue?.path[0] ?? "query")}: ${issue?.message ?? "invalid"}`,
+          );
+        }
+        return json(
+          200,
+          await inTenant(principal, (ctx) => listExperienceLessons(ctx, query.data)),
+        );
+      }),
+    ],
+    [
+      "GET",
+      "/v1/experience/lessons/:id",
+      authed("GET /v1/experience/lessons/:id", "admin", async (_request, params, principal) => {
+        const id = z.uuid().safeParse(params.id);
+        if (!id.success) throw new HttpError(404, "not_found", "lesson not found");
+        return json(200, await inTenant(principal, (ctx) => getExperienceLesson(ctx, id.data)));
+      }),
+    ],
+    [
+      "PATCH",
+      "/v1/experience/lessons/:id",
+      authed("PATCH /v1/experience/lessons/:id", "admin", async (request, params, principal) => {
+        const id = z.uuid().safeParse(params.id);
+        if (!id.success) throw new HttpError(404, "not_found", "lesson not found");
+        const body = await readJson(request, UpdateLessonRequestSchema, {
+          maxBytes: LESSON_BODY_BYTES,
+        });
+        return json(
+          200,
+          await inTenant(principal, (ctx) =>
+            updateExperienceLesson(deps, ctx, principal, id.data, body),
+          ),
+        );
+      }),
+    ],
+    [
+      "POST",
+      "/v1/experience/lessons/:id/accept",
+      authed(
+        "POST /v1/experience/lessons/:id/accept",
+        "admin",
+        async (_request, params, principal) => {
+          const id = z.uuid().safeParse(params.id);
+          if (!id.success) throw new HttpError(404, "not_found", "lesson not found");
+          try {
+            return json(
+              200,
+              await inTenant(principal, (ctx) =>
+                acceptExperienceLesson(deps, ctx, principal, id.data),
+              ),
+            );
+          } catch (error) {
+            // The console links the nearest live lesson when the cue is already known: its id travels with the refusal.
+            if (error instanceof LessonLintError) {
+              return json(400, {
+                error: { code: "lesson_lint", message: error.message, problems: error.problems },
+              });
+            }
+            throw error;
+          }
+        },
+      ),
+    ],
+    [
+      "POST",
+      "/v1/experience/lessons/:id/reject",
+      authed(
+        "POST /v1/experience/lessons/:id/reject",
+        "admin",
+        async (request, params, principal) => {
+          const id = z.uuid().safeParse(params.id);
+          if (!id.success) throw new HttpError(404, "not_found", "lesson not found");
+          const body = await readJson(request, RejectLessonRequestSchema, {
+            maxBytes: REFLECT_BODY_BYTES,
+          });
+          return json(
+            200,
+            await inTenant(principal, (ctx) =>
+              rejectExperienceLesson(deps, ctx, principal, id.data, body),
+            ),
+          );
+        },
+      ),
+    ],
+    [
+      "POST",
+      "/v1/experience/lessons/:id/retire",
+      authed(
+        "POST /v1/experience/lessons/:id/retire",
+        "admin",
+        async (_request, params, principal) => {
+          const id = z.uuid().safeParse(params.id);
+          if (!id.success) throw new HttpError(404, "not_found", "lesson not found");
+          return json(
+            200,
+            await inTenant(principal, (ctx) =>
+              retireExperienceLesson(deps, ctx, principal, id.data),
+            ),
+          );
+        },
+      ),
     ],
     [
       "POST",

@@ -3,6 +3,7 @@
 export * from "./agent.ts";
 export * from "./api.ts";
 export * from "./events.ts";
+export * from "./experience.ts";
 export * from "./integrations.ts";
 export * from "./judgment.ts";
 export * from "./model.ts";

@@ -11,8 +11,10 @@ import type {
   Scope,
 } from "@kerby/contracts";
 import {
+  LessonSchema,
   ListAvailableToolsResponseSchema,
   ListIntegrationsResponseSchema,
+  ListLessonsResponseSchema,
   ListToolServersResponseSchema,
   MAX_CONVERSATION_TOOLS,
   MAX_TOOL_SERVERS,
@@ -42,6 +44,7 @@ import { completeTurnWith, createTestTenant, type TestTenant } from "@kerby/conv
 import { LISTEN_APPLICATION_NAME, TenantPools } from "@kerby/db";
 import { createTenantExecutor, readTask, type TaskHandlers } from "@kerby/durable";
 import { createEgressFetch } from "@kerby/egress";
+import { type UpsertLessonInput, upsertLesson } from "@kerby/experience";
 import { parseOAuthCredential } from "@kerby/mcp";
 import { startOAuthFixture } from "@kerby/mcp/testing";
 import { chunkText, writeChunks, writeEmbeddings } from "@kerby/search";
@@ -2149,6 +2152,150 @@ describe("reflections over http", () => {
       (await h.call(t.secret, "GET", `/v1/experience/reflections/${crypto.randomUUID()}`)).status,
     ).toBe(404);
     expect((await h.call(t.secret, "GET", "/v1/experience/reflections/nonsense")).status).toBe(404);
+  });
+});
+
+describe("experience lessons over http", () => {
+  const lessonBody = (
+    conversationId: string,
+    overrides: Partial<UpsertLessonInput> = {},
+  ): UpsertLessonInput => ({
+    kind: "procedure",
+    component: "tools",
+    cue: "When the billing tool returns a rate limit error",
+    lesson: "Stop retrying the billing tool and explain the temporary rate limit.",
+    scope: "global",
+    verdict: "confounded",
+    confidence: 0.5,
+    evidence: { conversationId, seq: 1, kind: "adopted" },
+    ...overrides,
+  });
+
+  it("lists, reads, edits, accepts, rejects and retires lessons, with counts and admin scope", async () => {
+    const h = await harness();
+    const t = await h.tenant("acme");
+    const conversation = await newConversation(h, t.secret);
+    const good = await upsertLesson(t.ctx.db, lessonBody(conversation.id));
+    const vague = await upsertLesson(
+      t.ctx.db,
+      lessonBody(conversation.id, {
+        cue: "Be careful with refund requests",
+        lesson: "Be careful with every refund request.",
+        component: "system",
+      }),
+    );
+
+    const listed = await h.call(t.secret, "GET", "/v1/experience/lessons?status=proposed");
+    expect(listed.status).toBe(200);
+    const page = ListLessonsResponseSchema.parse(await listed.json());
+    expect(page.counts).toEqual({ pending: 2, live: 0, retired: 0 });
+    expect(page.lessons.map((lesson) => lesson.id).sort()).toEqual(
+      [good.lesson.id, vague.lesson.id].sort(),
+    );
+
+    const detail = await h.call(t.secret, "GET", `/v1/experience/lessons/${good.lesson.id}`);
+    expect(detail.status).toBe(200);
+    const parsed = LessonSchema.parse(await detail.json());
+    expect(parsed.status).toBe("proposed");
+    expect(parsed.evidence).toHaveLength(1);
+    expect(parsed.evidence[0]).toMatchObject({ conversationId: conversation.id, seq: 1 });
+
+    const patched = await h.call(t.secret, "PATCH", `/v1/experience/lessons/${good.lesson.id}`, {
+      cue: "When the billing tool refuses a request",
+      kind: "invariant",
+    });
+    expect(patched.status).toBe(200);
+    expect(LessonSchema.parse(await patched.json())).toMatchObject({
+      cue: "When the billing tool refuses a request",
+      kind: "invariant",
+      component: "tools",
+    });
+
+    // The server runs the same lint as the console; a proposal that fails it never goes live.
+    const linted = await h.call(
+      t.secret,
+      "POST",
+      `/v1/experience/lessons/${vague.lesson.id}/accept`,
+    );
+    expect(linted.status).toBe(400);
+    expect(await linted.json()).toMatchObject({
+      error: {
+        code: "lesson_lint",
+        problems: expect.arrayContaining([expect.objectContaining({ code: "too_generic" })]),
+      },
+    });
+
+    const accepted = await h.call(
+      t.secret,
+      "POST",
+      `/v1/experience/lessons/${good.lesson.id}/accept`,
+    );
+    expect(accepted.status).toBe(200);
+    expect(LessonSchema.parse(await accepted.json()).status).toBe("live");
+    expect(
+      ListLessonsResponseSchema.parse(
+        await (await h.call(t.secret, "GET", "/v1/experience/lessons")).json(),
+      ).counts,
+    ).toEqual({ pending: 1, live: 1, retired: 0 });
+
+    // A live lesson is not a proposal, so it cannot be rejected.
+    const notProposal = await h.call(
+      t.secret,
+      "POST",
+      `/v1/experience/lessons/${good.lesson.id}/reject`,
+      {
+        reason: "not_true",
+      },
+    );
+    expect(notProposal.status).toBe(400);
+    expect((await codeOf(notProposal)).code).toBe("invalid_request");
+
+    const rejected = await h.call(
+      t.secret,
+      "POST",
+      `/v1/experience/lessons/${vague.lesson.id}/reject`,
+      {
+        reason: "too_generic",
+      },
+    );
+    expect(rejected.status).toBe(200);
+    expect(LessonSchema.parse(await rejected.json())).toMatchObject({
+      status: "retired",
+      retiredReason: "too_generic",
+    });
+
+    const retired = await h.call(
+      t.secret,
+      "POST",
+      `/v1/experience/lessons/${good.lesson.id}/retire`,
+    );
+    expect(retired.status).toBe(200);
+    expect(LessonSchema.parse(await retired.json()).status).toBe("retired");
+    // A retired lesson is read-only, for every client.
+    const after = await h.call(t.secret, "PATCH", `/v1/experience/lessons/${good.lesson.id}`, {
+      cue: "When something else happens",
+    });
+    expect(after.status).toBe(409);
+    expect((await codeOf(after)).code).toBe("lesson_retired");
+    expect(
+      (await h.call(t.secret, "POST", `/v1/experience/lessons/${good.lesson.id}/accept`)).status,
+    ).toBe(409);
+
+    // Filters and a bad cursor.
+    expect(
+      ListLessonsResponseSchema.parse(
+        await (await h.call(t.secret, "GET", "/v1/experience/lessons?q=billing")).json(),
+      ).lessons.map((lesson) => lesson.id),
+    ).toEqual([good.lesson.id]);
+    expect((await h.call(t.secret, "GET", "/v1/experience/lessons?status=nope")).status).toBe(400);
+    expect((await h.call(t.secret, "GET", "/v1/experience/lessons?cursor=nope")).status).toBe(400);
+    expect(
+      (await h.call(t.secret, "GET", `/v1/experience/lessons/${crypto.randomUUID()}`)).status,
+    ).toBe(404);
+
+    // Curating a lesson is tenant-wide: a key without `admin` cannot see the review loop.
+    const reader = await h.integration(t.id, ["conversations"]);
+    expect((await h.call(reader.secret, "GET", "/v1/experience/lessons")).status).toBe(403);
   });
 });
 

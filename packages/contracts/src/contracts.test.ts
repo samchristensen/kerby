@@ -25,6 +25,9 @@ import {
   JudgmentRequestSchema,
   JudgmentSchema,
   LATEST_LABEL,
+  LessonSchema,
+  LessonScopeSchema,
+  ListLessonsQuerySchema,
   MAX_QUESTIONS,
   PostMessageRequestSchema,
   PromptLabelSchema,
@@ -32,12 +35,15 @@ import {
   PromptVersionParamSchema,
   parseToolPattern,
   QuestionSchema,
+  ReflectRequestSchema,
+  RejectLessonRequestSchema,
   SubmitJudgmentRequestSchema,
   TenantNameSchema,
   type ToolCallSchema,
   ToolHeaderNameSchema,
   type ToolResultSchema,
   ToolSelectionSchema,
+  UpdateLessonRequestSchema,
   type UsageSchema,
 } from "./index.ts";
 
@@ -373,5 +379,99 @@ describe("tools", () => {
         url: "https://user:pw@mcp.example.com/",
       }).success,
     ).toBe(false);
+  });
+});
+
+describe("experience library", () => {
+  const lesson = {
+    id: "6f1c1d0e-9d38-4d9e-8c8e-0d6a4d4f1b11",
+    kind: "procedure",
+    component: "tools",
+    cue: "When the billing tool returns a rate limit error",
+    lesson: "Stop retrying the billing tool and explain the temporary rate limit.",
+    scope: "prompt:support",
+    status: "proposed",
+    verdict: "confounded",
+    confidence: 0.6,
+    uses: 0,
+    wins: 0,
+    losses: 0,
+    supersededBy: null,
+    retiredReason: null,
+    lastUsedAt: null,
+    createdAt: "2026-12-03T10:00:00.000Z",
+    updatedAt: "2026-12-03T10:00:00.000Z",
+    evidence: [
+      {
+        id: "7a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+        conversationId: "0b6c1f7e-2a4d-4e8b-9c3a-5d7e9f1a2b3c",
+        seq: 3,
+        kind: "contrast",
+        edit: { action: "keep" },
+        createdAt: "2026-12-03T10:00:00.000Z",
+      },
+    ],
+  };
+
+  it("round-trips a lesson with its evidence and refuses a bad scope or status", () => {
+    expect(LessonSchema.parse(lesson)).toEqual(lesson);
+    expect(LessonSchema.safeParse({ ...lesson, scope: "team:support" }).success).toBe(false);
+    expect(LessonSchema.safeParse({ ...lesson, status: "accepted" }).success).toBe(false);
+    expect(LessonScopeSchema.safeParse("global").success).toBe(true);
+    expect(LessonScopeSchema.safeParse("prompt:support/triage").success).toBe(true);
+    expect(LessonScopeSchema.safeParse("user:alice").success).toBe(true);
+    expect(LessonScopeSchema.safeParse("prompt:").success).toBe(false);
+    expect(LessonScopeSchema.safeParse("user: alice").success).toBe(false);
+  });
+
+  it("parses list filters with a bounded page", () => {
+    expect(ListLessonsQuerySchema.parse({})).toEqual({ limit: 50 });
+    expect(
+      ListLessonsQuerySchema.parse({
+        status: "proposed",
+        kind: "fact",
+        component: "system",
+        scope: "global",
+        q: " billing ",
+        limit: "10",
+      }),
+    ).toEqual({
+      status: "proposed",
+      kind: "fact",
+      component: "system",
+      scope: "global",
+      q: "billing",
+      limit: 10,
+    });
+    expect(ListLessonsQuerySchema.safeParse({ limit: 0 }).success).toBe(false);
+    expect(ListLessonsQuerySchema.safeParse({ limit: 101 }).success).toBe(false);
+    expect(ListLessonsQuerySchema.safeParse({ status: "accepted" }).success).toBe(false);
+  });
+
+  it("edits fields but not status, and insists on one field", () => {
+    expect(UpdateLessonRequestSchema.safeParse({ cue: "A new cue" }).success).toBe(true);
+    expect(UpdateLessonRequestSchema.safeParse({}).success).toBe(false);
+    expect(UpdateLessonRequestSchema.safeParse({ status: "live" }).success).toBe(false);
+    expect(UpdateLessonRequestSchema.safeParse({ cue: "" }).success).toBe(false);
+  });
+
+  it("names every rejection reason and the reflection request", () => {
+    for (const reason of [
+      "too_generic",
+      "too_specific",
+      "wrong_component",
+      "not_true",
+      "already_known",
+      "not_worth_it",
+    ])
+      expect(RejectLessonRequestSchema.safeParse({ reason }).success).toBe(true);
+    expect(RejectLessonRequestSchema.safeParse({ reason: "later" }).success).toBe(false);
+    expect(
+      ReflectRequestSchema.safeParse({
+        conversationId: "0b6c1f7e-2a4d-4e8b-9c3a-5d7e9f1a2b3c",
+        seq: 1,
+      }).success,
+    ).toBe(true);
+    expect(ReflectRequestSchema.safeParse({ conversationId: "x", seq: 1 }).success).toBe(false);
   });
 });

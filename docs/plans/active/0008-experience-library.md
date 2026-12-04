@@ -56,29 +56,29 @@ setting. E5 measures it.
 
 ### E3 The console (the review loop; still no injection)
 
-- [ ] `packages/contracts/src/experience.ts` (and its test): `LessonSchema`, `LessonSummarySchema`,
+- [x] `packages/contracts/src/experience.ts` (and its test): `LessonSchema`, `LessonSummarySchema`,
   `ListLessonsQuerySchema`, `ListLessonsResponseSchema` (with `counts` for the inbox badge), `UpdateLessonRequestSchema`,
   `RejectLessonRequestSchema` (`reason` ∈ `too_generic`, `too_specific`, `wrong_component`, `not_true`,
   `already_known`, `not_worth_it`), `ReflectRequestSchema`.
-- [ ] The api (`services/api/src/service/experience.ts`, routes under `/v1/experience`, scope `admin`, audited by id):
+- [x] The api (`services/api/src/service/experience.ts`, routes under `/v1/experience`, scope `admin`, audited by id):
   `GET /v1/experience/lessons` (status, kind, component, scope, `q`, cursor), `GET /v1/experience/lessons/:id` (with its
   evidence refs), `PATCH` (edit cue/lesson/kind/component/scope), `POST .../accept`, `POST .../reject`,
   `POST .../retire`. A lesson is never edited by a client after retirement.
-- [ ] `services/console/src/service/memory.ts`: `lessons`, `lesson`, `proposals`, `acceptLesson`, `rejectLesson`,
+- [x] `services/console/src/service/memory.ts`: `lessons`, `lesson`, `proposals`, `acceptLesson`, `rejectLesson`,
   `editLesson`, `retireLesson`, `reflect`. All through the api with the session token, like `studio.ts`.
-- [ ] Routes: `/dashboard/memory` (a `SectionShell` list pane as in Studio: tabs Review, Library, Retired; filters;
+- [x] Routes: `/dashboard/memory` (a `SectionShell` list pane as in Studio: tabs Review, Library, Retired; filters;
   one cue per row; the pending count) and `/dashboard/memory/:id` (the case file: cue, lesson, kind, component, scope,
   verdict and confidence, evidence links into Chats, an edit form with the lint, and accept/reject/retire). Server
   actions in `services/console/src/app/dashboard/memory/actions.ts`.
-- [ ] Chats: a **Reflect on this turn** action beside a turn in `services/console/src/app/dashboard/chats/[chatId]/thread.tsx`
+- [x] Chats: a **Reflect on this turn** action beside a turn in `services/console/src/app/dashboard/chats/[chatId]/thread.tsx`
   (a server action that posts `/v1/experience/reflect` and refreshes), and a per-turn marker once the read model carries
   it. The thread's existing `chatStatusAction` shows the turn is running; the reflection's own status is a small poll.
-- [ ] Nav: a `Memory` entry in `services/console/src/app/dashboard/layout.tsx`, badge from the list's `counts.pending`.
+- [x] Nav: a `Memory` entry in `services/console/src/app/dashboard/layout.tsx`, badge from the list's `counts.pending`.
   Overview: one card, "lessons awaiting review".
-- [ ] The lint runs in the edit form and again on accept (server-side): dates, ids and amounts in a cue are
+- [x] The lint runs in the edit form and again on accept (server-side): dates, ids and amounts in a cue are
   `too_specific`; a phrase like "be careful" or a lesson naming no component is `too_generic`; a cue within 0.92 cosine
   of a live lesson is `already known` with a link to it.
-- [ ] Tests: the console service against a stubbed api (list, accept, reject, edit, retire, reflect); the pages render a
+- [x] Tests: the console service against a stubbed api (list, accept, reject, edit, retire, reflect); the pages render a
   proposal and a case file; an edit that the lint rejects does not reach the api.
 
 ### E4 Injection (turns it on)
@@ -142,3 +142,13 @@ between installs or tenants, an ANN index (ADR 0021's trigger), and any change t
   Compose project: 202 with one id for two clicks, the worker claimed the task on the `reflect` lane, and a failed
   curator left no `lessons` or `reflections` row and reported `failed` (the dev fake model cannot answer the curator
   prompt; the entry path was observed in the integration tests with the scripted curator and judgment).
+- 2026-12-04 E3: contracts, the api's review routes (list with filters/q/cursor/counts, case file, PATCH, accept, reject,
+  retire; admin and audited by id), the console's Memory inbox and case file, the nav badge and overview card, and
+  "Reflect on this turn" with its poll. The edit form runs the pure lint before any request, so a rejected edit never
+  reaches the api; accept runs it again, with the nearest live neighbour when the cue has an embedding. Reflection now
+  embeds each proposed cue with the tenant's search model (remembered in `experience_settings`) so that check has a
+  neighbour; with no model it stays keyword-only, as the open question allowed. `make check` and `make test` green (748
+  tests); on a fresh Compose project (`kerby-e3`) the inbox listed two proposals, a bad edit showed both field errors
+  without a request, accept moved one to the library and updated both badges, search and the reason-filtered reject
+  moved the other to Retired, and the chat's reflect button polled the task the worker claimed (the dev fake model
+  cannot answer the curator prompt, as in E2).

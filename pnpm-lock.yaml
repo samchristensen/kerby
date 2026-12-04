@@ -422,6 +422,9 @@ importers:
       '@kerby/events':
         specifier: workspace:*
         version: link:../../packages/events
+      '@kerby/experience':
+        specifier: workspace:*
+        version: link:../../packages/experience
       '@kerby/judgment-systemone':
         specifier: workspace:*
         version: link:../../packages/judgment-systemone
@@ -470,6 +473,9 @@ importers:
       '@kerby/embeddings-openai':
         specifier: workspace:*
         version: link:../../packages/embeddings-openai
+      '@kerby/experience':
+        specifier: workspace:*
+        version: link:../../packages/experience
       '@kerby/judgment-systemone':
         specifier: workspace:*
         version: link:../../packages/judgment-systemone

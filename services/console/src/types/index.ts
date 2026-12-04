@@ -4,7 +4,14 @@ import type {
   DeliveryAttempt,
   GetConversationResponse,
   Judgment,
+  Lesson,
+  LessonComponent,
+  LessonCounts,
+  LessonKind,
+  LessonStatus,
+  LessonSummary,
   Limits,
+  ListLessonsResponse,
   PinnedPrompt,
   PostMessageResponse,
   Prompt,
@@ -79,7 +86,14 @@ export type Session = {
 export type FormInput = Record<string, unknown>;
 
 /** A refused form: a message for the form, and per field where one field is wrong. */
-export type FormFailure = { ok: false; error?: string; fields?: Record<string, string> };
+export type FormFailure = {
+  ok: false;
+  error?: string;
+  fields?: Record<string, string>;
+  /** An accept the lint refused as already known: the live lesson to look at, and how close its cue is. */
+  existingLessonId?: string;
+  similarity?: number;
+};
 
 export type SignedIn = { ok: true; token: string; expiresAt: string };
 
@@ -201,6 +215,50 @@ export type ChatSearchView = Pick<SearchResponse, "mode" | "notice"> & {
 export type SearchSettingsView = SearchSettings & {
   suggestions: { provider: string; model: string; configured: boolean }[];
 };
+
+/** The filters the review inbox sends to `GET /v1/experience/lessons` (Plan 0008 E3). */
+export type MemoryLessonQuery = {
+  status?: LessonStatus;
+  kind?: LessonKind;
+  component?: LessonComponent;
+  scope?: string;
+  q?: string;
+  cursor?: string;
+  limit?: number;
+};
+
+/** One page of lessons and the badge counts, as the console's list pane shows them. */
+export type MemoryListView = ListLessonsResponse;
+
+/** A learner's view of one proposal, live lesson or retired row, with its evidence. */
+export type MemoryLessonView = Lesson;
+
+/** `GET /v1/experience/reflections/:id`: the console's small poll while a reflection runs. */
+export type ReflectionView =
+  | {
+      id: string;
+      conversationId: string;
+      seq: number;
+      createdAt: string;
+      status: "pending" | "running";
+    }
+  | {
+      id: string;
+      conversationId: string;
+      seq: number;
+      createdAt: string;
+      status: "completed";
+      outcome: "entry" | "no_entry";
+      lessonId: string | null;
+    }
+  | {
+      id: string;
+      conversationId: string;
+      seq: number;
+      createdAt: string;
+      status: "failed";
+      error: string;
+    };
 
 /**
  * The console's operations, bound to their dependencies in `src/index.ts`. Next.js bundles `src/app`, so pages and
@@ -328,6 +386,50 @@ export type ConsoleService = {
     access: ChatAccess,
     form: FormInput,
   ): Promise<{ ok: true; embeddingModel: string | null } | FormFailure>;
+
+  // The experience library (ADR 0026, Plan 0008 E3): proposals reviewed in Memory, through the api with the person's
+  // session token. Nothing here injects a lesson into a turn; only an accept promotes one.
+  /** One page of lessons and the badge counts, filtered as `GET /v1/experience/lessons` filters. */
+  lessons(access: ChatAccess, query?: MemoryLessonQuery): Promise<MemoryListView>;
+  /** The review inbox: every lesson waiting for a person. */
+  proposals(access: ChatAccess): Promise<LessonSummary[]>;
+  /** Just the badge counts, from a one-row list. */
+  lessonCounts(access: ChatAccess): Promise<LessonCounts>;
+  /** A lesson with its evidence, or undefined when the tenant has none by that id. */
+  lesson(access: ChatAccess, id: string): Promise<MemoryLessonView | undefined>;
+  /**
+   * Correct a lesson's cue, operation, kind, component or scope. The lint runs here before the api is called, so a
+   * rejected edit never reaches it; the api runs it again on accept.
+   */
+  editLesson(
+    access: ChatAccess,
+    id: string,
+    form: FormInput,
+  ): Promise<{ ok: true; lesson: MemoryLessonView } | FormFailure>;
+  /** Make a proposal live; the api lints it once more. */
+  acceptLesson(
+    access: ChatAccess,
+    id: string,
+  ): Promise<{ ok: true; lesson: MemoryLessonView } | FormFailure>;
+  /** Refuse a proposal: form field `reason` (one of the rejection reasons). */
+  rejectLesson(
+    access: ChatAccess,
+    id: string,
+    form: FormInput,
+  ): Promise<{ ok: true; lesson: MemoryLessonView } | FormFailure>;
+  /** Retire a live lesson: retrieval stops returning it, the row and evidence stay. */
+  retireLesson(
+    access: ChatAccess,
+    id: string,
+  ): Promise<{ ok: true; lesson: MemoryLessonView } | FormFailure>;
+  /** Ask for one turn to be reflected on; the id is a `reflect-conversation` task. */
+  reflect(
+    access: ChatAccess,
+    conversationId: string,
+    seq: number,
+  ): Promise<{ ok: true; id: string } | FormFailure>;
+  /** One reflection's state for the chat's poll; undefined when the tenant has no such task. */
+  reflection(access: ChatAccess, id: string): Promise<ReflectionView | undefined>;
 
   // The Studio (ADR 0017): prompts and decision models, through the api with the person's session token.
   /** Every prompt of the tenant, by name; of one kind when `kind` is given. */

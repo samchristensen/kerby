@@ -1,7 +1,19 @@
-// Reflection over HTTP (ADR 0026): `POST /v1/experience/reflect` enqueues a `reflect-conversation` task on the `reflect`
-// queue and answers 202; the console polls `GET /v1/experience/reflections/:id` for the lesson the curator proposed (or
-// `no_entry`). The task is unique per turn, so a repeated request returns the same id and never writes a second lesson.
+// The experience library over HTTP (ADR 0026): the console's review loop (`GET|PATCH /v1/experience/lessons`, accept,
+// reject and retire) and reflection (`POST /v1/experience/reflect`, polled at `GET /v1/experience/reflections/:id`).
+// Nothing here reaches a live turn: only a person's accept makes a proposal live, and injection waits for E4 (Plan 0008).
 
+import {
+  type LessonCounts as LessonCountsView,
+  type LessonEvidence as LessonEvidenceView,
+  type LessonSummary as LessonSummaryView,
+  type Lesson as LessonView,
+  type ListLessonsQuery,
+  type ListLessonsResponse,
+  type ReflectRequest,
+  ReflectRequestSchema,
+  type RejectLessonRequest,
+  type UpdateLessonRequest,
+} from "@kerby/contracts";
 import { audit, hintTenantWork } from "@kerby/control-plane";
 import {
   ConversationBusyError,
@@ -11,21 +23,32 @@ import {
 } from "@kerby/conversations";
 import type { TenantContext } from "@kerby/db";
 import { readTask, spawnInTx } from "@kerby/durable";
+import {
+  acceptLesson,
+  countLessons,
+  findNearestLiveLessonTo,
+  getLesson,
+  type LessonEvidenceRecord,
+  type LessonRecord,
+  type LessonScope,
+  LessonValidationError,
+  type LessonWithEvidence,
+  type LintProblem,
+  lintLesson,
+  listLessonsPage,
+  retireLesson,
+  type UpdateLessonInput,
+  updateLesson,
+} from "@kerby/experience";
 import { errorFields, log } from "@kerby/observability";
 import { z } from "zod";
 import {
   type ApiDeps,
   InvalidReflectionTargetError,
+  LessonLintError,
   NotFoundError,
   type Principal,
 } from "../types/index.ts";
-
-/** `POST /v1/experience/reflect`: the turn is named by its user message. */
-export const ReflectRequestSchema = z.strictObject({
-  conversationId: z.uuid(),
-  seq: z.number().int().positive(),
-});
-type ReflectRequest = z.infer<typeof ReflectRequestSchema>;
 
 /** A worker's answer to `reflect-conversation`: written by Kerby's own handler, still checked before its fields are read. */
 const ReflectionResultSchema = z.object({
@@ -48,6 +71,190 @@ type ReflectionView =
       lessonId: string | null;
     })
   | (ReflectionIdentity & { status: "failed"; error: string });
+
+function evidenceView(evidence: LessonEvidenceRecord): LessonEvidenceView {
+  return {
+    id: evidence.id,
+    conversationId: evidence.conversationId,
+    seq: evidence.seq,
+    kind: evidence.kind,
+    edit: evidence.edit,
+    createdAt: evidence.createdAt.toISOString(),
+  };
+}
+
+function lessonView(lesson: LessonWithEvidence): LessonView {
+  return {
+    id: lesson.id,
+    kind: lesson.kind,
+    component: lesson.component,
+    cue: lesson.cue,
+    lesson: lesson.lesson,
+    scope: lesson.scope,
+    status: lesson.status,
+    verdict: lesson.verdict,
+    confidence: lesson.confidence,
+    uses: lesson.uses,
+    wins: lesson.wins,
+    losses: lesson.losses,
+    supersededBy: lesson.supersededBy,
+    retiredReason: lesson.retiredReason,
+    lastUsedAt: lesson.lastUsedAt?.toISOString() ?? null,
+    createdAt: lesson.createdAt.toISOString(),
+    updatedAt: lesson.updatedAt.toISOString(),
+    evidence: lesson.evidence.map(evidenceView),
+  };
+}
+
+function summaryView(lesson: LessonRecord): LessonSummaryView {
+  const { evidence, ...rest } = lessonView({ ...lesson, evidence: [] });
+  void evidence;
+  return rest;
+}
+
+function countsView(counts: Awaited<ReturnType<typeof countLessons>>): LessonCountsView {
+  return { pending: counts.pending, live: counts.live, retired: counts.retired };
+}
+
+/**
+ * `GET /v1/experience/lessons`: the review inbox, library or retired shelf, filtered by status, kind, component,
+ * scope and words, one page at a time, with the badge counts the console's nav shows (Plan 0008 E3).
+ */
+export async function listExperienceLessons(
+  ctx: TenantContext,
+  query: ListLessonsQuery,
+): Promise<ListLessonsResponse> {
+  const page = await listLessonsPage(ctx.db, {
+    ...(query.status === undefined ? {} : { status: query.status }),
+    ...(query.kind === undefined ? {} : { kind: query.kind }),
+    ...(query.component === undefined ? {} : { component: query.component }),
+    ...(query.scope === undefined ? {} : { scope: query.scope as LessonScope }),
+    ...(query.q === undefined ? {} : { q: query.q }),
+    ...(query.cursor === undefined ? {} : { cursor: query.cursor }),
+    limit: query.limit,
+  });
+  return {
+    lessons: page.lessons.map(summaryView),
+    nextCursor: page.nextCursor,
+    counts: countsView(await countLessons(ctx.db)),
+  };
+}
+
+/** `GET /v1/experience/lessons/:id`: the case file, with every observation that supports it (Plan 0008 E3). */
+export async function getExperienceLesson(ctx: TenantContext, id: string): Promise<LessonView> {
+  const lesson = await getLesson(ctx.db, id);
+  if (!lesson) throw new NotFoundError("lesson not found");
+  return lessonView(lesson);
+}
+
+/**
+ * `PATCH /v1/experience/lessons/:id`: correct the cue, operation, kind, component or scope. A retired lesson is
+ * read-only. Audited by id only: a cue or a lesson never reaches the audit log (Plan 0008 E3).
+ */
+export async function updateExperienceLesson(
+  deps: ApiDeps,
+  ctx: TenantContext,
+  principal: Principal,
+  id: string,
+  patch: UpdateLessonRequest,
+): Promise<LessonView> {
+  const update: UpdateLessonInput = {
+    ...(patch.kind === undefined ? {} : { kind: patch.kind }),
+    ...(patch.component === undefined ? {} : { component: patch.component }),
+    ...(patch.cue === undefined ? {} : { cue: patch.cue }),
+    ...(patch.lesson === undefined ? {} : { lesson: patch.lesson }),
+    ...(patch.scope === undefined ? {} : { scope: patch.scope as LessonScope }),
+  };
+  await updateLesson(ctx.db, id, update);
+  await audit(deps.control, {
+    tenantId: principal.tenantId,
+    actor: principal.actor,
+    action: "experience.lesson.update",
+    detail: { lessonId: id, fields: Object.keys(patch).join(",") },
+  });
+  return getExperienceLesson(ctx, id);
+}
+
+/**
+ * `POST /v1/experience/lessons/:id/accept`: run the specificity lint again, including the nearest live neighbour
+ * when the lesson carries an embedding, then make the proposal live. The console's edit form runs the same lint
+ * first, but the server never trusts it (Plan 0008 E3).
+ */
+export async function acceptExperienceLesson(
+  deps: ApiDeps,
+  ctx: TenantContext,
+  principal: Principal,
+  id: string,
+): Promise<LessonView> {
+  const current = await getLesson(ctx.db, id);
+  if (!current) throw new NotFoundError("lesson not found");
+  // Accepting a live lesson again changes nothing; an already-accepted row need not pass the duplicate check.
+  if (current.status === "live") return lessonView(current);
+  const nearest = await findNearestLiveLessonTo(ctx.db, id);
+  const problems: LintProblem[] = lintLesson({
+    cue: current.cue,
+    lesson: current.lesson,
+    component: current.component,
+    scope: current.scope,
+    nearestLive: nearest ?? null,
+  });
+  if (problems.length > 0) throw new LessonLintError(problems);
+  await acceptLesson(ctx.db, id);
+  await audit(deps.control, {
+    tenantId: principal.tenantId,
+    actor: principal.actor,
+    action: "experience.lesson.accept",
+    detail: { lessonId: id },
+  });
+  return getExperienceLesson(ctx, id);
+}
+
+/**
+ * `POST /v1/experience/lessons/:id/reject`: only a proposal can be rejected; the reason is kept beside the retired
+ * row so the review's outcome is measurable later (Plan 0008 E3).
+ */
+export async function rejectExperienceLesson(
+  deps: ApiDeps,
+  ctx: TenantContext,
+  principal: Principal,
+  id: string,
+  body: RejectLessonRequest,
+): Promise<LessonView> {
+  const current = await getLesson(ctx.db, id);
+  if (!current) throw new NotFoundError("lesson not found");
+  if (current.status !== "proposed") {
+    throw new LessonValidationError("only a proposed lesson can be rejected");
+  }
+  await retireLesson(ctx.db, id, body.reason);
+  await audit(deps.control, {
+    tenantId: principal.tenantId,
+    actor: principal.actor,
+    action: "experience.lesson.reject",
+    detail: { lessonId: id, reason: body.reason },
+  });
+  return getExperienceLesson(ctx, id);
+}
+
+/** `POST /v1/experience/lessons/:id/retire`: a live lesson leaves retrieval but the row and its evidence stay. */
+export async function retireExperienceLesson(
+  deps: ApiDeps,
+  ctx: TenantContext,
+  principal: Principal,
+  id: string,
+): Promise<LessonView> {
+  const current = await getLesson(ctx.db, id);
+  if (!current) throw new NotFoundError("lesson not found");
+  if (current.status !== "retired") {
+    await retireLesson(ctx.db, id);
+    await audit(deps.control, {
+      tenantId: principal.tenantId,
+      actor: principal.actor,
+      action: "experience.lesson.retire",
+      detail: { lessonId: id },
+    });
+  }
+  return getExperienceLesson(ctx, id);
+}
 
 /**
  * Queue a reflection of one turn. Refused before anything is spawned when the turn is not a user message this caller

@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
 import { NavLink, SubmitButton } from "../_components/client.tsx";
-import { Logo } from "../_components/ui.tsx";
-import { requireSession } from "../_lib/session.ts";
+import { Badge, Logo } from "../_components/ui.tsx";
+import { consoleService } from "../_lib/console.ts";
+import { requireChatAccess } from "../_lib/session.ts";
 import { logOutAction } from "./actions.ts";
 
 const nav = [
@@ -16,6 +17,12 @@ const nav = [
     label: "Chats",
     exact: false,
     icon: "M3 4.5A1.5 1.5 0 0 1 4.5 3h11A1.5 1.5 0 0 1 17 4.5v8a1.5 1.5 0 0 1-1.5 1.5H9l-3.5 3v-3h-1A1.5 1.5 0 0 1 3 12.5v-8Z",
+  },
+  {
+    href: "/dashboard/memory",
+    label: "Memory",
+    exact: false,
+    icon: "M4 3.5h11a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1ZM6.5 3.5v13M9.5 7h4M9.5 10h4M9.5 13h2.5",
   },
   {
     href: "/dashboard/studio",
@@ -71,7 +78,13 @@ function SignOut({ compact }: { compact: boolean }) {
 }
 
 export default async function DashboardLayout({ children }: { children: ReactNode }) {
-  const session = await requireSession();
+  const access = await requireChatAccess();
+  const session = access.session;
+  // A badge is a convenience: a tenant whose experience tables are not migrated yet still gets its dashboard.
+  const pending = await consoleService()
+    .lessonCounts(access)
+    .then((counts) => counts.pending)
+    .catch(() => 0);
   return (
     <div className="flex h-screen flex-col bg-page lg:flex-row">
       <aside className="hidden w-60 shrink-0 flex-col border-r border-line bg-panel lg:flex">
@@ -93,6 +106,9 @@ export default async function DashboardLayout({ children }: { children: ReactNod
             >
               <NavIcon d={item.icon} />
               {item.label}
+              {item.href === "/dashboard/memory" && pending > 0 ? (
+                <Badge tone="brand">{pending}</Badge>
+              ) : null}
             </NavLink>
           ))}
         </nav>
@@ -119,6 +135,11 @@ export default async function DashboardLayout({ children }: { children: ReactNod
               activeClassName="bg-brand/10 text-brand-text"
             >
               {item.label}
+              {item.href === "/dashboard/memory" && pending > 0 ? (
+                <span className="ml-1 rounded-full bg-brand/15 px-1.5 text-xs text-brand-text">
+                  {pending}
+                </span>
+              ) : null}
             </NavLink>
           ))}
         </nav>

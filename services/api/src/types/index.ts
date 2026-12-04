@@ -1,5 +1,5 @@
 import type { Blobs } from "@kerby/blobs";
-import type { Limits, Scope, Visibility } from "@kerby/contracts";
+import type { LessonLintProblem, Limits, Scope, Visibility } from "@kerby/contracts";
 import type { ControlDb, TenantPools } from "@kerby/db";
 import type { Destinations } from "@kerby/delivery";
 import type { EgressFetch } from "@kerby/egress";
@@ -102,4 +102,14 @@ export class NotFoundError extends Error {
 /** A reflection named a seq that is not a user message, or no such turn: nothing to reflect on (ADR 0026). */
 export class InvalidReflectionTargetError extends Error {
   override name = "InvalidReflectionTargetError";
+}
+
+/** A lesson failed the specificity lint on accept: the problems say which check, never the lesson's text (ADR 0026). */
+export class LessonLintError extends Error {
+  override name = "LessonLintError";
+  readonly problems: readonly LessonLintProblem[];
+  constructor(problems: readonly LessonLintProblem[]) {
+    super(problems.map((problem) => problem.message).join("; "));
+    this.problems = problems;
+  }
 }
