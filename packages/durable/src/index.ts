@@ -11,7 +11,7 @@ export {
 } from "./executor.ts";
 export { readTask } from "./read.ts";
 export { spawnInTx } from "./spawn.ts";
-export { DELIVERY_RETRY, type TaskParams } from "./tasks.ts";
+export { DELIVERY_RETRY, type TaskParams, type TaskResults } from "./tasks.ts";
 
 /** Absurd's schema and Kerby's queues: tenant migrations, applied first. */
 export const durableMigrationsDir = join(import.meta.dirname, "..", "migrations", "tenant");

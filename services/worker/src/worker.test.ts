@@ -37,6 +37,7 @@ import { createTestTenant } from "@kerby/conversations/testing";
 import { type ControlDb, type TenantContext, type TenantDb, TenantPools } from "@kerby/db";
 import { readTask, spawnInTx, type TaskHandlers, type TaskParams } from "@kerby/durable";
 import { createEgressFetch } from "@kerby/egress";
+import { CURATOR_SYSTEM_PROMPT, getLesson, getReflection, listLessons } from "@kerby/experience";
 import type {
   JudgmentOutcome,
   JudgmentProvider,
@@ -182,6 +183,7 @@ async function harness(options: Options = {}) {
       maxRunningTurns: 50,
       maxRunningIndexTasks: 2,
       maxRunningSearches: 4,
+      maxRunningReflections: 1,
       sweepIntervalMs: 200,
       // Out of reach of a test: work no hint announced is found only by the full sweep at start.
       fullSweepIntervalMs: 600_000,
@@ -2937,6 +2939,323 @@ describe("judgments", () => {
       await h.settled(t, conversation.id, 3);
       expect(seen.results[0]).toBe(`${"e".repeat(16 * 1024)} [the error was cut at 16 KiB]`);
     });
+  });
+});
+
+describe("reflections (reflect-conversation)", () => {
+  type Harness = Awaited<ReturnType<typeof harness>>;
+  type Tenant = Awaited<ReturnType<Harness["tenant"]>>;
+
+  /** A curator reply: one lesson with the same cue each time, so a test changes only the operation. */
+  function entry(lesson: string, cue = "a customer asks to cancel a subscription") {
+    return JSON.stringify({
+      cue,
+      lesson,
+      kind: "procedure",
+      component: "system",
+      evidence:
+        "the agent refunded first and the customer asked again; checking the plan first would have ended it",
+    });
+  }
+
+  /** The scripted curator's answer per run, and what it was shown. */
+  type Curated = {
+    replies: string[];
+    runs: {
+      system: string;
+      tools: string[];
+      history: string;
+    }[];
+  };
+
+  /**
+   * The development runtime answers turns; a run whose system prompt is the curator's is answered from `replies`,
+   * in order. A run is a turn or a reflection here, so the script needs no other switch.
+   */
+  function scripted(curated: Curated): AgentRuntime {
+    const turns = createDevelopmentRuntime();
+    return {
+      name: "scripted-curator",
+      async *run(run) {
+        if (run.system !== CURATOR_SYSTEM_PROMPT) {
+          yield* turns.run(run);
+          return;
+        }
+        curated.runs.push({
+          system: run.system,
+          tools: run.tools.map((tool) => tool.name),
+          history: run.history
+            .flatMap((message) =>
+              message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])),
+            )
+            .join("\n"),
+        });
+        const reply = curated.replies[curated.runs.length - 1] ?? "NO_ENTRY";
+        yield { type: "run_start" };
+        yield {
+          type: "message_end",
+          message: {
+            role: "assistant",
+            model: run.model,
+            stopReason: "end",
+            content: [{ type: "text", text: reply }],
+            usage: { inputTokens: 100, outputTokens: 20 },
+          },
+        };
+        yield { type: "run_end", reason: "done" };
+      },
+    };
+  }
+
+  /** A provider that says the turn helped, with a confidence of 7 of 9: calibrated trust, from the port (ADR 0015). */
+  function verdict(calls: JudgmentRequest[]): JudgmentProvider {
+    return {
+      id: "typesafe",
+      async judge(run) {
+        calls.push(run);
+        return {
+          type: "answered",
+          model: "jev-test",
+          answers: {
+            verdict: {
+              type: "choice",
+              choice: "helped",
+              confidence: 0.8,
+              probabilities: { helped: 0.8, hurt: 0.05, no_observed_effect: 0.1, confounded: 0.05 },
+            },
+            confidence: {
+              type: "score",
+              score: 7,
+              confidence: 0.8,
+              probabilities: [0, 0, 0, 0, 0, 0, 0.8, 0.2, 0, 0],
+            },
+          },
+          usage: { inputTokens: 200, outputTokens: 10 },
+        };
+      },
+    };
+  }
+
+  const reflected = (t: Tenant, id: string) =>
+    eventually("the reflection to finish", async () => {
+      const task = await readTask(t.ctx.db, "reflect-conversation", id);
+      return task && ["completed", "failed"].includes(task.state) ? task : false;
+    });
+
+  /** A finished turn: one user message and one answer, on the development fake. Returns the user message's seq. */
+  async function finishedTurn(
+    h: Harness,
+    t: Tenant,
+    text: string,
+  ): Promise<{ id: string; seq: number }> {
+    const conversation = await h.conversation(t, []);
+    const seq = await h.post(t, conversation.id, text);
+    await h.settled(t, conversation.id, 2);
+    return { id: conversation.id, seq };
+  }
+
+  it("curates one finished turn into one proposed lesson with its evidence", async () => {
+    const curated: Curated = {
+      replies: [entry("check the plan before refunding; the refund tool is the system's")],
+      runs: [],
+    };
+    const calls: JudgmentRequest[] = [];
+    const h = await harness({
+      runtime: scripted(curated),
+      judgments: [verdict(calls)],
+      modelKeys: async () => "key-0123456789",
+      echo: false,
+    });
+    const t = await h.tenant("acme");
+    const turn = await finishedTurn(h, t, "I want to cancel");
+
+    const id = await h.spawn(t, "reflect-conversation", {
+      conversationId: turn.id,
+      seq: turn.seq,
+    });
+    const task = await reflected(t, id);
+    expect(task.state).toBe("completed");
+    const lessonId = (task.result as { lessonId: string }).lessonId;
+    expect(task.result).toEqual({ outcome: "entry", lessonId });
+
+    const lessons = await listLessons(t.ctx.db);
+    expect(lessons).toHaveLength(1);
+    expect(lessons[0]).toMatchObject({
+      id: lessonId,
+      kind: "procedure",
+      component: "system",
+      cue: "a customer asks to cancel a subscription",
+      lesson: "check the plan before refunding; the refund tool is the system's",
+      scope: "global",
+      // A proposal: nothing reaches a turn until a person accepts it.
+      status: "proposed",
+      verdict: "helped",
+    });
+    expect(lessons[0]?.confidence).toBeCloseTo(7 / 9);
+
+    const lesson = await getLesson(t.ctx.db, lessonId);
+    expect(lesson?.evidence).toHaveLength(1);
+    expect(lesson?.evidence[0]).toMatchObject({
+      conversationId: turn.id,
+      seq: turn.seq,
+      kind: "contrast",
+    });
+    expect(await getReflection(t.ctx.db, turn.id, turn.seq)).toMatchObject({
+      outcome: "entry",
+      lessonId,
+    });
+
+    // The verdict came from the judgment port, with the turn and the lesson as its state: not the curator's self-report.
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.state).toMatchObject({
+      lesson: expect.objectContaining({ lesson: lessons[0]?.lesson }),
+    });
+    // Both model calls are billed, once each, under the task.
+    const usage = await h.control.db.query<{ dedupe_key: string }>(
+      "select dedupe_key from usage where tenant_id = $1 and dedupe_key like 'reflection:%' order by dedupe_key",
+      [t.id],
+    );
+    expect(usage.rows).toEqual([
+      { dedupe_key: `reflection:${id}:curator:1` },
+      { dedupe_key: `reflection:${id}:verdict` },
+    ]);
+  });
+
+  it("records NO_ENTRY as a reflection with no lesson and asks for no verdict", async () => {
+    const curated: Curated = { replies: ["NO_ENTRY"], runs: [] };
+    const calls: JudgmentRequest[] = [];
+    const h = await harness({
+      runtime: scripted(curated),
+      judgments: [verdict(calls)],
+      modelKeys: async () => "key-0123456789",
+      echo: false,
+    });
+    const t = await h.tenant("acme");
+    const turn = await finishedTurn(h, t, "thanks");
+
+    const id = await h.spawn(t, "reflect-conversation", {
+      conversationId: turn.id,
+      seq: turn.seq,
+    });
+    const task = await reflected(t, id);
+    expect(task.state).toBe("completed");
+    expect(task.result).toEqual({ outcome: "no_entry", lessonId: null });
+    expect(await getReflection(t.ctx.db, turn.id, turn.seq)).toMatchObject({
+      outcome: "no_entry",
+      lessonId: null,
+    });
+    expect(await listLessons(t.ctx.db)).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it("writes once for a turn, however many reflections are spawned", async () => {
+    const curated: Curated = {
+      replies: [entry("check the plan before refunding; the refund tool is the system's")],
+      runs: [],
+    };
+    const h = await harness({
+      runtime: scripted(curated),
+      judgments: [verdict([])],
+      modelKeys: async () => "key-0123456789",
+      echo: false,
+    });
+    const t = await h.tenant("acme");
+    const turn = await finishedTurn(h, t, "I want to cancel");
+
+    const first = await h.spawn(t, "reflect-conversation", {
+      conversationId: turn.id,
+      seq: turn.seq,
+    });
+    const done = await reflected(t, first);
+    // A second task for the same turn is a retry of the same work: the stored reflection answers, the curator is not paid again.
+    const second = await h.spawn(t, "reflect-conversation", {
+      conversationId: turn.id,
+      seq: turn.seq,
+    });
+    const again = await reflected(t, second);
+    expect(again.result).toEqual(done.result);
+    expect(curated.runs).toHaveLength(1);
+    expect(await listLessons(t.ctx.db)).toHaveLength(1);
+  });
+
+  it("supersedes a lesson when the same cue carries a different operation", async () => {
+    const curated: Curated = {
+      replies: [
+        entry("check the plan before refunding; the refund tool is the system's"),
+        entry("ask for the account id before any refund; the account lookup is the system's"),
+      ],
+      runs: [],
+    };
+    const h = await harness({
+      runtime: scripted(curated),
+      judgments: [verdict([])],
+      modelKeys: async () => "key-0123456789",
+      echo: false,
+    });
+    const t = await h.tenant("acme");
+    const cancellation = await finishedTurn(h, t, "I want to cancel");
+
+    const firstId = await h.spawn(t, "reflect-conversation", {
+      conversationId: cancellation.id,
+      seq: cancellation.seq,
+    });
+    const firstTask = await reflected(t, firstId);
+    const firstLesson = (firstTask.result as { lessonId: string }).lessonId;
+
+    const second = await finishedTurn(h, t, "I want to cancel again");
+    const secondId = await h.spawn(t, "reflect-conversation", {
+      conversationId: second.id,
+      seq: second.seq,
+    });
+    const secondTask = await reflected(t, secondId);
+    const secondLesson = (secondTask.result as { lessonId: string }).lessonId;
+    expect(secondLesson).not.toBe(firstLesson);
+
+    // Both rows are kept: the old one points at its replacement and leaves the active cue slot.
+    const old = await getLesson(t.ctx.db, firstLesson);
+    expect(old?.supersededBy).toBe(secondLesson);
+    const current = await getLesson(t.ctx.db, secondLesson);
+    expect(current).toMatchObject({
+      status: "proposed",
+      cue: "a customer asks to cancel a subscription",
+      lesson: "ask for the account id before any refund; the account lookup is the system's",
+    });
+    expect((await listLessons(t.ctx.db)).map((lesson) => lesson.id)).toEqual([secondLesson]);
+    expect(
+      (await listLessons(t.ctx.db, { includeSuperseded: true })).map((lesson) => lesson.id),
+    ).toEqual(expect.arrayContaining([firstLesson, secondLesson]));
+  });
+
+  it("shows the curator the turn only: no grader, rubric or score, and no tools", async () => {
+    const curated: Curated = {
+      replies: [entry("check the plan before refunding; the refund tool is the system's")],
+      runs: [],
+    };
+    const h = await harness({
+      runtime: scripted(curated),
+      judgments: [verdict([])],
+      modelKeys: async () => "key-0123456789",
+      echo: false,
+    });
+    const t = await h.tenant("acme");
+    const turn = await finishedTurn(h, t, "I want to cancel");
+
+    const id = await h.spawn(t, "reflect-conversation", {
+      conversationId: turn.id,
+      seq: turn.seq,
+    });
+    await reflected(t, id);
+
+    const run = curated.runs[0];
+    expect(run?.tools).toEqual([]);
+    // The prompt's contract, in git: at most one entry, and trust calibrated elsewhere.
+    expect(run?.system).toContain("There is no grader, rubric, or score in a turn");
+    expect(run?.system).toContain(
+      "a separate calibrated judgment decides how much the lesson is trusted",
+    );
+    // What the curator read is this turn's transcript, not a score or a hidden answer.
+    expect(run?.history).toContain("I want to cancel");
+    expect(run?.history).toContain("outcome: completed");
   });
 });
 

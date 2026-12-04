@@ -104,6 +104,12 @@ export const workerConfigSchema = z
      * while it embeds the query, so it adds to the worker's connection budget (docs/deploy.md#postgres). Default 4.
      */
     maxRunningSearches: z.coerce.number().int().positive().default(4),
+    /**
+     * Reflections (ADR 0026) this worker runs at once across all tenants, one per tenant. Each holds its tenant's pool
+     * while the curator and the judgment run, so it adds to the worker's connection budget
+     * (docs/deploy.md#postgres). Default 1: reflection is background work and may lag.
+     */
+    maxRunningReflections: z.coerce.number().int().positive().default(1),
   })
   .refine((config) => config.kerbyFakeModel || config.secretsPrivateKeys !== undefined, {
     message:

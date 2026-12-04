@@ -661,6 +661,9 @@ importers:
       '@kerby/events':
         specifier: workspace:*
         version: link:../../packages/events
+      '@kerby/experience':
+        specifier: workspace:*
+        version: link:../../packages/experience
       '@kerby/judgment':
         specifier: workspace:*
         version: link:../../packages/judgment

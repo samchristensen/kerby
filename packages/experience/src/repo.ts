@@ -517,6 +517,53 @@ export async function retireLesson(
   return lessonFromRow(row);
 }
 
+/**
+ * @public The active lesson (proposed or live, not retired or superseded) that occupies one
+ * `(scope, component, cue)` slot, if any. A reflection uses it to tell corroboration from a contradiction (ADR 0026).
+ */
+export async function findLessonByCue(
+  db: TenantQueryable,
+  input: { scope: LessonScope; component: LessonComponent; cue: string },
+): Promise<LessonRecord | undefined> {
+  if (!isLessonScope(input.scope)) {
+    throw new LessonValidationError(
+      'scope must be "global", "prompt:<name>", or "user:<externalUserId>"',
+    );
+  }
+  if (!LESSON_COMPONENTS.includes(input.component)) {
+    throw new LessonValidationError(`unknown lesson component "${String(input.component)}"`);
+  }
+  const cue = input.cue.trim();
+  if (cue.length === 0 || cue.length > MAX_CUE_TEXT) {
+    throw new LessonValidationError(
+      `cue must be between 1 and ${MAX_CUE_TEXT} characters, got ${cue.length}`,
+    );
+  }
+  const { rows } = await db.query<LessonRow>(
+    `select ${LESSON_COLUMNS} from lessons
+      where scope = $1 and component = $2 and cue_key = $3
+        and status <> 'retired' and superseded_by is null`,
+    [input.scope, input.component, cueKey(cue)],
+  );
+  const row = rows[0];
+  return row ? lessonFromRow(row) : undefined;
+}
+
+/** @public Read the reflection recorded for a turn, if one has been written (Plan 0008 E2). */
+export async function getReflection(
+  db: TenantQueryable,
+  conversationId: string,
+  seq: number,
+): Promise<ReflectionRecord | undefined> {
+  if (!isUuid(conversationId)) return undefined;
+  const { rows } = await db.query<ReflectionRow>(
+    `select ${REFLECTION_COLUMNS} from reflections where conversation_id = $1 and seq = $2`,
+    [conversationId, seq],
+  );
+  const row = rows[0];
+  return row ? reflectionFromRow(row) : undefined;
+}
+
 /** @public Read one lesson and its evidence references; returns undefined if not found or not a UUID. */
 export async function getLesson(
   db: TenantQueryable,

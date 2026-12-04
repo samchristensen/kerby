@@ -96,6 +96,7 @@ import {
   postMessage,
   type StreamItem,
 } from "../service/conversations.ts";
+import { getReflection, ReflectRequestSchema, reflectOnTurn } from "../service/experience.ts";
 import { getJudgment, submitJudgment } from "../service/judgments.ts";
 import { listTenantModelKeys, removeModelKey, setModelKey } from "../service/model-keys.ts";
 import { InvalidModelError } from "../service/models.ts";
@@ -151,6 +152,7 @@ import {
 } from "../service/tools.ts";
 import {
   type ApiDeps,
+  InvalidReflectionTargetError,
   LookupRefusedError,
   NotFoundError,
   type Principal,
@@ -166,6 +168,9 @@ const JUDGMENT_BODY_BYTES = 262_144;
 
 /** Body limit for a search or its settings: a query is at most 1000 characters. */
 const SEARCH_BODY_BYTES = 16_384;
+
+/** Body limit for a reflection: a conversation id and a seq. */
+const REFLECT_BODY_BYTES = 1_024;
 
 const encoder = new TextEncoder();
 
@@ -322,6 +327,8 @@ export function createApiApp(deps: ApiDeps): FetchHandler {
             if (error instanceof ConversationBusyError)
               throw new HttpError(409, "conversation_busy", error.message);
             if (error instanceof InvalidCursorError || error instanceof ReservedLabelError)
+              throw new HttpError(400, "invalid_request", error.message);
+            if (error instanceof InvalidReflectionTargetError)
               throw new HttpError(400, "invalid_request", error.message);
             if (error instanceof ModelKeyLimitError)
               throw new HttpError(409, "model_key_limit", error.message);
@@ -725,6 +732,32 @@ export function createApiApp(deps: ApiDeps): FetchHandler {
         return json(
           200,
           await inTenant(principal, (ctx) => getJudgment(ctx, principal.visibility, id.data)),
+        );
+      }),
+    ],
+    [
+      "POST",
+      "/v1/experience/reflect",
+      // Curating a turn is a tenant-wide action, beside judgments and model keys: scope `admin`.
+      authed("POST /v1/experience/reflect", "admin", async (request, _params, principal) => {
+        const body = await readJson(request, ReflectRequestSchema, {
+          maxBytes: REFLECT_BODY_BYTES,
+        });
+        return json(
+          202,
+          await inTenant(principal, (ctx) => reflectOnTurn(deps, ctx, principal, body)),
+        );
+      }),
+    ],
+    [
+      "GET",
+      "/v1/experience/reflections/:id",
+      authed("GET /v1/experience/reflections/:id", "admin", async (_request, params, principal) => {
+        const id = z.uuid().safeParse(params.id);
+        if (!id.success) throw new HttpError(404, "not_found", "reflection not found");
+        return json(
+          200,
+          await inTenant(principal, (ctx) => getReflection(ctx, principal, id.data)),
         );
       }),
     ],

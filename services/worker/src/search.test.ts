@@ -74,6 +74,7 @@ async function harness(options: { modelKeys?: WorkerDeps["modelKeys"] } = {}) {
       maxRunningTurns: 50,
       maxRunningIndexTasks: 2,
       maxRunningSearches: 4,
+      maxRunningReflections: 1,
       sweepIntervalMs: 200,
       // Out of reach of a test: work no hint announced is found only by the full sweep at start.
       fullSweepIntervalMs: 600_000,

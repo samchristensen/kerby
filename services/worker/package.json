@@ -18,6 +18,7 @@
     "@kerby/embeddings": "workspace:*",
     "@kerby/embeddings-openai": "workspace:*",
     "@kerby/events": "workspace:*",
+    "@kerby/experience": "workspace:*",
     "@kerby/judgment": "workspace:*",
     "@kerby/judgment-systemone": "workspace:*",
     "@kerby/mcp": "workspace:*",

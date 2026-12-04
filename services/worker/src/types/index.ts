@@ -54,6 +54,8 @@ export type WorkerDeps = {
     maxRunningIndexTasks: number;
     /** Searches this worker runs at once across every tenant (`MAX_RUNNING_SEARCHES`); 4 per tenant. */
     maxRunningSearches: number;
+    /** Reflections this worker runs at once across every tenant (`MAX_RUNNING_REFLECTIONS`); 1 per tenant. */
+    maxRunningReflections: number;
     /** Look at the tenants whose work is due (`SWEEP_INTERVAL_SECONDS`). */
     sweepIntervalMs: number;
     /** Look at every active tenant, the backstop for a lost hint (`FULL_SWEEP_INTERVAL_SECONDS`). */

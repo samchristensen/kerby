@@ -3,7 +3,7 @@
 // is a judgment's request, which is the whole input and which the api bounds (ADR 0015).
 import type { JudgmentOutcome, JudgmentRequest } from "@kerby/judgment";
 
-const QUEUES = ["turns", "system", "deliveries", "index", "search"] as const;
+const QUEUES = ["turns", "system", "deliveries", "index", "search", "reflect"] as const;
 export type Queue = (typeof QUEUES)[number];
 
 /** Each task and the queue it runs on. */
@@ -18,6 +18,11 @@ export const TASKS = {
   "index-backfill": { queue: "index" },
   /** A semantic search: the query is embedded where the tenant's key can be opened (ADR 0008, 0021). */
   "run-search": { queue: "search" },
+  /**
+   * Curate one finished turn into at most one lesson (ADR 0026): its own queue, so reflection never takes a turn's,
+   * an index's or a search's slot.
+   */
+  "reflect-conversation": { queue: "reflect" },
   /**
    * List a remote MCP server's tools (ADR 0022): only a worker can open its credential. On `turns`, which workers claim;
    * like a judgment it counts against the tenant's concurrent turns.
@@ -72,6 +77,8 @@ export type TaskParams = {
   };
   /** The tool server (`tool_servers.id`) whose tools to list; a server deleted since is nothing to do. */
   "sync-tool-server": { serverId: string };
+  /** Curate the turn named by its user message (`seq`) into at most one proposed lesson (ADR 0026). */
+  "reflect-conversation": { conversationId: string; seq: number };
 };
 
 /** What a task's handler returns: Absurd stores it as the task's result, readable with `readTask`. Small JSON. */
@@ -92,6 +99,14 @@ export type TaskResults = {
   "run-search": { mode: "hybrid" | "keyword"; notice: string | null; hits: SearchHitRef[] };
   // biome-ignore lint/suspicious/noConfusingVoidType: as for run-turn.
   "sync-tool-server": void;
+  /**
+   * The lesson the curator proposed, or `no_entry` when it found nothing that isolates. `lessonId` is null for
+   * `no_entry` (ADR 0026).
+   */
+  "reflect-conversation": {
+    outcome: "entry" | "no_entry";
+    lessonId: string | null;
+  };
 };
 
 /** Retry for infrastructure failures (not for refused requests, which end the run normally). */

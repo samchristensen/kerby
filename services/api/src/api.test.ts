@@ -40,7 +40,7 @@ import { createTestControlDb } from "@kerby/control-plane/testing";
 import { appendTrace, notifyLive } from "@kerby/conversations";
 import { completeTurnWith, createTestTenant, type TestTenant } from "@kerby/conversations/testing";
 import { LISTEN_APPLICATION_NAME, TenantPools } from "@kerby/db";
-import { createTenantExecutor, type TaskHandlers } from "@kerby/durable";
+import { createTenantExecutor, readTask, type TaskHandlers } from "@kerby/durable";
 import { createEgressFetch } from "@kerby/egress";
 import { parseOAuthCredential } from "@kerby/mcp";
 import { startOAuthFixture } from "@kerby/mcp/testing";
@@ -2067,6 +2067,7 @@ describe("scopes", () => {
       ["admin", "GET", "/v1/model-keys"],
       ["admin", "GET", "/v1/prompts"],
       ["admin", "GET", "/v1/subscriptions"],
+      ["admin", "POST", "/v1/experience/reflect", { conversationId: crypto.randomUUID(), seq: 1 }],
     ];
     for (const [scope, method, path, body] of routes) {
       const refused = await h.call(none.secret, method, path, body);
@@ -2081,6 +2082,73 @@ describe("scopes", () => {
     const reader = await h.integration(t.id, ["events"]);
     expect((await h.call(reader.secret, "GET", "/v1/events")).status).toBe(200);
     expect((await h.call(reader.secret, "GET", "/v1/conversations")).status).toBe(403);
+  });
+});
+
+describe("reflections over http", () => {
+  it("enqueues one reflection per turn, reports it by id, and refuses a turn still running", async () => {
+    const h = await harness();
+    const t = await h.tenant("acme");
+    const conversation = await newConversation(h, t.secret);
+    const posted = await h.call(t.secret, "POST", `/v1/conversations/${conversation.id}/messages`, {
+      content: "I want to cancel",
+    });
+    expect(posted.status).toBe(202);
+    await completeTurnWith(t.ctx, h.blobs, conversation.id, [assistant("done")]);
+
+    const first = await h.call(t.secret, "POST", "/v1/experience/reflect", {
+      conversationId: conversation.id,
+      seq: 1,
+    });
+    expect(first.status).toBe(202);
+    const { id } = (await first.json()) as { id: string };
+    // The same turn is the same task: a second click does not pay the curator twice.
+    const again = await h.call(t.secret, "POST", "/v1/experience/reflect", {
+      conversationId: conversation.id,
+      seq: 1,
+    });
+    expect(again.status).toBe(202);
+    expect(((await again.json()) as { id: string }).id).toBe(id);
+
+    const task = await readTask(t.ctx.db, "reflect-conversation", id);
+    expect(task?.state).toBe("pending");
+    const polled = await h.call(t.secret, "GET", `/v1/experience/reflections/${id}`);
+    expect(polled.status).toBe(200);
+    expect(await polled.json()).toEqual({
+      id,
+      conversationId: conversation.id,
+      seq: 1,
+      createdAt: expect.any(String),
+      status: "pending",
+    });
+
+    // A message that is not a user message is not a turn to reflect on.
+    const notATurn = await h.call(t.secret, "POST", "/v1/experience/reflect", {
+      conversationId: conversation.id,
+      seq: 2,
+    });
+    expect(notATurn.status).toBe(400);
+    expect((await codeOf(notATurn)).code).toBe("invalid_request");
+
+    // A turn still running has no transcript to curate yet.
+    expect(
+      (
+        await h.call(t.secret, "POST", `/v1/conversations/${conversation.id}/messages`, {
+          content: "again",
+        })
+      ).status,
+    ).toBe(202);
+    const busy = await h.call(t.secret, "POST", "/v1/experience/reflect", {
+      conversationId: conversation.id,
+      seq: 3,
+    });
+    expect(busy.status).toBe(409);
+    expect((await codeOf(busy)).code).toBe("conversation_busy");
+
+    expect(
+      (await h.call(t.secret, "GET", `/v1/experience/reflections/${crypto.randomUUID()}`)).status,
+    ).toBe(404);
+    expect((await h.call(t.secret, "GET", "/v1/experience/reflections/nonsense")).status).toBe(404);
   });
 });
 

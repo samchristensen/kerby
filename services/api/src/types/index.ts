@@ -98,3 +98,8 @@ export class LookupRefusedError extends Error {
 export class NotFoundError extends Error {
   override name = "NotFoundError";
 }
+
+/** A reflection named a seq that is not a user message, or no such turn: nothing to reflect on (ADR 0026). */
+export class InvalidReflectionTargetError extends Error {
+  override name = "InvalidReflectionTargetError";
+}

@@ -1,6 +1,6 @@
 // A turn's beginning and its one outcome, as events (ADR 0019). A turn is named by the user message it answers (`seq`).
 import type { TURN_FAILURE_REASONS } from "@kerby/contracts";
-import type { TenantContext } from "@kerby/db";
+import type { TenantContext, TenantQueryable } from "@kerby/db";
 import { holdsRun, type RunContext } from "@kerby/durable";
 import { announceEvents, recordEvent } from "@kerby/events";
 import type { ConversationRecord } from "./repo.ts";
@@ -27,6 +27,23 @@ export type TurnOutcome =
   | { type: "blocked"; lastSeq: number; guardrails: readonly string[] }
   /** No answer will come. `error` is shown to the tenant: scrub it of any key first. */
   | { type: "failed"; reason: (typeof TURN_FAILURE_REASONS)[number]; error: string };
+
+/** @public The outcome event recorded for a turn, if it ended (a reflection reads it, ADR 0026). */
+export async function readTurnOutcome(
+  db: TenantQueryable,
+  conversationId: string,
+  seq: number,
+): Promise<TurnOutcome["type"] | null> {
+  const { rows } = await db.query<{ type: string }>(
+    "select type from events where dedupe_key = $1",
+    [`turn:${conversationId}:${seq}:outcome`],
+  );
+  const type = rows[0]?.type;
+  if (type === "turn.completed") return "completed";
+  if (type === "turn.blocked") return "blocked";
+  if (type === "turn.failed") return "failed";
+  return null;
+}
 
 /**
  * End a turn: its outcome event, and on failure why, kept on the conversation (`last_error`, cleared by the next post),

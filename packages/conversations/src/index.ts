@@ -52,7 +52,13 @@ export {
   insertConversationInTx,
   isBusy,
   listConversations,
+  listMessageRows,
   recordToolExecution,
 } from "./repo.ts";
-export { appendTrace, readTrace } from "./trace.ts";
-export { recordTurnOutcome, recordTurnStarted, type TurnOutcome } from "./turns.ts";
+export { appendTrace, readTrace, readTraceBetween } from "./trace.ts";
+export {
+  readTurnOutcome,
+  recordTurnOutcome,
+  recordTurnStarted,
+  type TurnOutcome,
+} from "./turns.ts";

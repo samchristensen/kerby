@@ -19,6 +19,14 @@ export {
   type LintProblemCode,
   lintLesson,
 } from "./lint.ts";
+/** @public The curator's prompt and reply parser for a reflection task (Plan 0008 E2). */
+export {
+  CURATOR_SYSTEM_PROMPT,
+  type CuratorEntry,
+  CuratorReplyError,
+  MAX_EVIDENCE_TEXT,
+  parseCuratorReply,
+} from "./prompt.ts";
 /** @public Scoped retrieval and formatting for turn injection and console preview (Plan 0008 E3–E4). */
 export {
   findNearestLiveLesson,
@@ -33,7 +41,9 @@ export {
   acceptLesson,
   addEvidence,
   type EvidenceInput,
+  findLessonByCue,
   getLesson,
+  getReflection,
   type ListLessonsFilter,
   listEvidence,
   listLessons,

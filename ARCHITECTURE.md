@@ -198,7 +198,8 @@ flowchart LR
    connection pools: it reserves slots before a claim and never claims more than it can run, and a tenant that asks
    while the worker is full waits its turn (longest-waiting first), so a busy tenant cannot hold the slots against others.
    The same rules run in a lane per Absurd queue, each with its own limits: `turns` (above), `index` (one per tenant,
-   `MAX_RUNNING_INDEX_TASKS`) and `search` (four per tenant, `MAX_RUNNING_SEARCHES`), so search work never takes a turn's slot.
+   `MAX_RUNNING_INDEX_TASKS`), `search` (four per tenant, `MAX_RUNNING_SEARCHES`) and `reflect` (one per tenant,
+   `MAX_RUNNING_REFLECTIONS`), so search and reflection work never take a turn's slot.
 2. **Rehydrate.** The task reads the conversation's messages from the tenant's index (bodies from S3) and starts a
    fresh in-memory harness with them as `AgentRun.history`. Workers hold no state, so any worker takes any turn. A tool
    call in the history without a persisted result is resolved first through `executeTool` (a cached step), never left to the harness.

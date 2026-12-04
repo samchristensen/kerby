@@ -38,19 +38,19 @@ setting. E5 measures it.
 
 ### E2 Reflection (proposals; still no injection)
 
-- [ ] `packages/durable`: a `reflect` queue and `reflect-conversation { conversationId, seq }`; result
+- [x] `packages/durable`: a `reflect` queue and `reflect-conversation { conversationId, seq }`; result
   `{ outcome: "entry" | "no_entry"; lessonId: string | null }`. `services/worker`: the lane
   (`maxRunningReflections`, default 1), the config key, the handler.
-- [ ] `packages/experience/src/prompt.ts`: the curator's system prompt, in git, carrying the paper's contract — at most
+- [x] `packages/experience/src/prompt.ts`: the curator's system prompt, in git, carrying the paper's contract — at most
   one entry, `cue` is the shape of the situation, `lesson` is the operation and names its component, evidence cites the
   contrast, `NO_ENTRY` when nothing isolates; "too generic is useless, too specific never fires again"; facts are
   anchored to this workspace, procedure is scoped to the domain.
-- [ ] `services/worker/src/service/reflection.ts`: read the turn (messages, trace, tool errors, guardrail blocks,
+- [x] `services/worker/src/service/reflection.ts`: read the turn (messages, trace, tool errors, guardrail blocks,
   outcome), run the curator through `AgentRuntime`, ask `JudgmentProvider` for the `verdict` (`choice`) and
   `confidence` (`score`), then upsert or record `no_entry`. A curator run that fails is a retry, never a partial lesson.
-- [ ] `POST /v1/experience/reflect` (`{ conversationId, seq }`, scope `admin`, 202 `{ id }`) and
+- [x] `POST /v1/experience/reflect` (`{ conversationId, seq }`, scope `admin`, 202 `{ id }`) and
   `GET /v1/experience/reflections/:id` for the console to poll; the id is a `reflect-conversation` task.
-- [ ] Tests: a scripted harness yields one lesson with evidence; a `NO_ENTRY` curator yields a `reflections` row and no
+- [x] Tests: a scripted harness yields one lesson with evidence; a `NO_ENTRY` curator yields a `reflections` row and no
   lesson; a duplicated spawn writes once; a contradicting reflection supersedes; the reflector never sees a grader,
   rubric or score (there is none in a tenant's data, and the prompt says so).
 
@@ -127,3 +127,18 @@ between installs or tenants, an ANN index (ADR 0021's trigger), and any change t
   `lintLesson`), wired `experienceMigrationsDir` after `search` in `tenantMigrationDirs` and `ARCHITECTURE.md`, and
   verified both on real Postgres tests and on a live Compose install (`experience/0001_experience.sql` applied, tables
   owned by the tenant role, `experience_settings` defaulted to `enabled = false`).
+- 2026-12-04 E2: added the `reflect` queue and `reflect-conversation` task (`durable/0005_reflect_queue.sql`) with its
+  own lane (`MAX_RUNNING_REFLECTIONS`, one per tenant) and handler; `packages/experience/src/prompt.ts` holds the
+  curator prompt and a reply parser that throws on anything but one valid lesson or `NO_ENTRY`, so a failed curator is
+  a retry. `services/worker/src/service/reflection.ts` reads the turn by time (messages, trace, tool errors, guardrail
+  blocks, outcome), runs the curator with no tools, then asks the judgment for `verdict` (`choice`) and `confidence`
+  (`score`); the scope is the conversation's prompt, else its end user, else the workspace, and the curator model is
+  `experience_settings.curator_model`, else the conversation's model. The whole body is one step and a turn's stored
+  reflection answers a repeat before the curator is called; a same-cue, different-operation lesson supersedes (keeps
+  both rows), identical text only adds evidence. `POST /v1/experience/reflect` (admin, audited by id) refuses a seq
+  that is not a user message (400) and a turn still running (409), and `GET /v1/experience/reflections/:id` reports
+  pending/running/completed/failed. Tests on real Postgres: entry with evidence, `NO_ENTRY`, write-once, supersede, and
+  the curator sees the turn only; the api test covers the idempotent id, polling, 400/409/404. Verified on a fresh
+  Compose project: 202 with one id for two clicks, the worker claimed the task on the `reflect` lane, and a failed
+  curator left no `lessons` or `reflections` row and reported `failed` (the dev fake model cannot answer the curator
+  prompt; the entry path was observed in the integration tests with the scripted curator and judgment).

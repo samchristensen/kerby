@@ -50,6 +50,40 @@ type TracePage = {
 type SegmentRow = { segment: string; count: number; blob_id: string };
 
 /**
+ * The trace recorded between two instants, for one turn's reflection (ADR 0026): the segments created in the window
+ * between the turn's user message and the next one. A failed turn has no message pointing at its run, so its trace is
+ * found by time; bodies are fetched eight at a time and validated, and the entries are flattened in recorded order.
+ */
+export async function readTraceBetween(
+  ctx: TenantContext,
+  blobs: Blobs,
+  conversationId: string,
+  range: { from: Date; to: Date },
+): Promise<TraceEntry[]> {
+  const { rows } = await ctx.db.query<SegmentRow>(
+    `select id::text as segment, blob_id
+       from trace_segments
+      where conversation_id = $1 and created_at >= $2 and created_at <= $3
+      order by trace_segments.id`,
+    [conversationId, range.from, range.to],
+  );
+  const segments: TraceEntry[][] = new Array(rows.length);
+  let next = 0;
+  const worker = async () => {
+    for (let i = next++; i < rows.length; i = next++) {
+      const row = rows[i];
+      if (!row) continue;
+      const { body } = await blobs.get(ctx, row.blob_id);
+      const parsed: unknown = JSON.parse(new TextDecoder().decode(body));
+      if (!Array.isArray(parsed)) throw new Error(`trace segment ${row.segment} is not a list`);
+      segments[i] = parsed.map((entry) => TraceEntrySchema.parse(entry));
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(8, rows.length) }, worker));
+  return segments.flat();
+}
+
+/**
  * The trace after cursor `after`, in the order it was recorded. A page ends at a whole segment once it holds `limit`
  * entries, so it may hold more. Bodies are fetched eight at a time and validated.
  */
