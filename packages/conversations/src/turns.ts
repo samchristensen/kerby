@@ -1,5 +1,5 @@
 // A turn's beginning and its one outcome, as events (ADR 0019). A turn is named by the user message it answers (`seq`).
-import type { TURN_FAILURE_REASONS } from "@kerby/contracts";
+import { TURN_FAILURE_REASONS } from "@kerby/contracts";
 import type { TenantContext, TenantQueryable } from "@kerby/db";
 import { holdsRun, type RunContext } from "@kerby/durable";
 import { announceEvents, recordEvent } from "@kerby/events";
@@ -42,6 +42,33 @@ export async function readTurnOutcome(
   if (type === "turn.completed") return "completed";
   if (type === "turn.blocked") return "blocked";
   if (type === "turn.failed") return "failed";
+  return null;
+}
+
+/**
+ * How a turn ended, if it did: the outcome and, for a failed turn, why (`refused`: the provider refused the request).
+ * An eval reads it to check the outcome (ADR 0027).
+ */
+export async function readTurnEnd(
+  db: TenantQueryable,
+  conversationId: string,
+  seq: number,
+): Promise<
+  | { type: "completed" | "blocked" }
+  | { type: "failed"; reason: (typeof TURN_FAILURE_REASONS)[number] }
+  | null
+> {
+  const { rows } = await db.query<{ type: string; reason: string | null }>(
+    "select type, data->>'reason' as reason from events where dedupe_key = $1",
+    [`turn:${conversationId}:${seq}:outcome`],
+  );
+  const row = rows[0];
+  if (row?.type === "turn.completed") return { type: "completed" };
+  if (row?.type === "turn.blocked") return { type: "blocked" };
+  if (row?.type === "turn.failed") {
+    const reason = TURN_FAILURE_REASONS.find((known) => known === row.reason) ?? "error";
+    return { type: "failed", reason };
+  }
   return null;
 }
 

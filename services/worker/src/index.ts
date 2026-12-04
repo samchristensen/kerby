@@ -144,6 +144,7 @@ async function startWorker(config: WorkerConfig): Promise<{
       maxRunningIndexTasks: config.maxRunningIndexTasks,
       maxRunningSearches: config.maxRunningSearches,
       maxRunningReflections: config.maxRunningReflections,
+      maxRunningEvals: config.maxRunningEvals,
       sweepIntervalMs: config.sweepIntervalSeconds * 1000,
       fullSweepIntervalMs: config.fullSweepIntervalSeconds * 1000,
       enableEchoTool: config.enableEchoTool,

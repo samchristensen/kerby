@@ -226,6 +226,7 @@ describe("runs", () => {
         target: { name: "support", version: 1 },
         body: { kind: "chat", text: "Be brief.", guardrails: [], tools: [], variables: [] },
         createdBy: "user:1",
+        storageBytes: QUOTA.storageBytes,
       }),
     );
     expect(run).toMatchObject({ status: "pending", total: 2 });

@@ -3,7 +3,7 @@
 // is a judgment's request, which is the whole input and which the api bounds (ADR 0015).
 import type { JudgmentOutcome, JudgmentRequest } from "@kerby/judgment";
 
-const QUEUES = ["turns", "system", "deliveries", "index", "search", "reflect"] as const;
+const QUEUES = ["turns", "system", "deliveries", "index", "search", "reflect", "evals"] as const;
 export type Queue = (typeof QUEUES)[number];
 
 /** Each task and the queue it runs on. */
@@ -48,6 +48,10 @@ export const TASKS = {
    * like a judgment it counts against the tenant's concurrent turns.
    */
   "sync-tool-server": { queue: "turns" },
+  /** Start an eval run (ADR 0027): a case task each. Its own queue, so a suite never takes another lane's slot. */
+  "run-eval": { queue: "evals" },
+  /** Run one case as a real turn (on `turns`), wait for it, and check its answer. */
+  "run-eval-case": { queue: "evals" },
 } as const satisfies Record<string, { queue: Queue }>;
 
 export type TaskName = keyof typeof TASKS;
@@ -119,6 +123,10 @@ export type TaskParams = {
   "probe-lesson": { lessonId: string; conversationId: string; seq: number };
   /** Replay each conversation's newest user turn without and with one lesson and aggregate the comparisons (Plan 0008 E5). */
   "ablate-lesson": { lessonId: string; conversationIds: string[] };
+  /** Start the run (`eval_runs.id`): one `run-eval-case` per case its suite holds now. */
+  "run-eval": { runId: string };
+  /** Run case `caseId` of run `runId`. */
+  "run-eval-case": { runId: string; caseId: string };
 };
 
 /** What a task's handler returns: Absurd stores it as the task's result, readable with `readTask`. Small JSON. */
@@ -172,6 +180,10 @@ export type TaskResults = {
     delta: number | null;
     turns: AblationTurn[];
   };
+  /** How many case tasks the run spawned. */
+  "run-eval": { cases: number };
+  /** The case's outcome; `skipped` when the run or the case was gone. */
+  "run-eval-case": { outcome: "passed" | "failed" | "errored" | "skipped" };
 };
 
 /** Retry for infrastructure failures (not for refused requests, which end the run normally). */

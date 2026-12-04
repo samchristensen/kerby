@@ -60,6 +60,7 @@ export {
 } from "./repo.ts";
 export { appendTrace, readTrace, readTraceBetween } from "./trace.ts";
 export {
+  readTurnEnd,
   readTurnOutcome,
   recordTurnOutcome,
   recordTurnStarted,

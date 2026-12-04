@@ -110,6 +110,11 @@ export const workerConfigSchema = z
      * (docs/deploy.md#postgres). Default 1: reflection is background work and may lag.
      */
     maxRunningReflections: z.coerce.number().int().positive().default(1),
+    /**
+     * Eval tasks (ADR 0027) this worker runs at once across all tenants, one per tenant. A case task waits for its turn
+     * on `turns` and holds its tenant's pool meanwhile (docs/deploy.md#postgres). Default 2.
+     */
+    maxRunningEvals: z.coerce.number().int().positive().default(2),
   })
   .refine((config) => config.kerbyFakeModel || config.secretsPrivateKeys !== undefined, {
     message:

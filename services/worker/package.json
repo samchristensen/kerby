@@ -17,17 +17,20 @@
     "@kerby/egress": "workspace:*",
     "@kerby/embeddings": "workspace:*",
     "@kerby/embeddings-openai": "workspace:*",
+    "@kerby/evals": "workspace:*",
     "@kerby/events": "workspace:*",
     "@kerby/experience": "workspace:*",
     "@kerby/judgment": "workspace:*",
     "@kerby/judgment-systemone": "workspace:*",
     "@kerby/mcp": "workspace:*",
     "@kerby/observability": "workspace:*",
+    "@kerby/prompts": "workspace:*",
     "@kerby/runtime-pi-durable": "workspace:*",
     "@kerby/search": "workspace:*",
     "@kerby/secrets": "workspace:*",
     "@kerby/serve": "workspace:*",
     "@kerby/tools": "workspace:*",
+    "re2js": "catalog:",
     "zod": "catalog:"
   }
 }

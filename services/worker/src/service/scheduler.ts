@@ -11,8 +11,8 @@
 //
 // Each queue has a lane with its own limits (ADR 0021, 0026): `turns` (the tenant's `maxConcurrentTurns`, the worker's
 // `maxRunningTurns`), `index` (1 per tenant, `maxRunningIndexTasks`), `search` (4 per tenant, `maxRunningSearches`) and
-// `reflect` (1 per tenant, `maxRunningReflections`), so indexing, searches and reflections never take a turn's slot, nor
-// turns theirs. A hint does not say which queue has work, so
+// `reflect` (1 per tenant, `maxRunningReflections`) and `evals` (1 per tenant, `maxRunningEvals`, ADR 0027), so indexing,
+// searches, reflections and eval runs never take a turn's slot, nor turns theirs. A hint does not say which queue has work, so
 // every pump looks at every lane (a slot granted at the front of a lane's queue is for that lane only); one pump at a
 // time per tenant. The wakeup is one per tenant: it is settled with the earliest time any lane needs, and a lane the
 // pump skipped (at its limit, full) leaves the tenant due, as a skipped tenant always has.
@@ -43,9 +43,11 @@ const INDEX_TASKS_PER_TENANT = 1;
 const SEARCHES_PER_TENANT = 4;
 /** Reflections one tenant runs at once: background work, and one keeps a burst out of its database. */
 const REFLECTIONS_PER_TENANT = 1;
+/** Eval tasks one tenant runs at once: a case waits for its turn, so one at a time keeps a suite from flooding `turns`. */
+const EVALS_PER_TENANT = 1;
 
 /** The queues the worker serves, a lane each. */
-export type WorkerQueue = "turns" | "index" | "search" | "reflect";
+export type WorkerQueue = "turns" | "index" | "search" | "reflect" | "evals";
 
 /** `due`: the tenants whose work is due. `all`: every active tenant, the backstop for a lost hint. */
 type SweepKind = "due" | "all";
@@ -117,6 +119,7 @@ export function createScheduler(
     emptyLane("index", settings.maxRunningIndexTasks, () => INDEX_TASKS_PER_TENANT),
     emptyLane("search", settings.maxRunningSearches, () => SEARCHES_PER_TENANT),
     emptyLane("reflect", settings.maxRunningReflections, () => REFLECTIONS_PER_TENANT),
+    emptyLane("evals", settings.maxRunningEvals, () => EVALS_PER_TENANT),
   ];
   const chains = new Map<string, Promise<void>>();
   const live = new Set<Promise<void>>();

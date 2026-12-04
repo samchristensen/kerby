@@ -518,13 +518,26 @@ export async function exportSuite(
  */
 export async function insertRunInTx(
   tx: TenantTx,
-  input: { suiteId: string; target: EvalTarget; body: PromptBody; createdBy: string },
+  input: {
+    suiteId: string;
+    target: EvalTarget;
+    body: PromptBody;
+    createdBy: string;
+    /** The tenant's storage quota now: each case's messages are posted against it. */
+    storageBytes: number;
+  },
 ): Promise<EvalRun> {
   const { rows } = await tx.query<RunRow>(
-    `insert into eval_runs (suite_id, target, body, total, created_by)
-     values ($1, $2::jsonb, $3::jsonb, (select count(*) from eval_cases where suite_id = $1), $4)
+    `insert into eval_runs (suite_id, target, body, total, created_by, storage_bytes)
+     values ($1, $2::jsonb, $3::jsonb, (select count(*) from eval_cases where suite_id = $1), $4, $5)
      returning ${RUN_COLUMNS}`,
-    [input.suiteId, JSON.stringify(input.target), JSON.stringify(input.body), input.createdBy],
+    [
+      input.suiteId,
+      JSON.stringify(input.target),
+      JSON.stringify(input.body),
+      input.createdBy,
+      input.storageBytes,
+    ],
   );
   const row = rows[0];
   if (!row) throw new Error("inserting a run returned no row");
@@ -536,7 +549,14 @@ export async function readRunSpec(
   db: TenantQueryable,
   runId: string,
 ): Promise<
-  { suiteId: string; target: EvalTarget; body: PromptBody; status: EvalRun["status"] } | undefined
+  | {
+      suiteId: string;
+      target: EvalTarget;
+      body: PromptBody;
+      status: EvalRun["status"];
+      storageBytes: number;
+    }
+  | undefined
 > {
   if (!isUuid(runId)) return undefined;
   const { rows } = await db.query<{
@@ -544,11 +564,96 @@ export async function readRunSpec(
     target: EvalTarget;
     body: PromptBody;
     status: EvalRun["status"];
-  }>("select suite_id, target, body, status from eval_runs where id = $1", [runId]);
+    storage_bytes: string;
+  }>("select suite_id, target, body, status, storage_bytes from eval_runs where id = $1", [runId]);
   const row = rows[0];
   return row
-    ? { suiteId: row.suite_id, target: row.target, body: row.body, status: row.status }
+    ? {
+        suiteId: row.suite_id,
+        target: row.target,
+        body: row.body,
+        status: row.status,
+        storageBytes: Number(row.storage_bytes),
+      }
     : undefined;
+}
+
+/** @public A case's conversation in a run, with the fixtures and checks the case had when the run reached it. */
+export type EvalConversation = {
+  conversationId: string;
+  runId: string;
+  caseId: string | null;
+  caseName: string;
+  input: EvalCase["input"];
+  fixtures: EvalCase["fixtures"];
+  checks: EvalCase["checks"];
+};
+
+/** @public Record that `conversationId` is a case's, in the transaction that makes the conversation. */
+export async function insertEvalConversationInTx(
+  tx: TenantTx,
+  input: EvalConversation,
+): Promise<void> {
+  await tx.query(
+    `insert into eval_conversations (conversation_id, run_id, case_id, case_name, input, fixtures, checks)
+     values ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb)`,
+    [
+      input.conversationId,
+      input.runId,
+      input.caseId,
+      input.caseName,
+      JSON.stringify(input.input),
+      JSON.stringify(input.fixtures),
+      JSON.stringify(input.checks),
+    ],
+  );
+}
+
+/** @public The case a conversation runs, if it is an eval's: what its turn's tools and checks are read from. */
+export async function readEvalConversation(
+  db: TenantQueryable,
+  conversationId: string,
+): Promise<EvalConversation | undefined> {
+  if (!isUuid(conversationId)) return undefined;
+  const { rows } = await db.query<{
+    conversation_id: string;
+    run_id: string;
+    case_id: string | null;
+    case_name: string;
+    input: EvalCase["input"];
+    fixtures: EvalCase["fixtures"];
+    checks: EvalCase["checks"];
+  }>(
+    `select conversation_id, run_id, case_id, case_name, input, fixtures, checks
+       from eval_conversations where conversation_id = $1`,
+    [conversationId],
+  );
+  const row = rows[0];
+  return row
+    ? {
+        conversationId: row.conversation_id,
+        runId: row.run_id,
+        caseId: row.case_id,
+        caseName: row.case_name,
+        input: row.input,
+        fixtures: row.fixtures,
+        checks: row.checks,
+      }
+    : undefined;
+}
+
+/** @public The conversation a run already made for a case, so a retried case task does not make a second. */
+export async function findEvalConversation(
+  db: TenantQueryable,
+  runId: string,
+  caseName: string,
+): Promise<EvalConversation | undefined> {
+  const { rows } = await db.query<{ conversation_id: string }>(
+    "select conversation_id from eval_conversations where run_id = $1 and case_name = $2",
+    [runId, caseName],
+  );
+  const id = rows[0]?.conversation_id;
+  return id ? readEvalConversation(db, id) : undefined;
 }
 
 /**
@@ -631,6 +736,24 @@ export async function recordResult(
       [input.runId],
     );
     return true;
+  });
+}
+
+/**
+ * @public A case deleted after its run started is not part of it: the run counts one case fewer, and completes if that
+ * was the last it waited for. Call it once per case (the case task does, in a step).
+ */
+export async function skipCase(db: TenantDb, runId: string): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.query(
+      "update eval_runs set total = greatest(total - 1, 0) where id = $1 and status = 'running'",
+      [runId],
+    );
+    await tx.query(
+      `update eval_runs set status = 'completed', finished_at = now()
+        where id = $1 and status = 'running' and passed + failed + errored >= total`,
+      [runId],
+    );
   });
 }
 

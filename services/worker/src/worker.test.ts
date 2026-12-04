@@ -3,6 +3,8 @@ import type { AgentEvent, AgentMessage, AgentRuntime, ToolResult, ToolSpec } fro
 import type { Blobs } from "@kerby/blobs";
 import { createTestBlobs } from "@kerby/blobs/testing";
 import {
+  type Check,
+  type EvalCaseBody,
   type Limits,
   MAX_CONVERSATION_TOOLS,
   type ToolDefinition,
@@ -38,6 +40,7 @@ import { type ControlDb, type TenantContext, type TenantDb, TenantPools } from "
 import { readTask, spawnInTx, type TaskHandlers, type TaskParams } from "@kerby/durable";
 import { createEgressFetch } from "@kerby/egress";
 import { createFakeEmbeddings } from "@kerby/embeddings/fake";
+import { createCase, createSuite, getRun, getSuite, insertRunInTx, startRun } from "@kerby/evals";
 import {
   CURATOR_SYSTEM_PROMPT,
   formatExperienceBlock,
@@ -201,6 +204,7 @@ async function harness(options: Options = {}) {
       maxRunningIndexTasks: 2,
       maxRunningSearches: 4,
       maxRunningReflections: 1,
+      maxRunningEvals: 2,
       sweepIntervalMs: 200,
       // Out of reach of a test: work no hint announced is found only by the full sweep at start.
       fullSweepIntervalMs: 600_000,
@@ -4089,6 +4093,299 @@ describe("experience evaluation (Plan 0008 E5)", () => {
     // Each replayed conversation saw its base and then its lesson line; the empty one was never replayed.
     expect(systems.filter((system) => system.includes("→"))).toHaveLength(2);
     expect(systems).toHaveLength(2 + 4);
+  });
+});
+
+describe("eval runs (run-eval, run-eval-case)", () => {
+  type Harness = Awaited<ReturnType<typeof harness>>;
+  type Tenant = Awaited<ReturnType<Harness["tenant"]>>;
+
+  /**
+   * Answers a user message `call <tool> <json>` with that call and then "Tool said: <result>"; any other message with
+   * "Answer: <message>". Records the system prompt of each run.
+   */
+  function scriptedModel(systems: string[] = []): AgentRuntime {
+    return {
+      name: "eval-script",
+      async *run(run) {
+        systems.push(run.system);
+        yield { type: "run_start" };
+        const last = run.history.at(-1);
+        const said = textOf(last);
+        const match = /^call (\S+) (.*)$/s.exec(said);
+        if (last?.role === "user" && match?.[1] && match[2]) {
+          const call = {
+            type: "tool_call",
+            id: "call-1",
+            name: match[1],
+            input: JSON.parse(match[2]) as unknown,
+          } as const;
+          yield {
+            type: "message_end",
+            message: {
+              role: "assistant",
+              model: run.model,
+              stopReason: "tool_use",
+              content: [call],
+            },
+          };
+          const result = await run.executeTool(call, run.signal);
+          yield {
+            type: "message_end",
+            message: {
+              role: "tool",
+              toolCallId: call.id,
+              content: result.content,
+              isError: result.isError,
+            },
+          };
+          yield {
+            type: "message_end",
+            message: {
+              role: "assistant",
+              model: run.model,
+              stopReason: "end",
+              content: [
+                {
+                  type: "text",
+                  text: `Tool said: ${textOf({ role: "tool", toolCallId: "x", isError: false, content: result.content })}`,
+                },
+              ],
+            },
+          };
+        } else {
+          yield {
+            type: "message_end",
+            message: {
+              role: "assistant",
+              model: run.model,
+              stopReason: "end",
+              content: [{ type: "text", text: `Answer: ${said}` }],
+            },
+          };
+        }
+        yield { type: "run_end", reason: "done" };
+      },
+    };
+  }
+
+  const userCase = (
+    name: string,
+    text: string,
+    checks: Check[],
+    extra: Partial<EvalCaseBody> = {},
+  ) => ({
+    name,
+    input: { messages: [{ role: "user" as const, text }], variables: {} },
+    fixtures: [],
+    checks,
+    ...extra,
+  });
+
+  /** A suite of `cases` and a run of it against a chat body, started the way the api starts one. */
+  async function startedRun(h: Harness, t: Tenant, cases: EvalCaseBody[], tools: string[] = []) {
+    const suite = await createSuite(t.ctx.db, { prompt: "support", name: "smoke" });
+    for (const body of cases)
+      await createCase(t.ctx.db, suite.id, body, { storageBytes: 1024 ** 3 });
+    const run = await t.ctx.db.transaction(async (tx) => {
+      const made = await insertRunInTx(tx, {
+        suiteId: suite.id,
+        target: { name: "support", version: 1 },
+        body: {
+          kind: "chat",
+          text: "You help {{customer}}.",
+          model: "fake/fake-1",
+          guardrails: [],
+          tools,
+          variables: [{ name: "customer", default: "everyone" }],
+        },
+        createdBy: "user:1",
+        storageBytes: 1024 ** 3,
+      });
+      await spawnInTx(tx, "run-eval", { runId: made.id }, { idempotencyKey: `eval:${made.id}` });
+      return made;
+    });
+    await hintTenantWork(h.control.db, t.id);
+    return { suite, run };
+  }
+
+  const finishedRun = (t: Tenant, runId: string) =>
+    eventually(
+      "the eval run",
+      async () => {
+        const run = await getRun(t.ctx.db, runId);
+        return run && ["completed", "failed"].includes(run.status) ? run : false;
+      },
+      30_000,
+    );
+
+  it("runs each case as a real eval turn and completes the run with its totals", async () => {
+    const systems: string[] = [];
+    const h = await harness({ runtime: scriptedModel(systems), echo: false });
+    const t = await h.tenant("acme");
+    const { run } = await startedRun(h, t, [
+      userCase("nfl", "Which NFL team plays in Minnesota? The Vikings", [
+        { kind: "text", op: "contains", value: "vikings", caseSensitive: false },
+        { kind: "outcome", in: ["completed"] },
+      ]),
+      userCase("wrong", "Which NFL team plays in Green Bay?", [
+        { kind: "text", op: "contains", value: "Vikings", caseSensitive: false },
+      ]),
+      {
+        ...userCase("history", "and now?", [
+          { kind: "text", op: "regex", value: "^Answer: and now\\?$", caseSensitive: true },
+        ]),
+        input: {
+          messages: [
+            { role: "user", text: "hello" },
+            { role: "assistant", text: "Hi, how can I help?" },
+            { role: "user", text: "and now?" },
+          ],
+          variables: { customer: "Ada" },
+        },
+      },
+    ]);
+
+    const done = await finishedRun(t, run.id);
+    expect(done).toMatchObject({ status: "completed", total: 3, passed: 2, failed: 1, errored: 0 });
+    const wrong = done.results.find((result) => result.caseName === "wrong");
+    expect(wrong?.checks[0]?.reason).toContain("does not contain");
+    // Each case ran in an eval conversation of its own, rendered from the run's body with the case's variables.
+    expect(systems.sort()).toEqual(["You help Ada.", "You help everyone.", "You help everyone."]);
+    const history = done.results.find((result) => result.caseName === "history");
+    expect(history?.seq).toBe(3);
+    if (!history?.conversationId) throw new Error("the case has no conversation");
+    expect((await h.messages(t, history.conversationId)).map((m) => m.role)).toEqual([
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+    ]);
+    const kinds = await t.ctx.db.query<{ kind: string; count: number }>(
+      "select kind, count(*)::int as count from conversations group by kind",
+    );
+    expect(kinds.rows).toEqual([{ kind: "eval", count: 3 }]);
+  });
+
+  it("answers a call from the case's fixture without reaching the server, and never runs an unfixed write", async () => {
+    await using fixture = await startMcpFixture({
+      mode: "stateless",
+      tools: [
+        {
+          name: "search",
+          handler: () => ({ content: [{ type: "text", text: "from the server" }] }),
+        },
+        { name: "refund", handler: () => ({ content: [{ type: "text", text: "refunded" }] }) },
+      ],
+    });
+    const h = await harness({ runtime: scriptedModel(), echo: false });
+    const t = await h.tenant("acme");
+    const server = await createToolServer(t.ctx.db, {
+      slug: "crm",
+      url: fixture.url,
+      auth: { kind: "none" },
+    });
+    const definition = { description: "a tool", inputSchema: { type: "object" } };
+    await recordSync(t.ctx.db, server.id, {
+      tools: [
+        { name: "search", definition },
+        { name: "refund", definition },
+      ],
+    });
+    await updateTool(t.ctx.db, server.id, "search", { enabled: true, effect: "read" });
+    await updateTool(t.ctx.db, server.id, "refund", { enabled: true, effect: "write" });
+
+    const { run } = await startedRun(
+      h,
+      t,
+      [
+        userCase(
+          "fixed",
+          'call crm__search {"q":"ada"}',
+          [
+            { kind: "text", op: "contains", value: "canned", caseSensitive: false },
+            { kind: "tool", op: "called", name: "crm__search", args: { q: "ada" } },
+          ],
+          {
+            fixtures: [
+              {
+                tool: "crm__search",
+                args: { q: "ada" },
+                result: { text: "canned ada", isError: false },
+              },
+            ],
+          },
+        ),
+        userCase("unfixed write", 'call crm__refund {"order":"1"}', [
+          { kind: "text", op: "contains", value: "not run in an eval", caseSensitive: false },
+        ]),
+        userCase("read runs", 'call crm__search {"q":"bo"}', [
+          { kind: "text", op: "contains", value: "from the server", caseSensitive: false },
+        ]),
+      ],
+      ["crm/*"],
+    );
+
+    const done = await finishedRun(t, run.id);
+    expect(done).toMatchObject({ status: "completed", passed: 3, failed: 0, errored: 0 });
+    // Only the read call without a fixture reached the server; the fixture and the refused write ran nothing.
+    expect(fixture.calls.map((call) => [call.name, call.arguments])).toEqual([
+      ["search", { q: "bo" }],
+    ]);
+  });
+
+  it("posts a case's message once and records it once, however often its task runs", async () => {
+    const h = await harness({ runtime: scriptedModel(), echo: false });
+    const t = await h.tenant("acme");
+    const { run } = await startedRun(h, t, [
+      userCase("nfl", "Which NFL team plays in Minnesota?", [
+        { kind: "outcome", in: ["completed"] },
+      ]),
+    ]);
+    const done = await finishedRun(t, run.id);
+    const caseId = done.results[0]?.caseId;
+    if (!caseId) throw new Error("no case");
+    // The same case again, with no checkpoint of the first: it finds the conversation and its message.
+    const again = await h.spawn(t, "run-eval-case", { runId: run.id, caseId });
+    await eventually("the repeat", async () => {
+      const task = await readTask(t.ctx.db, "run-eval-case", again);
+      return task?.state === "completed";
+    });
+    const users = await t.ctx.db.query<{ count: number }>(
+      "select count(*)::int as count from messages where role = 'user'",
+    );
+    expect(users.rows[0]?.count).toBe(1);
+    expect((await getRun(t.ctx.db, run.id))?.results).toHaveLength(1);
+    expect(await getRun(t.ctx.db, run.id)).toMatchObject({ passed: 1, total: 1 });
+  });
+
+  it("leaves out a case deleted after the run started, and still completes", async () => {
+    const h = await harness({ runtime: scriptedModel(), echo: false });
+    const t = await h.tenant("acme");
+    // The run starts before any worker looks: the case is deleted between the start and its task.
+    await h.scheduler.stop(0);
+    const { suite, run } = await startedRun(h, t, [
+      userCase("kept", "hello", [{ kind: "outcome", in: ["completed"] }]),
+      userCase("gone", "bye", [{ kind: "outcome", in: ["completed"] }]),
+    ]);
+    // As `run-eval` does: the run starts with both cases, and a task each is spawned.
+    const cases = await startRun(t.ctx.db, run.id);
+    await t.ctx.db.transaction(async (tx) => {
+      for (const c of cases)
+        await spawnInTx(
+          tx,
+          "run-eval-case",
+          { runId: run.id, caseId: c.id },
+          { idempotencyKey: `eval:${run.id}:${c.id}` },
+        );
+    });
+    const gone = cases.find((c) => c.name === "gone");
+    if (!gone) throw new Error("no case");
+    await t.ctx.db.query("delete from eval_cases where id = $1", [gone.id]);
+    await h.extraWorker({ runtime: scriptedModel() });
+    const done = await finishedRun(t, run.id);
+    expect(done).toMatchObject({ status: "completed", total: 1, passed: 1 });
+    expect((await getSuite(t.ctx.db, suite.id))?.cases).toHaveLength(1);
   });
 });
 

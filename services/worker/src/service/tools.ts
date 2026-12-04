@@ -1,9 +1,12 @@
 // A turn's tools (ADR 0022): the tools its conversation names that are enabled, not removed and available now, each
 // shown to the model with the definition an admin approved (the pinned one). Kerby's own run here; a tenant's remote
-// tools through its MCP server, one session per server per run, behind the egress guard.
+// tools through its MCP server, one session per server per run, behind the egress guard. In an eval (ADR 0027) the
+// model is offered the same tools, but a call a fixture matches gets the fixture and runs nothing, and a `write` tool
+// with no fixture answers an error instead of running.
 import type { ContentPart, ToolCall, ToolResult, ToolSpec } from "@kerby/agent";
 import {
   DEFAULT_JUDGMENT_MODEL,
+  type EvalCase,
   JudgmentRequestSchema,
   MAX_CONVERSATION_TOOLS,
 } from "@kerby/contracts";
@@ -12,6 +15,7 @@ import { EgressError } from "@kerby/egress";
 import { type McpCallOutcome, McpError, type McpSession, openMcpSession } from "@kerby/mcp";
 import { listConversationTools, type OfferedTool, offeredTools } from "@kerby/tools";
 import type { WorkerDeps } from "../types/index.ts";
+import { argsMatch } from "./eval-checks.ts";
 import { type Judge, judgeTool } from "./judgments.ts";
 import {
   afterRefusal,
@@ -85,12 +89,13 @@ function specOf(tool: OfferedTool): ToolSpec {
 /**
  * The tools of a conversation's turn, or why the turn cannot run with them (more than `MAX_CONVERSATION_TOOLS`: the
  * same answer every time, so the caller ends the turn without a retry). A built-in that is unavailable now (`echo`
- * off, no key for `judge`) is left out.
+ * off, no key for `judge`) is left out. `inEval` holds an eval case's fixtures: the policy above applies.
  */
 export async function turnTools(
   deps: WorkerDeps,
   ctx: TenantContext,
   conversationId: string,
+  inEval?: { fixtures: EvalCase["fixtures"] },
 ): Promise<TurnTools | { refused: string }> {
   const refs = await listConversationTools(ctx.db, conversationId);
   const named = await offeredTools(ctx.db, refs);
@@ -107,8 +112,12 @@ export async function turnTools(
     return {
       refused: `the conversation's tools stand for ${offered.length} tools, more than the ${MAX_CONVERSATION_TOOLS} a turn may be offered: name fewer (a <server>/* pattern takes every enabled tool of the server), then post a message`,
     };
-  return runnable(deps, ctx.tenantId, offered, judge);
+  return runnable(deps, ctx.tenantId, offered, judge, inEval?.fixtures);
 }
+
+/** The text a model reads when an eval would have run a write tool for real. */
+const notRunInEval = (name: string): ToolResult =>
+  errorResult(`not run in an eval: give this case a fixture for ${name}`);
 
 type Opened =
   | { session: McpSession; auth: Exclude<ServerAuth, { missing: string }> }
@@ -119,8 +128,24 @@ function runnable(
   tenantId: string,
   offered: OfferedTool[],
   judge: Judge | undefined,
+  fixtures: EvalCase["fixtures"] | undefined,
 ): TurnTools {
   const byName = new Map(offered.map((tool) => [tool.exposedName, tool]));
+  /** In an eval, what answers a call without running it: a matching fixture, or the refusal of an unfixed write. */
+  const evalAnswer = (call: ToolCall): ToolResult | undefined => {
+    if (fixtures === undefined) return undefined;
+    const fixture = fixtures.find(
+      (candidate) => candidate.tool === call.name && argsMatch(candidate.args, call.input),
+    );
+    if (fixture) {
+      return {
+        content: [{ type: "text", text: fixture.result.text }],
+        isError: fixture.result.isError,
+      };
+    }
+    const tool = byName.get(call.name);
+    return tool && tool.effect !== "read" ? notRunInEval(call.name) : undefined;
+  };
   const sessions = new Map<string, Promise<Opened>>();
   const secrets = new Set<string>();
   const scrub = (text: string): string => {
@@ -220,9 +245,17 @@ function runnable(
     scrub,
     async prepare(name, signal) {
       const tool = byName.get(name);
+      // An eval's fixture or refusal may answer the call: its server is opened only when a call does reach it.
+      if (
+        fixtures !== undefined &&
+        (tool?.effect !== "read" || fixtures.some((f) => f.tool === name))
+      )
+        return;
       if (tool && tool.server.kind !== "builtin") await sessionFor(tool.server, signal);
     },
     async execute(call, signal, idempotencyKey) {
+      const answered = evalAnswer(call);
+      if (answered) return answered;
       const tool = byName.get(call.name);
       if (!tool) return errorResult(`unknown tool "${call.name}"`);
       if (tool.server.kind === "builtin") return runBuiltin(tool.tool, call, signal, judge);

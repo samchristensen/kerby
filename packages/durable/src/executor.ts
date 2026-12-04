@@ -107,6 +107,7 @@ const CLAIM_LOCKS: Readonly<Record<Queue, number>> = {
   index: 7_271_004,
   search: 7_271_005,
   reflect: 7_271_006,
+  evals: 7_271_007,
 };
 
 export function createTenantExecutor<Q extends Queue = "turns">(

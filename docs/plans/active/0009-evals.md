@@ -46,20 +46,20 @@ clearest trigger and an eval re-run is how it measures a lesson.
 
 ### E3 Running a suite
 
-- [ ] `packages/durable`: an `evals` queue (migration), tasks `run-eval { runId }` and `run-eval-case { runId, caseId }`;
+- [x] `packages/durable`: an `evals` queue (migration), tasks `run-eval { runId }` and `run-eval-case { runId, caseId }`;
   `services/worker`: the lane (`MAX_RUNNING_EVALS`, default 2, one per tenant), config key, handlers.
-- [ ] `run-eval` resolves the target once (version, label → version, or a draft revision), marks the run `running`, and
+- [x] `run-eval` resolves the target once (version, label → version, or a draft revision), marks the run `running`, and
   spawns one `run-eval-case` per case (idempotency `eval:<runId>:<caseId>`); the last case to finish completes the run
   with its totals.
-- [ ] `run-eval-case`: create a `kind = 'eval'` conversation from the target (variables from the case), seed its earlier
+- [x] `run-eval-case`: create a `kind = 'eval'` conversation from the target (variables from the case), seed its earlier
   messages, post the user message, and run the turn through `runTurn` (spawned on `turns`, awaited by the case task).
   Fixtures and the tool policy from ADR 0027 live in `services/worker/src/service/tools.ts`, keyed on the conversation's
   kind and the case's fixtures: a fixture answers without running; a `read` tool runs; a `write` tool without a fixture
   answers the "not run in an eval" error.
-- [ ] Deterministic checks (`services/worker/src/service/eval-checks.ts`, pure, unit-tested): `text` (`contains`,
+- [x] Deterministic checks (`services/worker/src/service/eval-checks.ts`, pure, unit-tested): `text` (`contains`,
   `not_contains`, `equals`, `regex` on the engine chosen above), `tool` (`called` with an args subset, `not_called`,
   `max_calls`), `outcome`. Each result says why: the text that was missing, the calls that were made.
-- [ ] Tests: a suite of three cases runs to a completed run with the right totals; a fixture answers in place of the tool
+- [x] Tests: a suite of three cases runs to a completed run with the right totals; a fixture answers in place of the tool
   and the tool's server sees no call; a write tool without a fixture never runs; a retried case task does not post its
   message twice; the regex engine rejects a backreference and a 1 001-character pattern.
 
@@ -127,3 +127,13 @@ intermediate messages, and anything that reflects (plan 0010).
   `eval_cases` when the table exists (a tenant one migration behind has none). Export parses through the file schema
   (schema key order) and sorts `args` keys, since jsonb keeps no key order; import compares cases the same way, keeps a
   changed case's id, and checks the quota on the whole change. `yaml` was already in the catalog (`packages/config`).
+- 2026-12-04 Open question, the regex engine: `re2js` 2.10.0 (2026-11-10, MIT, no dependencies, pure JS), in ADR 0005.
+  It refuses backreferences and lookaround at compile time; `(a+)+$` on 50 000 characters returns at once.
+- 2026-12-04 E3: the api resolves the target and stores the prompt body (model filled in) and the quota in the run when it
+  starts, rather than `run-eval` (an unknown label is a 404 at once, and the run row says what it ran from the first
+  moment); `run-eval` starts it and spawns the case tasks in one step. A case task snapshots the case (input, fixtures,
+  checks) into `eval_conversations` (`evals/0002`) in the transaction that makes its conversation, so the turn reads its
+  fixtures there and a mid-run edit changes nothing under way; it waits for the turn by polling `readTurnEnd` every 250 ms
+  (at most 15 minutes) while it holds its lease, the boring choice over adding Absurd's sleep to `RunContext`. A case
+  deleted after the run started is left out of its total. Semantic checks are left unevaluated (the case `errored`)
+  until E4.

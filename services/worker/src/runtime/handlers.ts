@@ -1,6 +1,7 @@
 import type { TenantContext } from "@kerby/db";
 import type { TaskHandlers } from "@kerby/durable";
 import { withTenant } from "@kerby/observability";
+import { runEval, runEvalCase } from "../service/evals.ts";
 import { runEmbedLesson, runExperiencePreview } from "../service/experience.ts";
 import { runIndexBackfill, runIndexConversation, runSearchTask } from "../service/indexing.ts";
 import { runJudgmentTask } from "../service/judgments.ts";
@@ -37,5 +38,8 @@ export function createHandlers(
       withTenant(ctx.tenantId, () => runProbeLesson(deps, ctx, params, run)),
     "ablate-lesson": (params, run) =>
       withTenant(ctx.tenantId, () => runAblateLesson(deps, ctx, params, run)),
+    "run-eval": (params, run) => withTenant(ctx.tenantId, () => runEval(deps, ctx, params, run)),
+    "run-eval-case": (params, run) =>
+      withTenant(ctx.tenantId, () => runEvalCase(deps, ctx, params, run)),
   });
 }

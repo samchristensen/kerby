@@ -198,8 +198,9 @@ flowchart LR
    connection pools: it reserves slots before a claim and never claims more than it can run, and a tenant that asks
    while the worker is full waits its turn (longest-waiting first), so a busy tenant cannot hold the slots against others.
    The same rules run in a lane per Absurd queue, each with its own limits: `turns` (above), `index` (one per tenant,
-   `MAX_RUNNING_INDEX_TASKS`), `search` (four per tenant, `MAX_RUNNING_SEARCHES`) and `reflect` (one per tenant,
-   `MAX_RUNNING_REFLECTIONS`), so search and reflection work never take a turn's slot.
+   `MAX_RUNNING_INDEX_TASKS`), `search` (four per tenant, `MAX_RUNNING_SEARCHES`), `reflect` (one per tenant,
+   `MAX_RUNNING_REFLECTIONS`) and `evals` (one per tenant, `MAX_RUNNING_EVALS`, default 2), so search, reflection and
+   eval work never take a turn's slot.
 2. **Rehydrate.** The task reads the conversation's messages from the tenant's index (bodies from S3) and starts a
    fresh in-memory harness with them as `AgentRun.history`. Workers hold no state, so any worker takes any turn. A tool
    call in the history without a persisted result is resolved first through `executeTool` (a cached step), never left to the harness.
@@ -318,6 +319,14 @@ flowchart LR
   the console, or dynamic registration), PKCE and the code exchange through the egress guard, keeping the pending flow in
   `tool_oauth_flows` for 10 minutes; the console's callback page finishes it; the tokens are sealed like any credential,
   and a worker refreshes them under a row lock on the secret (`CONSOLE_PUBLIC_URL` on the api, `PUBLIC_URL` on the console).
+
+- **Evals** ([ADR 0027](docs/adr/0027-evals.md)). Suites of test cases kept next to a chat prompt (`packages/evals`).
+  A run's target (a version, a label, the draft) is resolved when it starts and its prompt body stored with it;
+  `run-eval` (queue `evals`, a lane of one per tenant) spawns a `run-eval-case` per case, which makes a `kind = 'eval'`
+  conversation from that body, snapshots the case into `eval_conversations`, seeds the earlier messages, posts the user
+  message (the turn runs on `turns`, through the same `runTurn`), polls for the turn's outcome and records the checks'
+  result once; the result that completes the count completes the run. In an eval turn a call a fixture matches gets the
+  fixture and runs nothing, and a `write` tool with no fixture answers an error. A `regex` check runs on RE2 (`re2js`).
 
 Source of truth for a conversation is the tenant's index plus S3, never Absurd checkpoints: Absurd's retention
 cleanup may delete those. Checkpoint values stay small JSON (references, not bodies).

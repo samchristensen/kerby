@@ -62,6 +62,7 @@ const EvalFixtureSchema = z.object({
 
 /** The outcomes a turn ends with: `refused` is a turn the provider refused (a `failed` turn whose reason is that). */
 const EvalTurnOutcomeSchema = z.enum(["completed", "failed", "refused", "blocked"]);
+export type EvalTurnOutcome = z.infer<typeof EvalTurnOutcomeSchema>;
 
 const TextCheckSchema = z
   .object({
