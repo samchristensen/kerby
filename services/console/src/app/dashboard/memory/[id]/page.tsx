@@ -151,9 +151,9 @@ export default async function LessonPage({
           {lesson.status === "retired" ? null : (
             <Card title="Edit">
               <p className="mb-4 text-sm text-muted">
-                The same specificity check runs here and again on accept. Changing the cue clears
-                any stored embedding; accepting embeds it again when the tenant has an embedding
-                model.
+                The same specificity check runs here and again on accept. Saving a new cue embeds it
+                with the tenant&apos;s embedding model, so retrieval and the accept-time duplicate
+                check compare the cue as it reads now.
               </p>
               <LessonEditor key={lesson.updatedAt} lesson={lesson} />
             </Card>

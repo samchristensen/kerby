@@ -44,7 +44,7 @@ import {
 import { createTestControlDb } from "@kerby/control-plane/testing";
 import { appendTrace, notifyLive } from "@kerby/conversations";
 import { completeTurnWith, createTestTenant, type TestTenant } from "@kerby/conversations/testing";
-import { LISTEN_APPLICATION_NAME, TenantPools } from "@kerby/db";
+import { LISTEN_APPLICATION_NAME, type TenantDb, TenantPools } from "@kerby/db";
 import { createTenantExecutor, readTask, type TaskHandlers } from "@kerby/durable";
 import { createEgressFetch } from "@kerby/egress";
 import {
@@ -52,6 +52,7 @@ import {
   recordReflection,
   recordTurnExperience,
   retireLesson,
+  setLessonEmbedding,
   type UpsertLessonInput,
   upsertLesson,
 } from "@kerby/experience";
@@ -2166,6 +2167,43 @@ describe("reflections over http", () => {
   });
 });
 
+/**
+ * Answer every `embed-lesson` task of this tenant the way a worker would, until the test ends; `answer` decides what
+ * each embedding does (by default: no model, nothing stored). Returns the lesson ids it was asked to embed.
+ */
+function answerEmbeds(
+  db: TenantDb,
+  answer: (params: { lessonId: string; cueKey: string }) => Promise<{
+    embedded: boolean;
+    reason: string | null;
+  }> = async () => ({ embedded: false, reason: "the tenant has no embedding model" }),
+): string[] {
+  const asked: string[] = [];
+  let stopped = false;
+  const executor = createTenantExecutor(
+    db,
+    {
+      "embed-lesson": async (params) => {
+        asked.push(params.lessonId);
+        return answer(params);
+      },
+    },
+    { workerId: "embedder", queue: "search" },
+  );
+  const loop = (async () => {
+    while (!stopped) {
+      const [task] = (await executor.claim(1)).tasks;
+      if (task) await executor.execute(task);
+      else await sleep(20);
+    }
+  })();
+  cleanups.push(async () => {
+    stopped = true;
+    await loop;
+  });
+  return asked;
+}
+
 describe("experience lessons over http", () => {
   const lessonBody = (
     conversationId: string,
@@ -2185,6 +2223,7 @@ describe("experience lessons over http", () => {
   it("lists, reads, edits, accepts, rejects and retires lessons, with counts and admin scope", async () => {
     const h = await harness();
     const t = await h.tenant("acme");
+    const embeds = answerEmbeds(t.ctx.db);
     const conversation = await newConversation(h, t.secret);
     const good = await upsertLesson(t.ctx.db, lessonBody(conversation.id));
     const vague = await upsertLesson(
@@ -2221,6 +2260,8 @@ describe("experience lessons over http", () => {
       kind: "invariant",
       component: "tools",
     });
+    // A new cue is embedded at once, by a worker, so the next accept and retrieval compare the cue as it reads now.
+    expect(embeds).toEqual([good.lesson.id]);
 
     // The server runs the same lint as the console; a proposal that fails it never goes live.
     const linted = await h.call(
@@ -2307,6 +2348,62 @@ describe("experience lessons over http", () => {
     // Curating a lesson is tenant-wide: a key without `admin` cannot see the review loop.
     const reader = await h.integration(t.id, ["conversations"]);
     expect((await h.call(reader.secret, "GET", "/v1/experience/lessons")).status).toBe(403);
+  });
+});
+
+describe("embedding a lesson before its accept", () => {
+  it("embeds a cue without a vector first, so the duplicate check compares it, and asks again when no worker answers", async () => {
+    const h = await harness({ searchWaitMs: 300 });
+    const t = await h.tenant("acme");
+    const conversation = await newConversation(h, t.secret);
+    const body = (cue: string): UpsertLessonInput => ({
+      kind: "procedure",
+      component: "tools",
+      cue,
+      lesson: "Stop retrying the billing tool and explain the temporary rate limit.",
+      scope: "global",
+      verdict: "confounded",
+      confidence: 0.5,
+      evidence: { conversationId: conversation.id, seq: 1, kind: "adopted" },
+    });
+    const model = "fake/lesson";
+    await upsertLesson(t.ctx.db, {
+      ...body("When the billing tool returns a rate limit error"),
+      status: "live",
+      embedding: { model, vector: [1, 0, 0] },
+    });
+    const twin = await upsertLesson(t.ctx.db, body("If billing answers with a rate limit"));
+
+    // No worker answers: the accept cannot check the cue against the library, so it is refused for a retry.
+    const unanswered = await h.call(
+      t.secret,
+      "POST",
+      `/v1/experience/lessons/${twin.lesson.id}/accept`,
+    );
+    expect(unanswered.status).toBe(503);
+    expect((await codeOf(unanswered)).code).toBe("embedding_unavailable");
+
+    // A worker embeds the cue next to its live twin: the accept now sees the duplicate.
+    const asked = answerEmbeds(t.ctx.db, async ({ lessonId, cueKey }) => ({
+      embedded: await setLessonEmbedding(t.ctx.db, lessonId, cueKey, {
+        model,
+        vector: [0.99, 0.05, 0],
+      }),
+      reason: null,
+    }));
+    const duplicate = await h.call(
+      t.secret,
+      "POST",
+      `/v1/experience/lessons/${twin.lesson.id}/accept`,
+    );
+    expect(asked).toContain(twin.lesson.id);
+    expect(duplicate.status).toBe(400);
+    expect(await duplicate.json()).toMatchObject({
+      error: {
+        code: "lesson_lint",
+        problems: expect.arrayContaining([expect.objectContaining({ code: "already_known" })]),
+      },
+    });
   });
 });
 
@@ -2709,6 +2806,7 @@ describe("experience effect and evaluation over http", () => {
   it("drafts a chat prompt from an accepted system lesson, never a publish", async () => {
     const h = await harness();
     const t = await h.tenant("acme");
+    answerEmbeds(t.ctx.db);
     const turn = await finished(h, t);
     const made = await createPrompt(
       t.ctx.db,

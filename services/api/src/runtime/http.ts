@@ -185,6 +185,7 @@ import {
   type ApiDeps,
   ExperiencePreviewUnavailableError,
   InvalidReflectionTargetError,
+  LessonEmbeddingUnavailableError,
   LessonLintError,
   LookupRefusedError,
   NotFoundError,
@@ -361,6 +362,8 @@ export function createApiApp(deps: ApiDeps): FetchHandler {
               throw new HttpError(404, "not_found", error.message);
             if (error instanceof ExperiencePreviewUnavailableError)
               throw new HttpError(503, "preview_unavailable", error.message);
+            if (error instanceof LessonEmbeddingUnavailableError)
+              throw new HttpError(503, "embedding_unavailable", error.message);
             if (error instanceof ConversationFullError)
               throw new HttpError(413, "conversation_full", error.message);
             if (error instanceof StorageQuotaExceededError)

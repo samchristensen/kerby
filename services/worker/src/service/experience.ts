@@ -17,14 +17,18 @@ import {
   type ExperienceMode,
   formatLessonLine,
   formatLessonsBlock,
+  getLesson,
   type LessonRecord,
   MAX_LESSONS,
   type MatchedLesson,
   matchLessons,
   readExperienceSettings,
   scopesForConversation,
+  setLessonEmbedding,
+  updateExperienceSettings,
 } from "@kerby/experience";
 import { errorFields, log } from "@kerby/observability";
+import { readSearchSettings } from "@kerby/search";
 import type { WorkerDeps } from "../types/index.ts";
 import { openEmbedder } from "./indexing.ts";
 
@@ -175,4 +179,66 @@ export async function runExperiencePreview(
       line: formatLessonLine(lesson),
     })),
   };
+}
+
+/**
+ * Embed a lesson cue with the tenant's embedding model for lessons: the experience setting, else the search setting (and
+ * remember it). A missing model, a refusal or an outage is a reason, never a throw: the lesson stays matched by its words.
+ */
+export async function embedCue(
+  deps: WorkerDeps,
+  ctx: TenantContext,
+  cue: string,
+  signal: AbortSignal,
+  usageKey: string,
+): Promise<{ embedding: { model: string; vector: number[] } } | { reason: string }> {
+  const settings = await readExperienceSettings(ctx.db);
+  let model = settings.embeddingModel;
+  if (model === null) {
+    const search = await readSearchSettings(ctx.db);
+    model = search.embeddingModel;
+    if (model !== null) await updateExperienceSettings(ctx.db, { embeddingModel: model });
+  }
+  if (model === null) return { reason: "the tenant has no embedding model" };
+  const refused = (reason: string) => {
+    log("warn", "a lesson cue was not embedded", { reason });
+    return { reason };
+  };
+  const embedder = await openEmbedder(deps, ctx.tenantId, model);
+  if (embedder.type === "refused") return refused(embedder.error);
+  try {
+    const outcome = await embedder.embed([cue], signal, usageKey);
+    if (outcome.type === "refused") return refused(outcome.error);
+    const vector = outcome.vectors[0];
+    if (!vector) return refused("the provider returned no vector");
+    return { embedding: { model, vector } };
+  } catch (error) {
+    log("warn", "a lesson cue was not embedded", errorFields(error));
+    return { reason: "the embedding provider failed" };
+  }
+}
+
+/**
+ * The `embed-lesson` task body (ADR 0028): embed the lesson's cue as it is now, so the accept-time duplicate check and
+ * semantic retrieval have a vector. A cue that changed since the task was spawned is left to the newer task.
+ */
+export async function runEmbedLesson(
+  deps: WorkerDeps,
+  ctx: TenantContext,
+  params: TaskParams["embed-lesson"],
+  run: RunContext,
+): Promise<TaskResults["embed-lesson"]> {
+  const lesson = await getLesson(ctx.db, params.lessonId);
+  if (!lesson || lesson.cueKey !== params.cueKey) {
+    return { embedded: false, reason: "the lesson's cue changed since" };
+  }
+  // One step that stores the vector itself: the checkpoint holds the small result, never the vector.
+  return run.step("embed", async () => {
+    const outcome = await embedCue(deps, ctx, lesson.cue, run.signal, `lesson:${run.taskId}:cue`);
+    if ("reason" in outcome) return { embedded: false, reason: outcome.reason };
+    const stored = await setLessonEmbedding(ctx.db, lesson.id, params.cueKey, outcome.embedding);
+    return stored
+      ? { embedded: true, reason: null }
+      : { embedded: false, reason: "the lesson's cue changed since" };
+  });
 }

@@ -25,7 +25,7 @@ depend on it and can start at once.
 - [x] Retrieval: a similarity floor (`experience_settings.min_similarity`); keyword matching as an OR over the message's
   terms ranked by `ts_rank_cd`; unembedded lessons matched by keyword in the same query; tests with a full-sentence
   message and an unrelated lesson that must not appear.
-- [ ] Embed a lesson whenever its cue changes (accept, edit), through a worker task as preview does; the accept-time
+- [x] Embed a lesson whenever its cue changes (accept, edit), through a worker task as preview does; the accept-time
   "already known" check then always has a vector; fix the case file's copy.
 - [ ] Turn injection from one checkpointed `experience:block` step returning `{ mode, lessons: [{ id, revision }] }` (add
   `lessons.revision`); a retried turn rebuilds the same block from it; `uses` and the effect step use those ids. The block
@@ -127,3 +127,4 @@ retiring probe replay and ablation (they stay until evals have measured enough t
   private, sampling per class with reflection on by default, effect measured by evals, real keys in dev.
 - 2026-12-04 R0: tool-result keys hash `<taskId>:<callId>`; regression test reuses `call-1` across two turns (red before).
 - 2026-12-04 R0: `experience_settings.min_similarity` (0.35, `experience/0003`), settable by `PUT /v1/experience/settings`; keyword match is an OR of `plainto_tsquery` terms; with an embedding, lessons the model has not embedded match by word in the same query, ranked after semantic ones. The floor's measurement on a real model waits for a key (plan 0002 Blocked).
+- 2026-12-04 R0: `embed-lesson { lessonId, cueKey }` on the `search` lane; the api spawns it after a cue edit and before accepting a lesson with no vector, and waits `searchWaitMs`; no answer in time is a 503 `embedding_unavailable` on accept (the edit stands). No model or a refusal leaves the check to the text. A task for an older cue writes nothing. Also fixed the contracts test the floor commit broke.

@@ -1,7 +1,7 @@
 import type { TenantContext } from "@kerby/db";
 import type { TaskHandlers } from "@kerby/durable";
 import { withTenant } from "@kerby/observability";
-import { runExperiencePreview } from "../service/experience.ts";
+import { runEmbedLesson, runExperiencePreview } from "../service/experience.ts";
 import { runIndexBackfill, runIndexConversation, runSearchTask } from "../service/indexing.ts";
 import { runJudgmentTask } from "../service/judgments.ts";
 import { runAblateLesson, runProbeLesson } from "../service/probe.ts";
@@ -27,6 +27,8 @@ export function createHandlers(
       withTenant(ctx.tenantId, () => runSearchTask(deps, ctx, params, run)),
     "preview-experience": (params, run) =>
       withTenant(ctx.tenantId, () => runExperiencePreview(deps, ctx, params, run)),
+    "embed-lesson": (params, run) =>
+      withTenant(ctx.tenantId, () => runEmbedLesson(deps, ctx, params, run)),
     "sync-tool-server": (params, run) =>
       withTenant(ctx.tenantId, () => syncToolServer(deps, ctx, params, run)),
     "reflect-conversation": (params, run) =>

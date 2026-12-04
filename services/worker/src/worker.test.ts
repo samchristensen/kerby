@@ -3265,6 +3265,44 @@ describe("reflections (reflect-conversation)", () => {
     expect(usage.rows.map((row) => row.dedupe_key)).toContain(`reflection:${id}:cue`);
   });
 
+  it("embeds an edited lesson's cue (embed-lesson), and leaves a cue that changed again to its own task", async () => {
+    const h = await harness({
+      modelKeys: async () => "key-0123456789",
+      embeddings: [createFakeEmbeddings()],
+      echo: false,
+    });
+    const t = await h.tenant("acme");
+    await t.ctx.db.transaction((tx) => setEmbeddingModel(tx, "fake/lesson"));
+    const turn = await finishedTurn(h, t, "I want to cancel");
+    const { lesson } = await upsertLesson(t.ctx.db, {
+      kind: "procedure",
+      component: "tools",
+      cue: "When the billing tool returns a rate limit error",
+      lesson: "Stop retrying the billing tool and explain the temporary rate limit.",
+      scope: "global",
+      verdict: "confounded",
+      confidence: 0.5,
+      evidence: { conversationId: turn.id, seq: turn.seq, kind: "adopted" },
+    });
+    expect(lesson.embeddingModel).toBeNull();
+
+    const settledTask = (id: string) =>
+      eventually("the embed task", async () => {
+        const task = await readTask(t.ctx.db, "embed-lesson", id);
+        return task?.state === "completed" ? task : undefined;
+      });
+    const id = await h.spawn(t, "embed-lesson", { lessonId: lesson.id, cueKey: lesson.cueKey });
+    expect((await settledTask(id)).result).toEqual({ embedded: true, reason: null });
+    expect((await getLesson(t.ctx.db, lesson.id))?.embeddingModel).toBe("fake/lesson");
+
+    // A task spawned for an older cue writes nothing: the newer edit's task embeds the cue as it reads now.
+    const stale = await h.spawn(t, "embed-lesson", { lessonId: lesson.id, cueKey: "0".repeat(64) });
+    expect((await settledTask(stale)).result).toEqual({
+      embedded: false,
+      reason: "the lesson's cue changed since",
+    });
+  });
+
   it("records NO_ENTRY as a reflection with no lesson and asks for no verdict", async () => {
     const curated: Curated = { replies: ["NO_ENTRY"], runs: [] };
     const calls: JudgmentRequest[] = [];

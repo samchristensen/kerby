@@ -801,7 +801,7 @@ export async function countLessons(db: TenantQueryable): Promise<LessonCounts> {
 
 /**
  * @public Correct a lesson's cue, operation, kind, component or scope. A retired lesson is read-only. Editing the cue
- * clears a stored embedding, which described the old text; the next accept embeds the new cue (Plan 0008 E3).
+ * clears a stored embedding, which described the old text; the caller then embeds the new cue (`embed-lesson`, ADR 0028).
  */
 export async function updateLesson(
   db: TenantDb,
@@ -892,6 +892,29 @@ export async function updateLesson(
     if (!updated) throw new LessonNotFoundError("lesson not found");
     return lessonFromRow(updated);
   });
+}
+
+/**
+ * @public Store the embedding of a lesson's cue, only while its cue is still the one embedded (`cueKey`): an edit in
+ * between wins, and its own embed task writes the newer vector. True when it was stored (ADR 0028).
+ */
+export async function setLessonEmbedding(
+  db: TenantQueryable,
+  lessonId: string,
+  key: string,
+  embedding: { model: string; vector: readonly number[] },
+): Promise<boolean> {
+  if (!isUuid(lessonId)) return false;
+  const model = embedding.model.trim();
+  if (model.length === 0) {
+    throw new LessonValidationError("embedding model must be non-empty when embedding is set");
+  }
+  const { rowCount } = await db.query(
+    `update lessons set embedding = $3::halfvec, embedding_model = $4
+      where id = $1 and cue_key = $2`,
+    [lessonId, key, vectorLiteral(embedding.vector), model],
+  );
+  return (rowCount ?? 0) > 0;
 }
 
 /** The valid, distinct lesson ids of a counter update; an empty list changes nothing. */

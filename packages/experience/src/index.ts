@@ -65,6 +65,7 @@ export {
   recordReflection,
   recordTurnExperience,
   retireLesson,
+  setLessonEmbedding,
   supersedeLesson,
   type TurnExperienceInput,
   type UpdateExperienceSettingsInput,

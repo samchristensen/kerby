@@ -538,9 +538,16 @@ describe("experience library", () => {
       mode: "shadow" as const,
       curatorModel: null,
       embeddingModel: null,
+      minSimilarity: 0.35,
       updatedAt: null,
     };
     expect(ExperienceSettingsSchema.parse(settings)).toEqual(settings);
+    expect(UpdateExperienceSettingsRequestSchema.safeParse({ minSimilarity: 0.4 }).success).toBe(
+      true,
+    );
+    expect(UpdateExperienceSettingsRequestSchema.safeParse({ minSimilarity: 1.1 }).success).toBe(
+      false,
+    );
     expect(ExperienceSettingsSchema.safeParse({ ...settings, mode: "always" }).success).toBe(false);
     expect(UpdateExperienceSettingsRequestSchema.safeParse({ enabled: true }).success).toBe(true);
     expect(

@@ -24,6 +24,11 @@ export const TASKS = {
    */
   "preview-experience": { queue: "search" },
   /**
+   * Embed one lesson's cue after it changed (ADR 0028), with the tenant's key; the api waits for it before an accept's
+   * duplicate check, so it shares the interactive `search` lane.
+   */
+  "embed-lesson": { queue: "search" },
+  /**
    * Curate one finished turn into at most one lesson (ADR 0026): its own queue, so reflection never takes a turn's,
    * an index's or a search's slot.
    */
@@ -108,6 +113,8 @@ export type TaskParams = {
   "reflect-conversation": { conversationId: string; seq: number };
   /** Build the block the conversation's next turn would receive; the newest user message is the query (Plan 0008 E4). */
   "preview-experience": { conversationId: string };
+  /** Embed the lesson's cue, unless it changed again since (`cueKey` is the cue this task was spawned for). */
+  "embed-lesson": { lessonId: string; cueKey: string };
   /** Replay a turn without and with one lesson, compare the answers, and store a `contrast` evidence row (Plan 0008 E5). */
   "probe-lesson": { lessonId: string; conversationId: string; seq: number };
   /** Replay each conversation's newest user turn without and with one lesson and aggregate the comparisons (Plan 0008 E5). */
@@ -148,6 +155,8 @@ export type TaskResults = {
     block: string;
     lessons: { id: string; line: string }[];
   };
+  /** `embedded: false` with the reason when there is no model, the provider refused, or the cue changed again. */
+  "embed-lesson": { embedded: boolean; reason: string | null };
   /** `skipped` when the turn used a tool that is not read-only, or its tool is no longer offered (Plan 0008 E5). */
   "probe-lesson":
     | { outcome: "probed"; verdict: ProbeVerdict; evidenceId: string }

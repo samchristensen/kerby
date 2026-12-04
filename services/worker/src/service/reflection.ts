@@ -20,13 +20,11 @@ import {
   recordReflection,
   scopesForConversation,
   supersedeLesson,
-  updateExperienceSettings,
   upsertLesson,
 } from "@kerby/experience";
-import { errorFields, log } from "@kerby/observability";
-import { readSearchSettings } from "@kerby/search";
+import { log } from "@kerby/observability";
 import type { WorkerDeps } from "../types/index.ts";
-import { openEmbedder } from "./indexing.ts";
+import { embedCue } from "./experience.ts";
 import { runJudgment } from "./judgments.ts";
 import { readTurn, type Turn } from "./turn-read.ts";
 
@@ -263,48 +261,6 @@ async function judgeLesson(
   return { verdict, confidence };
 }
 
-/**
- * The tenant's embedding model for lesson cues: the experience setting, else the search setting (and remember it).
- * A provider refusal or outage leaves the lesson unembedded rather than failing the reflection (Plan 0008 E3).
- */
-async function embedCue(
-  deps: WorkerDeps,
-  ctx: TenantContext,
-  cue: string,
-  signal: AbortSignal,
-  usageKey: string,
-): Promise<{ model: string; vector: number[] } | null> {
-  const settings = await readExperienceSettings(ctx.db);
-  let model = settings.embeddingModel;
-  if (model === null) {
-    const search = await readSearchSettings(ctx.db);
-    model = search.embeddingModel;
-    if (model !== null) await updateExperienceSettings(ctx.db, { embeddingModel: model });
-  }
-  if (model === null) return null;
-  const embedder = await openEmbedder(deps, ctx.tenantId, model);
-  if (embedder.type === "refused") {
-    log("warn", "a lesson cue was not embedded", { reason: embedder.error });
-    return null;
-  }
-  try {
-    const outcome = await embedder.embed([cue], signal, usageKey);
-    if (outcome.type === "refused") {
-      log("warn", "a lesson cue was not embedded", { reason: outcome.error });
-      return null;
-    }
-    const vector = outcome.vectors[0];
-    if (!vector) {
-      log("warn", "a lesson cue was not embedded", { reason: "the provider returned no vector" });
-      return null;
-    }
-    return { model, vector };
-  } catch (error) {
-    log("warn", "a lesson cue was not embedded", errorFields(error));
-    return null;
-  }
-}
-
 /** Store the entry (or corroborate/supersede its cue slot) and record the reflection, once. */
 async function storeEntry(
   ctx: TenantContext,
@@ -389,13 +345,14 @@ export async function runReflection(
     }
     const { verdict, confidence } = await judgeLesson(deps, ctx, run, transcript, entry);
     // Embed before storing so the accept-time duplicate check has a neighbor to compare with.
-    const embedding = await embedCue(
+    const embedded = await embedCue(
       deps,
       ctx,
       entry.cue,
       run.signal,
       `reflection:${run.taskId}:cue`,
     );
+    const embedding = "embedding" in embedded ? embedded.embedding : null;
     const lessonId = await storeEntry(
       ctx,
       conversationId,

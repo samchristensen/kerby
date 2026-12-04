@@ -104,6 +104,11 @@ export class ExperiencePreviewUnavailableError extends Error {
   override name = "ExperiencePreviewUnavailableError";
 }
 
+/** A worker could not embed a lesson's cue in time, so its accept cannot check it against the library (ADR 0028). */
+export class LessonEmbeddingUnavailableError extends Error {
+  override name = "LessonEmbeddingUnavailableError";
+}
+
 /** A reflection named a seq that is not a user message, or no such turn: nothing to reflect on (ADR 0026). */
 export class InvalidReflectionTargetError extends Error {
   override name = "InvalidReflectionTargetError";

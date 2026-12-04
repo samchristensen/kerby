@@ -64,6 +64,7 @@ import {
   type ApiDeps,
   ExperiencePreviewUnavailableError,
   InvalidReflectionTargetError,
+  LessonEmbeddingUnavailableError,
   LessonLintError,
   NotFoundError,
   type Principal,
@@ -112,6 +113,9 @@ const AblationResultSchema = z.object({
     }),
   ),
 });
+
+/** A worker's answer to `embed-lesson` (ADR 0028). */
+const EmbedResultSchema = z.object({ embedded: z.boolean(), reason: z.string().nullable() });
 
 const ProbeParamsSchema = z.object({
   lessonId: z.uuid(),
@@ -238,6 +242,67 @@ export async function getExperienceLesson(ctx: TenantContext, id: string): Promi
 }
 
 /**
+ * Wait for a task a worker answers interactively (a preview, a cue's embedding), as `POST /v1/search` does: polled
+ * with backoff until `searchWaitMs`; `failed` or `timeout` otherwise.
+ */
+async function waitForTask(
+  deps: ApiDeps,
+  ctx: TenantContext,
+  name: "preview-experience" | "embed-lesson",
+  taskId: string,
+): Promise<{ state: "completed"; result: unknown } | { state: "failed" | "timeout" }> {
+  const deadline = Date.now() + deps.settings.searchWaitMs;
+  let pause = FIRST_PREVIEW_POLL_MS;
+  for (;;) {
+    const task = await readTask(ctx.db, name, taskId);
+    if (task?.state === "completed") return { state: "completed", result: task.result };
+    if (task === undefined || task.state === "failed" || task.state === "cancelled") {
+      return { state: "failed" };
+    }
+    const left = deadline - Date.now();
+    if (left <= 0) return { state: "timeout" };
+    await sleep(Math.min(pause, left));
+    pause = Math.min(pause * 2, MAX_PREVIEW_POLL_MS);
+  }
+}
+
+/**
+ * Embed a lesson's cue now (ADR 0028): only a worker can open the tenant's key, so this asks `embed-lesson` and waits
+ * briefly. `embedded: false` with a reason when there is no model or the provider refused; undefined when the worker
+ * did not answer in time.
+ */
+async function embedLesson(
+  deps: ApiDeps,
+  ctx: TenantContext,
+  lesson: { id: string; cueKey: string },
+): Promise<z.infer<typeof EmbedResultSchema> | undefined> {
+  // One attempt: the caller is waiting now, and the next accept or edit asks again.
+  const { taskId } = await ctx.db.transaction((tx) =>
+    spawnInTx(
+      tx,
+      "embed-lesson",
+      { lessonId: lesson.id, cueKey: lesson.cueKey },
+      { idempotencyKey: `embed:${randomUUID()}`, maxAttempts: 1, retry: { kind: "none" } },
+    ),
+  );
+  await hintTenantWork(deps.control, ctx.tenantId).catch((error: unknown) => {
+    log(
+      "warn",
+      "could not hint workers; the full sweep will find the embedding",
+      errorFields(error),
+    );
+  });
+  const waited = await waitForTask(deps, ctx, "embed-lesson", taskId);
+  if (waited.state !== "completed") return undefined;
+  const result = EmbedResultSchema.safeParse(waited.result);
+  if (!result.success) {
+    log("error", "an embed task completed with a malformed result", { taskId });
+    return undefined;
+  }
+  return result.data;
+}
+
+/**
  * `PATCH /v1/experience/lessons/:id`: correct the cue, operation, kind, component or scope. A retired lesson is
  * read-only. Audited by id only: a cue or a lesson never reaches the audit log (Plan 0008 E3).
  */
@@ -255,7 +320,15 @@ export async function updateExperienceLesson(
     ...(patch.lesson === undefined ? {} : { lesson: patch.lesson }),
     ...(patch.scope === undefined ? {} : { scope: patch.scope as LessonScope }),
   };
-  await updateLesson(ctx.db, id, update);
+  const before = await getLesson(ctx.db, id);
+  if (!before) throw new NotFoundError("lesson not found");
+  const updated = await updateLesson(ctx.db, id, update);
+  if (updated.cueKey !== before.cueKey) {
+    // The edit cleared the old cue's vector; embed the new one now. The edit stands either way: an accept embeds again.
+    const embedded = await embedLesson(deps, ctx, updated);
+    if (embedded === undefined)
+      log("warn", "an edited lesson's cue was not embedded in time", { lessonId: id });
+  }
   await audit(deps.control, {
     tenantId: principal.tenantId,
     actor: principal.actor,
@@ -318,6 +391,16 @@ export async function acceptExperienceLesson(
   if (!current) throw new NotFoundError("lesson not found");
   // Accepting a live lesson again changes nothing; an already-accepted row need not pass the duplicate check.
   if (current.status === "live") return lessonView(current);
+  // The duplicate check compares vectors, so a lesson without one (its cue was never embedded, or was edited) is
+  // embedded first. No model or a refusal leaves the check to the text; a worker that did not answer is a retry.
+  if (current.embeddingModel === null) {
+    const embedded = await embedLesson(deps, ctx, current);
+    if (embedded === undefined) {
+      throw new LessonEmbeddingUnavailableError(
+        "the lesson's cue could not be embedded in time to check it against the library; try again in a moment",
+      );
+    }
+  }
   const nearest = await findNearestLiveLessonTo(ctx.db, id);
   const problems: LintProblem[] = lintLesson({
     cue: current.cue,
@@ -750,36 +833,28 @@ export async function previewExperience(
     log("warn", "could not hint workers; the full sweep will find the preview", errorFields(error));
   });
 
-  const deadline = Date.now() + deps.settings.searchWaitMs;
-  let pause = FIRST_PREVIEW_POLL_MS;
-  for (;;) {
-    const task = await readTask(ctx.db, "preview-experience", taskId);
-    if (task?.state === "completed") {
-      const result = PreviewResultSchema.safeParse(task.result);
-      if (!result.success) {
-        log("error", "a preview task completed with a malformed result", { taskId });
-        throw new ExperiencePreviewUnavailableError("the preview could not be built");
-      }
-      return {
-        conversationId: query.conversationId,
-        seq: result.data.seq,
-        enabled: result.data.enabled,
-        mode: result.data.mode,
-        characters: result.data.block.length,
-        block: result.data.block,
-        lessons: result.data.lessons,
-      };
-    }
-    if (task === undefined || task.state === "failed" || task.state === "cancelled") {
-      throw new ExperiencePreviewUnavailableError("the preview could not be built");
-    }
-    const left = deadline - Date.now();
-    if (left <= 0) {
-      throw new ExperiencePreviewUnavailableError("the preview timed out; try again in a moment");
-    }
-    await sleep(Math.min(pause, left));
-    pause = Math.min(pause * 2, MAX_PREVIEW_POLL_MS);
+  const waited = await waitForTask(deps, ctx, "preview-experience", taskId);
+  if (waited.state !== "completed") {
+    throw new ExperiencePreviewUnavailableError(
+      waited.state === "timeout"
+        ? "the preview timed out; try again in a moment"
+        : "the preview could not be built",
+    );
   }
+  const result = PreviewResultSchema.safeParse(waited.result);
+  if (!result.success) {
+    log("error", "a preview task completed with a malformed result", { taskId });
+    throw new ExperiencePreviewUnavailableError("the preview could not be built");
+  }
+  return {
+    conversationId: query.conversationId,
+    seq: result.data.seq,
+    enabled: result.data.enabled,
+    mode: result.data.mode,
+    characters: result.data.block.length,
+    block: result.data.block,
+    lessons: result.data.lessons,
+  };
 }
 
 function settingsView(
