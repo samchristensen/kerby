@@ -75,3 +75,10 @@ embeddings and pgvector (ADR 0021), versioned prompts (ADR 0017), durable tasks 
   described there rather than changing this decision.
 - Not built: automatic prompt rewriting or publishing, replay of a turn that wrote (a non-read-only tool), cross-install
   sharing, any change to model weights.
+
+## Amendment: the reflection loop (2026-12-04)
+
+[ADR 0028](0028-reflection-loop.md) replaces the one-shot curator with a reflector agent and a curator agent, makes
+approval a toggle (human or automatic), turns reflection on by default behind sampling, replaces `superseded_by`,
+`verdict`, `confidence`, `wins` and `losses` with revisions, `observations` and eval-measured effect (ADR 0027), and makes
+every change to a lesson an event a person can read. Where the two disagree, 0028 holds.
