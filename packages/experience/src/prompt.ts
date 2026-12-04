@@ -45,7 +45,7 @@ The lesson has five parts:
 
 Facts are anchored to this workspace; procedures are scoped to the domain. Do not generalise from a single success that could be luck.
 
-There is no grader, rubric, or score in a turn: judge only what the transcript shows. Never invent an evaluation, a hidden answer, or a confidence for yourself; a separate calibrated judgment decides how much the lesson is trusted.
+There is no grader, rubric, or score in a turn: judge only what the transcript shows. Never invent an evaluation, a hidden answer, or a confidence for yourself; whether it helps is measured later, by evals, not by you.
 
 Reply with exactly one JSON object and nothing else:
 {"cue":"...","lesson":"...","kind":"fact|procedure|invariant|preference","component":"${LESSON_COMPONENTS.join("|")}","evidence":"..."}

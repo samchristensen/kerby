@@ -1,4 +1,4 @@
-// Retrieval for the experience library (ADR 0026, 0028): live, non-superseded, in-scope lessons only, ranked by cosine
+// Retrieval for the experience library (ADR 0026, 0028): live, in-scope lessons only, ranked by cosine
 // similarity over `cue` above a floor, with lessons the model has not embedded (or every lesson, without an embedding)
 // matched by any of the turn's words; bounded by `limit` and a hard character budget that drops whole lines and never
 // truncates.
@@ -82,7 +82,7 @@ export function formatExperienceBlock(
 }
 
 /**
- * @public Retrieve live, non-superseded, in-scope lessons matching `query`.
+ * @public Retrieve live, in-scope lessons matching `query`, ranked by similarity, then matched words, then `observations`.
  * Exact scan (no ANN index yet, per ADR 0026). Drops whole lines that would exceed `maxChars`.
  */
 export async function matchLessons(
@@ -125,7 +125,7 @@ export async function matchLessons(
   if (query.components !== undefined && query.components.length === 0) return [];
 
   const params: unknown[] = [query.scopes];
-  let where = "status = 'live' and superseded_by is null and scope = any($1::text[])";
+  let where = "status = 'live' and scope = any($1::text[])";
 
   if (query.components !== undefined) {
     params.push(query.components);
@@ -178,7 +178,7 @@ export async function matchLessons(
          from lessons
         where ${where}
      ) matched
-      order by similarity desc nulls last, keyword_rank desc, confidence desc, uses desc, id asc
+      order by similarity desc nulls last, keyword_rank desc, observations desc, uses desc, id asc
       limit $${limitParam}`,
     params,
   );
@@ -223,7 +223,6 @@ export async function findNearestLiveLesson(
     `select id, cue, (1.0 - (embedding <=> $1::halfvec))::float8 as similarity
        from lessons
       where status = 'live'
-        and superseded_by is null
         and scope = $2
         and component = $3
         and embedding is not null

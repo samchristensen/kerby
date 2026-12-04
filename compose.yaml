@@ -31,6 +31,8 @@ x-kerby-env: &kerby-env
   # Development only: the scripted model answers (a real one: see ARCHITECTURE.md#local-stack). Production refuses it.
   KERBY_ENVIRONMENT: development
   KERBY_FAKE_MODEL: ${KERBY_FAKE_MODEL:-1}
+  # A lesson the curator accepts goes live at once here; a person approves each by default elsewhere (ADR 0028).
+  EXPERIENCE_APPROVAL: ${KERBY_EXPERIENCE_APPROVAL:-auto}
   DEFAULT_MODEL: ${KERBY_DEFAULT_MODEL:-fake/fake-1}
   KEYLESS_PROVIDERS: ${KERBY_KEYLESS_PROVIDERS:-fake}
   # Conversations may name the built-in `kerby/echo` tool.

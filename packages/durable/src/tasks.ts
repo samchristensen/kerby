@@ -148,11 +148,10 @@ export type TaskResults = {
   // biome-ignore lint/suspicious/noConfusingVoidType: as for run-turn.
   "sync-tool-server": void;
   /**
-   * The lesson the curator proposed, or `no_entry` when it found nothing that isolates. `lessonId` is null for
-   * `no_entry` (ADR 0026).
+   * How the reflection ended (ADR 0028): `recorded` with its lesson, or why not; `lessonId` is null unless recorded.
    */
   "reflect-conversation": {
-    outcome: "entry" | "no_entry";
+    outcome: "recorded" | "declined" | "nothing_proposed" | "failed" | "error";
     lessonId: string | null;
   };
   /** The formatted block, its lessons in order, and the settings in force when it was built (Plan 0008 E4). */

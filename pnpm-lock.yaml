@@ -583,6 +583,9 @@ importers:
       '@kerby/events':
         specifier: workspace:*
         version: link:../../packages/events
+      '@kerby/experience':
+        specifier: workspace:*
+        version: link:../../packages/experience
       '@kerby/observability':
         specifier: workspace:*
         version: link:../../packages/observability

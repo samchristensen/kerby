@@ -19,6 +19,7 @@ import {
   LessonSchema,
   ListAvailableToolsResponseSchema,
   ListIntegrationsResponseSchema,
+  ListLessonEventsResponseSchema,
   ListLessonsResponseSchema,
   ListToolServersResponseSchema,
   MAX_CONVERSATION_TOOLS,
@@ -2246,8 +2247,7 @@ describe("experience lessons over http", () => {
     cue: "When the billing tool returns a rate limit error",
     lesson: "Stop retrying the billing tool and explain the temporary rate limit.",
     scope: "global",
-    verdict: "confounded",
-    confidence: 0.5,
+    actor: "user:test",
     evidence: { conversationId, seq: 1, kind: "adopted" },
     ...overrides,
   });
@@ -2325,6 +2325,26 @@ describe("experience lessons over http", () => {
     );
     expect(accepted.status).toBe(200);
     expect(LessonSchema.parse(await accepted.json()).status).toBe("live");
+    // Its timeline: each change with who made it, the person's actor included (ADR 0028).
+    const timeline = await h.call(
+      t.secret,
+      "GET",
+      `/v1/experience/lessons/${good.lesson.id}/events`,
+    );
+    expect(
+      ListLessonEventsResponseSchema.parse(await timeline.json()).events.map((e) => [
+        e.type,
+        e.actor,
+      ]),
+    ).toEqual([
+      ["created", "user:test"],
+      ["edited", `key:${t.key.id}`],
+      ["accepted", `key:${t.key.id}`],
+    ]);
+    expect(
+      (await h.call(t.secret, "GET", `/v1/experience/lessons/${crypto.randomUUID()}/events`))
+        .status,
+    ).toBe(404);
     expect(
       ListLessonsResponseSchema.parse(
         await (await h.call(t.secret, "GET", "/v1/experience/lessons")).json(),
@@ -2413,8 +2433,7 @@ describe("embedding a lesson before its accept", () => {
       cue,
       lesson: "Stop retrying the billing tool and explain the temporary rate limit.",
       scope: "global",
-      verdict: "confounded",
-      confidence: 0.5,
+      actor: "user:test",
       evidence: { conversationId: conversation.id, seq: 1, kind: "adopted" },
     });
     const model = "fake/lesson";
@@ -2469,66 +2488,98 @@ describe("experience settings and preview over http", () => {
     lesson: "Check the plan before refunding; the refund tool is the system's.",
     scope: "global",
     status: "live",
-    verdict: "confounded",
-    confidence: 0.6,
+    actor: "user:test",
     evidence: { conversationId, seq: 1, kind: "adopted" },
     ...overrides,
   });
 
-  it("defaults off and shadow, turns on behind admin, and audits the switch", async () => {
+  it("defaults to reflection on and injection off, changes only what is named behind admin, and audits it", async () => {
     const h = await harness();
     const t = await h.tenant("acme");
     const settings = await h.call(t.secret, "GET", "/v1/experience/settings");
     expect(settings.status).toBe(200);
     expect(ExperienceSettingsSchema.parse(await settings.json())).toEqual({
-      enabled: false,
+      reflectionEnabled: true,
+      injectionEnabled: false,
       mode: "shadow",
+      approval: "human",
+      reflectorModel: null,
+      reflectorReasoning: null,
       curatorModel: null,
+      curatorReasoning: null,
       embeddingModel: null,
       minSimilarity: 0.35,
+      failedCheckRate: 1,
+      signalRate: 1,
+      passedRate: 0,
       updatedAt: null,
     });
 
     const put = await h.call(t.secret, "PUT", "/v1/experience/settings", {
-      enabled: true,
+      injectionEnabled: true,
       mode: "inject",
+      approval: "auto",
+      curatorModel: "openai/gpt-5",
+      curatorReasoning: "high",
+      passedRate: 0.05,
     });
     expect(put.status).toBe(200);
     expect(ExperienceSettingsSchema.parse(await put.json())).toMatchObject({
-      enabled: true,
+      reflectionEnabled: true,
+      injectionEnabled: true,
       mode: "inject",
+      approval: "auto",
+      curatorModel: "openai/gpt-5",
+      curatorReasoning: "high",
+      passedRate: 0.05,
     });
-    expect(
-      ExperienceSettingsSchema.parse(
-        await (await h.call(t.secret, "GET", "/v1/experience/settings")).json(),
-      ),
-    ).toMatchObject({ enabled: true, mode: "inject" });
+    // Off is one switch away, and leaves the rest as it was.
+    const off = await h.call(t.secret, "PUT", "/v1/experience/settings", {
+      reflectionEnabled: false,
+    });
+    expect(await off.json()).toMatchObject({ reflectionEnabled: false, injectionEnabled: true });
 
-    const audit = await h.control.db.query<{ action: string; detail: unknown }>(
-      "select action, detail from audit_log where tenant_id = $1 and action = 'experience.settings.put'",
+    const audit = await h.control.db.query<{ detail: unknown }>(
+      "select detail from audit_log where tenant_id = $1 and action = 'experience.settings.put' order by id",
       [t.id],
     );
     expect(audit.rows).toEqual([
       {
-        action: "experience.settings.put",
-        detail: { enabled: true, mode: "inject", minSimilarity: 0.35 },
+        detail: {
+          fields: "approval,curatorModel,curatorReasoning,injectionEnabled,mode,passedRate",
+          reflectionEnabled: true,
+          injectionEnabled: true,
+          mode: "inject",
+          approval: "auto",
+        },
+      },
+      {
+        detail: {
+          fields: "reflectionEnabled",
+          reflectionEnabled: false,
+          injectionEnabled: true,
+          mode: "inject",
+          approval: "auto",
+        },
       },
     ]);
     const floor = await h.call(t.secret, "PUT", "/v1/experience/settings", { minSimilarity: 0.5 });
     expect(await floor.json()).toMatchObject({ minSimilarity: 0.5 });
-    expect(
-      (await h.call(t.secret, "PUT", "/v1/experience/settings", { minSimilarity: 2 })).status,
-    ).toBe(400);
-
-    expect((await h.call(t.secret, "PUT", "/v1/experience/settings", {})).status).toBe(400);
-    expect(
-      (await h.call(t.secret, "PUT", "/v1/experience/settings", { mode: "always" })).status,
-    ).toBe(400);
-    // Injection is tenant-wide: a key without `admin` cannot read or change it.
+    for (const bad of [
+      { minSimilarity: 2 },
+      {},
+      { mode: "always" },
+      { passedRate: 1.5 },
+      { approval: "maybe" },
+    ]) {
+      expect((await h.call(t.secret, "PUT", "/v1/experience/settings", bad)).status).toBe(400);
+    }
+    // The settings are tenant-wide: a key without `admin` cannot read or change them.
     const reader = await h.integration(t.id, ["conversations"]);
     expect((await h.call(reader.secret, "GET", "/v1/experience/settings")).status).toBe(403);
     expect(
-      (await h.call(reader.secret, "PUT", "/v1/experience/settings", { enabled: true })).status,
+      (await h.call(reader.secret, "PUT", "/v1/experience/settings", { injectionEnabled: true }))
+        .status,
     ).toBe(403);
   });
 
@@ -2615,8 +2666,7 @@ describe("experience effect and evaluation over http", () => {
     lesson: "Check the plan before refunding; the refund tool is the system's.",
     scope: "global",
     status: "live",
-    verdict: "confounded",
-    confidence: 0.6,
+    actor: "user:test",
     evidence: { conversationId, seq: 1, kind: "adopted" },
     ...overrides,
   });
@@ -2631,24 +2681,28 @@ describe("experience effect and evaluation over http", () => {
     return { id: conversation.id, seq: 1 };
   }
 
-  it("reports admission, confounding, injection, stale lessons and contradictions", async () => {
+  it("reports how reflections ended, injection, stale lessons and refinements waiting", async () => {
     const h = await harness();
     const t = await h.tenant("acme");
     const turn = await finished(h, t);
-    await recordReflection(t.ctx.db, { conversationId: turn.id, seq: 1, outcome: "no_entry" });
+    await recordReflection(t.ctx.db, {
+      conversationId: turn.id,
+      seq: 1,
+      outcome: "nothing_proposed",
+    });
     const lesson = (await upsertLesson(t.ctx.db, lessonBody(turn.id))).lesson;
     await recordReflection(t.ctx.db, {
       conversationId: turn.id,
       seq: 3,
-      outcome: "entry",
+      outcome: "recorded",
       lessonId: lesson.id,
     });
     await recordTurnExperience(t.ctx.db, {
       conversationId: turn.id,
       seq: 5,
       mode: "inject",
-      lessons: 1,
-      characters: 84,
+      lessons: [{ id: lesson.id, revision: 1 }],
+      block: "x".repeat(84),
     });
     const proposal = (
       await upsertLesson(
@@ -2665,8 +2719,14 @@ describe("experience effect and evaluation over http", () => {
     const response = await h.call(t.secret, "GET", "/v1/experience/effect");
     expect(response.status).toBe(200);
     const effect = ExperienceEffectSchema.parse(await response.json());
-    expect(effect.admission).toEqual({ total: 2, entries: 1, noEntries: 1, rate: 0.5 });
-    expect(effect.confounding).toEqual({ lessons: 2, confounded: 2, share: 1 });
+    expect(effect.admission).toEqual({
+      total: 2,
+      recorded: 1,
+      declined: 0,
+      nothingProposed: 1,
+      failed: 0,
+      rate: 0.5,
+    });
     expect(effect.injection).toMatchObject({
       turns: 1,
       injectedTurns: 1,
@@ -2676,7 +2736,7 @@ describe("experience effect and evaluation over http", () => {
     });
     expect(effect.staleDays).toBe(30);
     expect(effect.stale.map((row) => row.id)).toEqual([]);
-    expect(effect.contradictions).toEqual([]);
+    expect(effect.pendingRevisions).toEqual([]);
     expect(proposal.id).not.toBe(lesson.id);
 
     // The effect view is tenant-wide: a key without admin cannot read it.
@@ -2758,7 +2818,7 @@ describe("experience effect and evaluation over http", () => {
     expect(busy.status).toBe(409);
 
     // A retired lesson is read-only.
-    await retireLesson(t.ctx.db, lesson.id);
+    await retireLesson(t.ctx.db, lesson.id, { actor: "user:test" });
     expect(
       (
         await h.call(t.secret, "POST", `/v1/experience/lessons/${lesson.id}/probe`, {

@@ -1,7 +1,7 @@
-// Repository for the experience library tables (ADR 0026).
-// Every write that creates a lesson requires an evidence reference; retiring or superseding keeps the historical row
-// while freeing the active `(scope, component, cue_key)` slot.
-import { randomUUID } from "node:crypto";
+// Repository for the experience library tables (ADR 0026, 0028).
+// A lesson is created with evidence or not at all; its text is versioned (`lesson_revisions`); every change to it writes
+// a `lesson_events` row in the same transaction, with the actor and the before and after. Retiring keeps the row and
+// frees its `(scope, component, cue_key)` slot; nothing takes a live lesson out of retrieval without an event.
 import { isUuid, type TenantDb, type TenantQueryable } from "@kerby/db";
 import { errorCode } from "@kerby/observability";
 import {
@@ -12,6 +12,8 @@ import {
   LessonValidationError,
 } from "./errors.ts";
 import {
+  APPROVALS,
+  type Approval,
   cueKey,
   EVIDENCE_KINDS,
   type EvidenceKind,
@@ -23,19 +25,22 @@ import {
   isLessonScope,
   LESSON_COMPONENTS,
   LESSON_KINDS,
-  LESSON_VERDICTS,
   type LessonComponent,
+  type LessonEventRecord,
+  type LessonEventType,
   type LessonEvidenceRecord,
   type LessonKind,
   type LessonRecord,
   type LessonScope,
   type LessonStatus,
-  type LessonVerdict,
+  type LessonText,
   type LessonWithEvidence,
   MAX_CUE_TEXT,
   MAX_LESSON_TEXT,
   MAX_LESSONS,
+  REASONING_LEVELS,
   REFLECTION_OUTCOMES,
+  type ReasoningLevel,
   type ReflectionOutcome,
   type ReflectionRecord,
   STALE_LESSON_DAYS,
@@ -50,20 +55,15 @@ export type EvidenceInput = {
   edit?: Record<string, unknown> | null;
 };
 
-/** @public Input for creating or upserting a lesson (ADR 0026). */
-export type UpsertLessonInput = {
-  kind: LessonKind;
-  component: LessonComponent;
-  cue: string;
-  lesson: string;
-  scope: LessonScope;
+/** @public Input for creating a lesson, or corroborating the one in its cue's slot (ADR 0026, 0028). */
+export type UpsertLessonInput = LessonText & {
   /** Defaults to `"proposed"`; retired lessons cannot be created directly. */
   status?: Exclude<LessonStatus, "retired">;
-  verdict: LessonVerdict;
-  confidence: number;
   embedding?: { model: string; vector: readonly number[] } | null;
   /** Required: a lesson without an evidence row is refused by the repo (ADR 0026). */
   evidence: EvidenceInput;
+  /** Who made it: `reflection:<id>`, `curator`, `user:<id>`, `key:<id>`, ... (ADR 0028). */
+  actor: string;
 };
 
 /** @public Filter options for `listLessons` (Plan 0008 E1, E3). */
@@ -72,8 +72,6 @@ export type ListLessonsFilter = {
   kind?: LessonKind;
   component?: LessonComponent;
   scope?: LessonScope;
-  /** When false (default), superseded lessons are hidden. */
-  includeSuperseded?: boolean;
   limit?: number;
 };
 
@@ -98,30 +96,25 @@ export type LessonCounts = {
   retired: number;
 };
 
-/** @public What one finished turn's injection measured (Plan 0008 E5): its block's size and line count. */
+/** @public What one finished turn's injection was: the lessons by id and revision, and the exact block (ADR 0028). */
 export type TurnExperienceInput = {
   conversationId: string;
   seq: number;
   mode: ExperienceMode;
-  lessons: number;
-  characters: number;
+  lessons: readonly { id: string; revision: number }[];
+  /** The block the turn saw (or, in shadow, would have seen); empty when no lesson matched. */
+  block: string;
 };
 
-/** @public The admission gate's record: reflections that proposed a lesson, over every attempt (Plan 0008 E5). */
+/** @public Reflections that recorded a lesson, over every attempt (Plan 0008 E5, ADR 0028). */
 export type ExperienceAdmission = {
   total: number;
-  entries: number;
-  noEntries: number;
-  /** Entries divided by attempts; null before the first reflection. */
+  recorded: number;
+  declined: number;
+  nothingProposed: number;
+  failed: number;
+  /** Recorded divided by attempts; null before the first reflection. */
   rate: number | null;
-};
-
-/** @public How many lessons carry the honest `confounded` verdict (Plan 0008 E5). */
-export type ExperienceConfounding = {
-  lessons: number;
-  confounded: number;
-  /** Confounded divided by lessons; null with no lesson. */
-  share: number | null;
 };
 
 /** @public What injection cost over the window: characters per turn, and turns with something injected (Plan 0008 E5). */
@@ -137,20 +130,14 @@ export type ExperienceInjection = {
   days: number;
 };
 
-/** @public A lesson a contradiction replaced, whose replacement a person has not accepted or rejected yet (Plan 0008 E5). */
-export type ExperienceContradiction = {
-  superseded: LessonRecord;
-  replacement: LessonRecord;
-};
-
-/** @public `GET /v1/experience/effect`: the library's measured effect at a glance (Plan 0008 E5). */
+/** @public `GET /v1/experience/effect`: the library's measured effect at a glance (Plan 0008 E5, ADR 0028). */
 export type ExperienceEffect = {
   admission: ExperienceAdmission;
-  confounding: ExperienceConfounding;
   injection: ExperienceInjection;
   /** Live lessons with no application in `STALE_LESSON_DAYS` (never used, or last used before that). */
   stale: LessonRecord[];
-  contradictions: ExperienceContradiction[];
+  /** Lessons with a refinement waiting for a person. */
+  pendingRevisions: LessonRecord[];
   staleDays: number;
 };
 
@@ -163,13 +150,21 @@ export type UpdateLessonInput = {
   scope?: LessonScope | undefined;
 };
 
-/** @public Partial update for `experience_settings` (Plan 0008 E4). */
+/** @public Partial update for `experience_settings` (Plan 0008 E4, ADR 0028). */
 export type UpdateExperienceSettingsInput = {
-  enabled?: boolean;
+  reflectionEnabled?: boolean;
+  injectionEnabled?: boolean;
   mode?: ExperienceMode;
+  approval?: Approval;
+  reflectorModel?: string | null;
+  reflectorReasoning?: ReasoningLevel | null;
   curatorModel?: string | null;
+  curatorReasoning?: ReasoningLevel | null;
   embeddingModel?: string | null;
   minSimilarity?: number;
+  failedCheckRate?: number;
+  signalRate?: number;
+  passedRate?: number;
 };
 
 type LessonRow = {
@@ -181,12 +176,9 @@ type LessonRow = {
   scope: LessonScope;
   status: LessonStatus;
   revision: number;
-  verdict: LessonVerdict;
-  confidence: number;
+  pending_revision: number | null;
+  observations: number;
   uses: number;
-  wins: number;
-  losses: number;
-  superseded_by: string | null;
   embedding_model: string | null;
   cue_key: string;
   retired_reason: string | null;
@@ -211,25 +203,52 @@ type ReflectionRow = {
   seq: number;
   outcome: ReflectionOutcome;
   lesson_id: string | null;
+  reflection_conversation_id: string | null;
+  error: string | null;
   created_at: Date;
 };
 
 type SettingsRow = {
-  enabled: boolean;
+  reflection_enabled: boolean;
+  injection_enabled: boolean;
   mode: ExperienceMode;
+  approval: Approval;
+  reflector_model: string | null;
+  reflector_reasoning: ReasoningLevel | null;
   curator_model: string | null;
+  curator_reasoning: ReasoningLevel | null;
   embedding_model: string | null;
   min_similarity: number;
+  failed_check_rate: number;
+  signal_rate: number;
+  passed_rate: number;
   updated_at: Date | null;
 };
 
-export const LESSON_COLUMNS = `id, kind, component, cue, lesson, scope, status, revision, verdict, confidence,
-  uses, wins, losses, superseded_by, embedding_model, cue_key, retired_reason, last_used_at, created_at, updated_at`;
+type EventRow = {
+  id: string;
+  lesson_id: string;
+  type: LessonEventType;
+  actor: string;
+  conversation_id: string | null;
+  seq: number | null;
+  revision: number | null;
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+  created_at: Date;
+};
+
+export const LESSON_COLUMNS = `id, kind, component, cue, lesson, scope, status, revision, pending_revision, observations,
+  uses, embedding_model, cue_key, retired_reason, last_used_at, created_at, updated_at`;
 
 const EVIDENCE_COLUMNS = "id, lesson_id, conversation_id, seq, kind, edit, created_at";
-const REFLECTION_COLUMNS = "id, conversation_id, seq, outcome, lesson_id, created_at";
-const SETTINGS_COLUMNS =
-  "enabled, mode, curator_model, embedding_model, min_similarity, updated_at";
+const REFLECTION_COLUMNS =
+  "id, conversation_id, seq, outcome, lesson_id, reflection_conversation_id, error, created_at";
+const SETTINGS_COLUMNS = `reflection_enabled, injection_enabled, mode, approval, reflector_model, reflector_reasoning,
+  curator_model, curator_reasoning, embedding_model, min_similarity, failed_check_rate, signal_rate, passed_rate,
+  updated_at`;
+const EVENT_COLUMNS =
+  "id, lesson_id, type, actor, conversation_id, seq, revision, before, after, created_at";
 
 export function lessonFromRow(row: LessonRow): LessonRecord {
   return {
@@ -241,12 +260,9 @@ export function lessonFromRow(row: LessonRow): LessonRecord {
     scope: row.scope,
     status: row.status,
     revision: row.revision,
-    verdict: row.verdict,
-    confidence: row.confidence,
+    pendingRevision: row.pending_revision,
+    observations: row.observations,
     uses: row.uses,
-    wins: row.wins,
-    losses: row.losses,
-    supersededBy: row.superseded_by,
     embeddingModel: row.embedding_model,
     cueKey: row.cue_key,
     retiredReason: row.retired_reason,
@@ -275,19 +291,91 @@ function reflectionFromRow(row: ReflectionRow): ReflectionRecord {
     seq: row.seq,
     outcome: row.outcome,
     lessonId: row.lesson_id,
+    reflectionConversationId: row.reflection_conversation_id,
+    error: row.error,
     createdAt: row.created_at,
   };
 }
 
 function settingsFromRow(row: SettingsRow): ExperienceSettingsRecord {
   return {
-    enabled: row.enabled,
+    reflectionEnabled: row.reflection_enabled,
+    injectionEnabled: row.injection_enabled,
     mode: row.mode,
+    approval: row.approval,
+    reflectorModel: row.reflector_model,
+    reflectorReasoning: row.reflector_reasoning,
     curatorModel: row.curator_model,
+    curatorReasoning: row.curator_reasoning,
     embeddingModel: row.embedding_model,
     minSimilarity: row.min_similarity,
+    failedCheckRate: row.failed_check_rate,
+    signalRate: row.signal_rate,
+    passedRate: row.passed_rate,
     updatedAt: row.updated_at,
   };
+}
+
+function eventFromRow(row: EventRow): LessonEventRecord {
+  return {
+    id: Number(row.id),
+    lessonId: row.lesson_id,
+    type: row.type,
+    actor: row.actor,
+    conversationId: row.conversation_id,
+    seq: row.seq,
+    revision: row.revision,
+    before: row.before,
+    after: row.after,
+    createdAt: row.created_at,
+  };
+}
+
+/** A lesson's text and state, as an event's before and after quote it. */
+const snapshot = (row: Pick<LessonRow, keyof LessonText | "status">) => ({
+  kind: row.kind,
+  component: row.component,
+  cue: row.cue,
+  lesson: row.lesson,
+  scope: row.scope,
+  status: row.status,
+});
+
+function validateActor(actor: string): string {
+  const trimmed = actor.trim();
+  if (trimmed.length === 0 || trimmed.length > 200) {
+    throw new LessonValidationError("an actor names who made the change, in 1 to 200 characters");
+  }
+  return trimmed;
+}
+
+/** Append one event to a lesson's timeline, in the caller's transaction (ADR 0028). */
+async function insertEvent(
+  tx: TenantQueryable,
+  input: {
+    lessonId: string;
+    type: LessonEventType;
+    actor: string;
+    source?: { conversationId: string; seq: number } | undefined;
+    revision?: number | null;
+    before?: Record<string, unknown> | null;
+    after?: Record<string, unknown> | null;
+  },
+): Promise<void> {
+  await tx.query(
+    `insert into lesson_events (lesson_id, type, actor, conversation_id, seq, revision, before, after)
+     values ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)`,
+    [
+      input.lessonId,
+      input.type,
+      input.actor,
+      input.source?.conversationId ?? null,
+      input.source?.seq ?? null,
+      input.revision ?? null,
+      input.before == null ? null : JSON.stringify(input.before),
+      input.after == null ? null : JSON.stringify(input.after),
+    ],
+  );
 }
 
 function validateEvidence(evidence: EvidenceInput | null | undefined): EvidenceInput {
@@ -306,31 +394,13 @@ function validateEvidence(evidence: EvidenceInput | null | undefined): EvidenceI
   return evidence;
 }
 
-type ValidatedLesson = {
-  kind: LessonKind;
-  component: LessonComponent;
-  cue: string;
-  lesson: string;
-  scope: LessonScope;
-  status: Exclude<LessonStatus, "retired">;
-  verdict: LessonVerdict;
-  confidence: number;
-  embeddingLiteral: string | null;
-  embeddingModel: string | null;
-  key: string;
-  evidence: EvidenceInput;
-};
-
-function validateLessonInput(input: UpsertLessonInput): ValidatedLesson {
-  const evidence = validateEvidence(input.evidence);
+/** A lesson's text, checked at the boundary: known kind and component, cue and lesson within their caps, a scope. */
+function validateText(input: LessonText): LessonText {
   if (!LESSON_KINDS.includes(input.kind)) {
     throw new LessonValidationError(`unknown lesson kind "${String(input.kind)}"`);
   }
   if (!LESSON_COMPONENTS.includes(input.component)) {
     throw new LessonValidationError(`unknown lesson component "${String(input.component)}"`);
-  }
-  if (!LESSON_VERDICTS.includes(input.verdict)) {
-    throw new LessonValidationError(`unknown lesson verdict "${String(input.verdict)}"`);
   }
   const cue = input.cue.trim();
   if (cue.length === 0 || cue.length > MAX_CUE_TEXT) {
@@ -349,14 +419,24 @@ function validateLessonInput(input: UpsertLessonInput): ValidatedLesson {
       'scope must be "global", "prompt:<name>", or "user:<externalUserId>"',
     );
   }
+  return { kind: input.kind, component: input.component, cue, lesson, scope: input.scope };
+}
+
+type ValidatedLesson = LessonText & {
+  status: Exclude<LessonStatus, "retired">;
+  embeddingLiteral: string | null;
+  embeddingModel: string | null;
+  key: string;
+  evidence: EvidenceInput;
+  actor: string;
+};
+
+function validateLessonInput(input: UpsertLessonInput): ValidatedLesson {
+  const evidence = validateEvidence(input.evidence);
+  const text = validateText(input);
   const status = input.status ?? "proposed";
   if (status !== "proposed" && status !== "live") {
     throw new LessonValidationError(`initial lesson status must be "proposed" or "live"`);
-  }
-  if (!Number.isFinite(input.confidence) || input.confidence < 0 || input.confidence > 1) {
-    throw new LessonValidationError(
-      `confidence must be a finite number between 0 and 1, got ${input.confidence}`,
-    );
   }
   let embeddingLiteral: string | null = null;
   let embeddingModel: string | null = null;
@@ -373,28 +453,28 @@ function validateLessonInput(input: UpsertLessonInput): ValidatedLesson {
     embeddingModel = model;
   }
   return {
-    kind: input.kind,
-    component: input.component,
-    cue,
-    lesson,
-    scope: input.scope,
+    ...text,
     status,
-    verdict: input.verdict,
-    confidence: input.confidence,
     embeddingLiteral,
     embeddingModel,
-    key: cueKey(cue),
+    key: cueKey(text.cue),
     evidence,
+    actor: validateActor(input.actor),
   };
 }
 
-/** Record a lesson's text as revision `row.revision`; a repeat of the same revision changes nothing. */
-async function insertRevisionRow(db: TenantQueryable, row: LessonRow): Promise<void> {
+/** Record a lesson's text as revision `revision`; a repeat of the same revision changes nothing. */
+async function insertRevisionRow(
+  db: TenantQueryable,
+  lessonId: string,
+  revision: number,
+  text: LessonText,
+): Promise<void> {
   await db.query(
     `insert into lesson_revisions (lesson_id, revision, kind, component, cue, lesson, scope)
      values ($1, $2, $3, $4, $5, $6, $7)
      on conflict (lesson_id, revision) do nothing`,
-    [row.id, row.revision, row.kind, row.component, row.cue, row.lesson, row.scope],
+    [lessonId, revision, text.kind, text.component, text.cue, text.lesson, text.scope],
   );
 }
 
@@ -420,10 +500,22 @@ async function insertEvidenceRow(
   return evidenceFromRow(row);
 }
 
+/** Lock a lesson for a change; not found (or not a UUID) is `LessonNotFoundError`. */
+async function lockLesson(tx: TenantQueryable, lessonId: string): Promise<LessonRow> {
+  if (!isUuid(lessonId)) throw new LessonNotFoundError("lesson not found");
+  const { rows } = await tx.query<LessonRow>(
+    `select ${LESSON_COLUMNS} from lessons where id = $1 for update`,
+    [lessonId],
+  );
+  const row = rows[0];
+  if (!row) throw new LessonNotFoundError("lesson not found");
+  return row;
+}
+
 /**
- * @public Insert a new lesson or corroborate an existing active lesson sharing `(scope, component, cue_key)`:
- * an upsert adds an evidence row, increments `uses`, and raises `confidence` (noisy-OR, bounded in `[0, 1]`).
- * Refused without a valid evidence reference, or when creating a new row would exceed `MAX_LESSONS`.
+ * @public Create a lesson, or corroborate the active one already in its `(scope, component, cue)` slot: one more
+ * observation and an evidence row, its text unchanged. Refused without valid evidence, or when a new lesson would pass
+ * `MAX_LESSONS` (counted under a tenant-wide lock). Each writes its event in the same transaction (ADR 0028).
  */
 export async function upsertLesson(
   db: TenantDb,
@@ -433,40 +525,29 @@ export async function upsertLesson(
   return db.transaction(async (tx) => {
     // Tenant-wide: two reflections finishing at once would otherwise both count 499 and both insert.
     await tx.query("select pg_advisory_xact_lock(hashtext('kerby.lessons.create'))");
-    const existing = await tx.query<{ id: string }>(
-      `select id from lessons
-        where scope = $1 and component = $2 and cue_key = $3
-          and status <> 'retired' and superseded_by is null
+    const existing = await tx.query<LessonRow>(
+      `select ${LESSON_COLUMNS} from lessons
+        where scope = $1 and component = $2 and cue_key = $3 and status <> 'retired'
         for update`,
       [data.scope, data.component, data.key],
     );
-    if (existing.rows.length === 0) {
-      const { rows } = await tx.query<{ count: number }>(
-        `select count(*)::int as count from lessons
-          where status <> 'retired' and superseded_by is null`,
-      );
-      if ((rows[0]?.count ?? 0) >= MAX_LESSONS) {
-        throw new LessonLimitError(
-          `tenant already holds ${MAX_LESSONS} active lessons; retire stale lessons before adding more`,
-        );
-      }
+    const found = existing.rows[0];
+    if (found) {
+      const corroborated = await corroborate(tx, found, data.evidence, data.actor);
+      return { ...corroborated, created: false };
     }
-    const { rows } = await tx.query<LessonRow & { inserted: boolean }>(
-      `insert into lessons (
-         kind, component, cue, lesson, scope, status, verdict, confidence,
-         embedding, embedding_model, cue_key
-       )
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9::halfvec, $10, $11)
-       on conflict (scope, component, cue_key)
-         where status <> 'retired' and superseded_by is null
-       do update set
-         uses = lessons.uses + 1,
-         confidence = least(1.0, 1.0 - (1.0 - lessons.confidence) * (1.0 - excluded.confidence)),
-         verdict = case when excluded.verdict <> 'confounded' then excluded.verdict else lessons.verdict end,
-         embedding = coalesce(excluded.embedding, lessons.embedding),
-         embedding_model = coalesce(excluded.embedding_model, lessons.embedding_model),
-         updated_at = now()
-       returning ${LESSON_COLUMNS}, (xmax = 0) as inserted`,
+    const { rows: counted } = await tx.query<{ count: number }>(
+      "select count(*)::int as count from lessons where status <> 'retired'",
+    );
+    if ((counted[0]?.count ?? 0) >= MAX_LESSONS) {
+      throw new LessonLimitError(
+        `tenant already holds ${MAX_LESSONS} active lessons; retire stale lessons before adding more`,
+      );
+    }
+    const { rows } = await tx.query<LessonRow>(
+      `insert into lessons (kind, component, cue, lesson, scope, status, embedding, embedding_model, cue_key)
+       values ($1, $2, $3, $4, $5, $6, $7::halfvec, $8, $9)
+       returning ${LESSON_COLUMNS}`,
       [
         data.kind,
         data.component,
@@ -474,18 +555,269 @@ export async function upsertLesson(
         data.lesson,
         data.scope,
         data.status,
-        data.verdict,
-        data.confidence,
         data.embeddingLiteral,
         data.embeddingModel,
         data.key,
       ],
     );
     const row = rows[0];
-    if (!row) throw new Error("upserting lesson returned no row");
-    if (row.inserted) await insertRevisionRow(tx, row);
+    if (!row) throw new Error("inserting a lesson returned no row");
+    await insertRevisionRow(tx, row.id, 1, data);
     const evidence = await insertEvidenceRow(tx, row.id, data.evidence);
-    return { lesson: lessonFromRow(row), evidence, created: row.inserted };
+    await insertEvent(tx, {
+      lessonId: row.id,
+      type: "created",
+      actor: data.actor,
+      source: data.evidence,
+      revision: 1,
+      after: snapshot(row),
+    });
+    return { lesson: lessonFromRow(row), evidence, created: true };
+  });
+}
+
+async function corroborate(
+  tx: TenantQueryable,
+  current: LessonRow,
+  evidence: EvidenceInput,
+  actor: string,
+): Promise<{ lesson: LessonRecord; evidence: LessonEvidenceRecord }> {
+  const { rows } = await tx.query<LessonRow>(
+    `update lessons set observations = observations + 1, updated_at = now()
+      where id = $1
+     returning ${LESSON_COLUMNS}`,
+    [current.id],
+  );
+  const row = rows[0];
+  if (!row) throw new LessonNotFoundError("lesson not found");
+  const stored = await insertEvidenceRow(tx, row.id, evidence);
+  await insertEvent(tx, {
+    lessonId: row.id,
+    type: "corroborated",
+    actor,
+    source: evidence,
+    revision: row.revision,
+    before: { observations: current.observations },
+    after: { observations: row.observations },
+  });
+  return { lesson: lessonFromRow(row), evidence: stored };
+}
+
+/**
+ * @public Another reflection arrived at a known lesson (the curator's `corroborate`, ADR 0028): one more observation and
+ * an evidence row; its text and `uses` are unchanged. A retired lesson cannot be corroborated.
+ */
+export async function corroborateLesson(
+  db: TenantDb,
+  lessonId: string,
+  input: { evidence: EvidenceInput; actor: string },
+): Promise<{ lesson: LessonRecord; evidence: LessonEvidenceRecord }> {
+  const evidence = validateEvidence(input.evidence);
+  const actor = validateActor(input.actor);
+  return db.transaction(async (tx) => {
+    const current = await lockLesson(tx, lessonId);
+    if (current.status === "retired") {
+      throw new LessonStateError("a retired lesson cannot be corroborated");
+    }
+    return corroborate(tx, current, evidence, actor);
+  });
+}
+
+/**
+ * @public A better statement of a known lesson (the curator's `refine`, ADR 0028). With `auto` approval the new revision
+ * replaces the text at once (its cue's embedding is dropped when the cue changed); with `human` it waits as the pending
+ * revision and the live text stays until a person accepts it. The reflection's evidence is attached either way, and one
+ * more observation counted.
+ */
+export async function refineLesson(
+  db: TenantDb,
+  lessonId: string,
+  text: LessonText,
+  input: { approval: Approval; actor: string; evidence: EvidenceInput },
+): Promise<{ lesson: LessonRecord; pending: boolean }> {
+  const next = validateText(text);
+  const actor = validateActor(input.actor);
+  const evidence = validateEvidence(input.evidence);
+  if (!APPROVALS.includes(input.approval)) {
+    throw new LessonValidationError(`unknown approval "${String(input.approval)}"`);
+  }
+  return db.transaction(async (tx) => {
+    const current = await lockLesson(tx, lessonId);
+    if (current.status === "retired")
+      throw new LessonStateError("a retired lesson cannot be refined");
+    await insertEvidenceRow(tx, current.id, evidence);
+    if (input.approval === "human") {
+      // One pending revision at a time: a newer refinement replaces the one waiting.
+      const revision = current.revision + 1;
+      await tx.query("delete from lesson_revisions where lesson_id = $1 and revision >= $2", [
+        current.id,
+        revision,
+      ]);
+      await insertRevisionRow(tx, current.id, revision, next);
+      const { rows } = await tx.query<LessonRow>(
+        `update lessons set pending_revision = $2, observations = observations + 1, updated_at = now()
+          where id = $1
+         returning ${LESSON_COLUMNS}`,
+        [current.id, revision],
+      );
+      const row = rows[0];
+      if (!row) throw new LessonNotFoundError("lesson not found");
+      await insertEvent(tx, {
+        lessonId: current.id,
+        type: "revision_proposed",
+        actor,
+        source: evidence,
+        revision,
+        before: snapshot(current),
+        after: { ...next, status: current.status },
+      });
+      return { lesson: lessonFromRow(row), pending: true };
+    }
+    const row = await applyRevision(tx, current, current.revision + 1, next);
+    await tx.query("update lessons set observations = observations + 1 where id = $1", [
+      current.id,
+    ]);
+    await insertEvent(tx, {
+      lessonId: current.id,
+      type: "refined",
+      actor,
+      source: evidence,
+      revision: row.revision,
+      before: snapshot(current),
+      after: snapshot(row),
+    });
+    return {
+      lesson: lessonFromRow({ ...row, observations: row.observations + 1 }),
+      pending: false,
+    };
+  });
+}
+
+/** Make `text` the lesson's text as revision `revision`, clearing a pending one and a stale embedding. */
+async function applyRevision(
+  tx: TenantQueryable,
+  current: LessonRow,
+  revision: number,
+  text: LessonText,
+): Promise<LessonRow> {
+  const key = cueKey(text.cue);
+  const keyChanged = key !== current.cue_key;
+  await insertRevisionRow(tx, current.id, revision, text);
+  try {
+    const { rows } = await tx.query<LessonRow>(
+      `update lessons
+          set kind = $2, component = $3, cue = $4, lesson = $5, scope = $6, cue_key = $7, revision = $8,
+              pending_revision = null,
+              embedding = case when $9 then null else embedding end,
+              embedding_model = case when $9 then null else embedding_model end,
+              updated_at = now()
+        where id = $1
+       returning ${LESSON_COLUMNS}`,
+      [
+        current.id,
+        text.kind,
+        text.component,
+        text.cue,
+        text.lesson,
+        text.scope,
+        key,
+        revision,
+        keyChanged,
+      ],
+    );
+    const row = rows[0];
+    if (!row) throw new LessonNotFoundError("lesson not found");
+    return row;
+  } catch (error) {
+    if (errorCode(error) === "23505") {
+      throw new LessonValidationError(
+        "another active lesson already occupies this cue's (scope, component) slot",
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+}
+
+/**
+ * @public A person accepts the pending revision: it becomes the text, and retrieval sees it from the next turn. Only the
+ * revision that was shown (`revision`) is accepted; any other is a state conflict.
+ */
+export async function acceptRevision(
+  db: TenantDb,
+  lessonId: string,
+  revision: number,
+  actor: string,
+): Promise<LessonRecord> {
+  const who = validateActor(actor);
+  return db.transaction(async (tx) => {
+    const current = await lockLesson(tx, lessonId);
+    if (current.pending_revision === null || current.pending_revision !== revision) {
+      throw new LessonStateError(
+        current.pending_revision === null
+          ? "no refinement of this lesson is waiting"
+          : `the waiting refinement is revision ${current.pending_revision}, not ${revision}; read it again`,
+      );
+    }
+    const { rows: texts } = await tx.query<LessonText>(
+      `select kind, component, cue, lesson, scope from lesson_revisions where lesson_id = $1 and revision = $2`,
+      [lessonId, revision],
+    );
+    const text = texts[0];
+    if (!text) throw new Error(`lesson ${lessonId} has no revision ${revision} row`);
+    const row = await applyRevision(tx, current, revision, text);
+    await insertEvent(tx, {
+      lessonId,
+      type: "accepted",
+      actor: who,
+      revision,
+      before: snapshot(current),
+      after: snapshot(row),
+    });
+    return lessonFromRow(row);
+  });
+}
+
+/** @public A person rejects the pending revision: the text stays as it was, and so does retrieval. */
+export async function rejectRevision(
+  db: TenantDb,
+  lessonId: string,
+  revision: number,
+  actor: string,
+): Promise<LessonRecord> {
+  const who = validateActor(actor);
+  return db.transaction(async (tx) => {
+    const current = await lockLesson(tx, lessonId);
+    if (current.pending_revision === null || current.pending_revision !== revision) {
+      throw new LessonStateError(
+        current.pending_revision === null
+          ? "no refinement of this lesson is waiting"
+          : `the waiting refinement is revision ${current.pending_revision}, not ${revision}; read it again`,
+      );
+    }
+    const { rows: texts } = await tx.query<LessonText>(
+      `select kind, component, cue, lesson, scope from lesson_revisions where lesson_id = $1 and revision = $2`,
+      [lessonId, revision],
+    );
+    await tx.query("delete from lesson_revisions where lesson_id = $1 and revision = $2", [
+      lessonId,
+      revision,
+    ]);
+    const { rows } = await tx.query<LessonRow>(
+      `update lessons set pending_revision = null, updated_at = now() where id = $1 returning ${LESSON_COLUMNS}`,
+      [lessonId],
+    );
+    const row = rows[0];
+    if (!row) throw new LessonNotFoundError("lesson not found");
+    await insertEvent(tx, {
+      lessonId,
+      type: "rejected",
+      actor: who,
+      revision,
+      before: texts[0] ? { ...texts[0] } : null,
+      after: snapshot(row),
+    });
+    return lessonFromRow(row);
   });
 }
 
@@ -502,86 +834,6 @@ export async function addEvidence(
   return insertEvidenceRow(db, lessonId, valid);
 }
 
-/**
- * @public Supersede an active lesson with a contradicting replacement in one transaction. Both rows are kept:
- * the old row records `superseded_by = replacement.id` and leaves the active partial index so the replacement
- * can occupy the same `(scope, component, cue_key)` slot (ADR 0026).
- */
-export async function supersedeLesson(
-  db: TenantDb,
-  lessonId: string,
-  replacement: UpsertLessonInput,
-): Promise<{ superseded: LessonRecord; lesson: LessonRecord; evidence: LessonEvidenceRecord }> {
-  if (!isUuid(lessonId)) throw new LessonNotFoundError("lesson not found");
-  const data = validateLessonInput(replacement);
-  return db.transaction(async (tx) => {
-    const { rows: locked } = await tx.query<LessonRow>(
-      `select ${LESSON_COLUMNS} from lessons where id = $1 for update`,
-      [lessonId],
-    );
-    const current = locked[0];
-    if (!current) throw new LessonNotFoundError("lesson not found");
-    if (current.status === "retired") {
-      throw new LessonStateError("cannot supersede a retired lesson");
-    }
-    if (current.superseded_by !== null) {
-      throw new LessonValidationError("lesson is already superseded");
-    }
-    const newId = randomUUID();
-    const { rows: updated } = await tx.query<LessonRow>(
-      `update lessons set superseded_by = $2, updated_at = now()
-        where id = $1
-       returning ${LESSON_COLUMNS}`,
-      [lessonId, newId],
-    );
-    const supersededRow = updated[0];
-    if (!supersededRow) throw new LessonNotFoundError("lesson not found");
-
-    let insertedRow: LessonRow | undefined;
-    try {
-      const { rows } = await tx.query<LessonRow>(
-        `insert into lessons (
-           id, kind, component, cue, lesson, scope, status, verdict, confidence,
-           embedding, embedding_model, cue_key
-         )
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::halfvec, $11, $12)
-         returning ${LESSON_COLUMNS}`,
-        [
-          newId,
-          data.kind,
-          data.component,
-          data.cue,
-          data.lesson,
-          data.scope,
-          data.status,
-          data.verdict,
-          data.confidence,
-          data.embeddingLiteral,
-          data.embeddingModel,
-          data.key,
-        ],
-      );
-      insertedRow = rows[0];
-    } catch (error) {
-      if (errorCode(error) === "23505") {
-        throw new LessonValidationError(
-          "another active lesson already occupies the replacement's (scope, component, cue)",
-          { cause: error },
-        );
-      }
-      throw error;
-    }
-    if (!insertedRow) throw new Error("inserting superseding lesson returned no row");
-    await insertRevisionRow(tx, insertedRow);
-    const evidence = await insertEvidenceRow(tx, newId, data.evidence);
-    return {
-      superseded: lessonFromRow(supersededRow),
-      lesson: lessonFromRow(insertedRow),
-      evidence,
-    };
-  });
-}
-
 /** Why a conditional status change matched no row: not found, or the state it needed. */
 async function stateConflict(
   db: TenantQueryable,
@@ -589,15 +841,12 @@ async function stateConflict(
   action: "accept" | "reject" | "retire",
   revision: number | undefined,
 ): Promise<never> {
-  const { rows } = await db.query<{
-    status: LessonStatus;
-    superseded_by: string | null;
-    revision: number;
-  }>("select status, superseded_by, revision from lessons where id = $1", [lessonId]);
+  const { rows } = await db.query<{ status: LessonStatus; revision: number }>(
+    "select status, revision from lessons where id = $1",
+    [lessonId],
+  );
   const row = rows[0];
   if (!row) throw new LessonNotFoundError("lesson not found");
-  if (row.superseded_by !== null)
-    throw new LessonStateError(`cannot ${action} a superseded lesson`);
   if (revision !== undefined && row.revision !== revision) {
     throw new LessonStateError(
       `the lesson changed since it was read (revision ${row.revision}, not ${revision}); read it again`,
@@ -609,69 +858,102 @@ async function stateConflict(
 }
 
 /**
- * @public Make a proposal `live` so retrieval can return it (ADR 0026). One conditional update, so two reviewers never
- * both act: it must still be proposed and, when `revision` is given, still the text that was checked (ADR 0028).
+ * Change a lesson's status in one conditional update and record the event, in one transaction: so two reviewers never
+ * both act, and the timeline holds every change.
  */
-export async function acceptLesson(
-  db: TenantQueryable,
+async function changeStatus(
+  db: TenantDb,
   lessonId: string,
-  revision?: number,
+  change: {
+    action: "accept" | "reject" | "retire";
+    from: LessonStatus;
+    to: LessonStatus;
+    reason?: string | null;
+    revision?: number;
+    event: LessonEventType;
+    actor: string;
+  },
 ): Promise<LessonRecord> {
   if (!isUuid(lessonId)) throw new LessonNotFoundError("lesson not found");
-  const { rows } = await db.query<LessonRow>(
-    `update lessons set status = 'live', updated_at = now()
-      where id = $1 and status = 'proposed' and superseded_by is null
-        and ($2::int is null or revision = $2)
-     returning ${LESSON_COLUMNS}`,
-    [lessonId, revision ?? null],
-  );
-  if (rows[0]) return lessonFromRow(rows[0]);
-  return stateConflict(db, lessonId, "accept", revision);
-}
-
-/** @public Turn a proposal down: it is retired with the reason, in one conditional update (ADR 0028). */
-export async function rejectLesson(
-  db: TenantQueryable,
-  lessonId: string,
-  reason: string,
-): Promise<LessonRecord> {
-  if (!isUuid(lessonId)) throw new LessonNotFoundError("lesson not found");
-  const { rows } = await db.query<LessonRow>(
-    `update lessons set status = 'retired', retired_reason = $2, updated_at = now()
-      where id = $1 and status = 'proposed' and superseded_by is null
-     returning ${LESSON_COLUMNS}`,
-    [lessonId, reason],
-  );
-  if (rows[0]) return lessonFromRow(rows[0]);
-  return stateConflict(db, lessonId, "reject", undefined);
+  const actor = validateActor(change.actor);
+  return db.transaction(async (tx) => {
+    const { rows } = await tx.query<LessonRow>(
+      `update lessons
+          set status = $3, retired_reason = coalesce($4, retired_reason), updated_at = now()
+        where id = $1 and status = $2 and ($5::int is null or revision = $5)
+       returning ${LESSON_COLUMNS}`,
+      [lessonId, change.from, change.to, change.reason ?? null, change.revision ?? null],
+    );
+    const row = rows[0];
+    if (!row) return stateConflict(tx, lessonId, change.action, change.revision);
+    await insertEvent(tx, {
+      lessonId,
+      type: change.event,
+      actor,
+      revision: row.revision,
+      before: { status: change.from },
+      after: { status: change.to, ...(change.reason ? { reason: change.reason } : {}) },
+    });
+    return lessonFromRow(row);
+  });
 }
 
 /**
- * @public Retire a live lesson: it leaves the active partial index and is never returned by `matchLessons`, while the row
- * and its evidence stay (ADR 0026). A proposal is rejected instead; a retired lesson is already retired (ADR 0028).
+ * @public Make a proposal `live` so retrieval can return it (ADR 0026): it must still be proposed and, when `revision` is
+ * given, still the text that was checked (ADR 0028).
  */
-export async function retireLesson(
-  db: TenantQueryable,
+export function acceptLesson(
+  db: TenantDb,
   lessonId: string,
-  reason?: string | null,
+  input: { actor: string; revision?: number },
 ): Promise<LessonRecord> {
-  if (!isUuid(lessonId)) throw new LessonNotFoundError("lesson not found");
-  const { rows } = await db.query<LessonRow>(
-    `update lessons
-        set status = 'retired',
-            retired_reason = coalesce($2, retired_reason),
-            updated_at = now()
-      where id = $1 and status = 'live'
-     returning ${LESSON_COLUMNS}`,
-    [lessonId, reason ?? null],
-  );
-  if (rows[0]) return lessonFromRow(rows[0]);
-  return stateConflict(db, lessonId, "retire", undefined);
+  return changeStatus(db, lessonId, {
+    action: "accept",
+    from: "proposed",
+    to: "live",
+    event: "accepted",
+    actor: input.actor,
+    ...(input.revision === undefined ? {} : { revision: input.revision }),
+  });
+}
+
+/** @public Turn a proposal down: it is retired with the reason (ADR 0028). */
+export function rejectLesson(
+  db: TenantDb,
+  lessonId: string,
+  input: { actor: string; reason: string },
+): Promise<LessonRecord> {
+  return changeStatus(db, lessonId, {
+    action: "reject",
+    from: "proposed",
+    to: "retired",
+    reason: input.reason,
+    event: "rejected",
+    actor: input.actor,
+  });
 }
 
 /**
- * @public The active lesson (proposed or live, not retired or superseded) that occupies one
- * `(scope, component, cue)` slot, if any. A reflection uses it to tell corroboration from a contradiction (ADR 0026).
+ * @public Retire a live lesson: it leaves the active slot and retrieval, while the row, its evidence and its timeline
+ * stay (ADR 0026). A proposal is rejected instead (ADR 0028).
+ */
+export function retireLesson(
+  db: TenantDb,
+  lessonId: string,
+  input: { actor: string; reason?: string | null },
+): Promise<LessonRecord> {
+  return changeStatus(db, lessonId, {
+    action: "retire",
+    from: "live",
+    to: "retired",
+    reason: input.reason ?? null,
+    event: "retired",
+    actor: input.actor,
+  });
+}
+
+/**
+ * @public The active lesson (proposed or live) that occupies one `(scope, component, cue)` slot, if any (ADR 0026).
  */
 export async function findLessonByCue(
   db: TenantQueryable,
@@ -693,8 +975,7 @@ export async function findLessonByCue(
   }
   const { rows } = await db.query<LessonRow>(
     `select ${LESSON_COLUMNS} from lessons
-      where scope = $1 and component = $2 and cue_key = $3
-        and status <> 'retired' and superseded_by is null`,
+      where scope = $1 and component = $2 and cue_key = $3 and status <> 'retired'`,
     [input.scope, input.component, cueKey(cue)],
   );
   const row = rows[0];
@@ -732,6 +1013,19 @@ export async function getLesson(
   return { ...lessonFromRow(row), evidence };
 }
 
+/** @public A lesson's timeline: every change, oldest first (ADR 0028). */
+export async function listLessonEvents(
+  db: TenantQueryable,
+  lessonId: string,
+): Promise<LessonEventRecord[]> {
+  if (!isUuid(lessonId)) return [];
+  const { rows } = await db.query<EventRow>(
+    `select ${EVENT_COLUMNS} from lesson_events where lesson_id = $1 order by id`,
+    [lessonId],
+  );
+  return rows.map(eventFromRow);
+}
+
 /** @public List evidence observations for one lesson, oldest first. */
 export async function listEvidence(
   db: TenantQueryable,
@@ -761,22 +1055,19 @@ export async function listLessons(
   if (!Number.isInteger(limit) || limit < 1) {
     throw new RangeError(`listLessons limit must be a positive integer, not ${limit}`);
   }
-  const includeSuperseded = filter.includeSuperseded === true;
   const { rows } = await db.query<LessonRow>(
     `select ${LESSON_COLUMNS} from lessons
       where ($1::text is null or status = $1)
         and ($2::text is null or kind = $2)
         and ($3::text is null or component = $3)
         and ($4::text is null or scope = $4)
-        and ($5::boolean or superseded_by is null)
       order by created_at desc, id desc
-      limit $6`,
+      limit $5`,
     [
       filter.status ?? null,
       filter.kind ?? null,
       filter.component ?? null,
       filter.scope ?? null,
-      includeSuperseded,
       limit,
     ],
   );
@@ -791,15 +1082,14 @@ const CURSOR =
   /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z)_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 
 /**
- * @public One page of lessons for the console, newest first, with an optional word filter over the cue
- * and the lesson. A page's `nextCursor` goes back in as `cursor`; invalid input is a validation error (Plan 0008 E3).
+ * @public One page of lessons for the console, newest first, with an optional word filter over the cue and the lesson.
+ * A page's `nextCursor` goes back in as `cursor`; invalid input is a validation error (Plan 0008 E3).
  */
 export async function listLessonsPage(
   db: TenantQueryable,
   filter: ListLessonsPageFilter = {},
 ): Promise<LessonsPage> {
   const { q, cursor, ...rest } = filter;
-  // The same checks `listLessons` makes, so the API can pass a parsed query straight through.
   if (rest.scope !== undefined && !isLessonScope(rest.scope)) {
     throw new LessonValidationError(
       'scope must be "global", "prompt:<name>", or "user:<externalUserId>"',
@@ -823,19 +1113,17 @@ export async function listLessonsPage(
         and ($2::text is null or kind = $2)
         and ($3::text is null or component = $3)
         and ($4::text is null or scope = $4)
-        and ($5::boolean or superseded_by is null)
-        and ($6::text is null
-             or cue_tsv @@ websearch_to_tsquery('english', $6)
-             or to_tsvector('english', lesson) @@ websearch_to_tsquery('english', $6))
-        and ($7::timestamptz is null or (created_at, id) < ($7::timestamptz, $8::uuid))
+        and ($5::text is null
+             or cue_tsv @@ websearch_to_tsquery('english', $5)
+             or to_tsvector('english', lesson) @@ websearch_to_tsquery('english', $5))
+        and ($6::timestamptz is null or (created_at, id) < ($6::timestamptz, $7::uuid))
       order by created_at desc, id desc
-      limit $9`,
+      limit $8`,
     [
       rest.status ?? null,
       rest.kind ?? null,
       rest.component ?? null,
       rest.scope ?? null,
-      rest.includeSuperseded === true,
       search,
       after?.[1] ?? null,
       after?.[2] ?? null,
@@ -853,8 +1141,8 @@ export async function listLessonsPage(
 /** @public Count proposals waiting, live lessons, and retired ones for the console's badges (Plan 0008 E3). */
 export async function countLessons(db: TenantQueryable): Promise<LessonCounts> {
   const { rows } = await db.query<LessonCounts>(
-    `select count(*) filter (where status = 'proposed' and superseded_by is null)::int as pending,
-            count(*) filter (where status = 'live' and superseded_by is null)::int as live,
+    `select count(*) filter (where status = 'proposed')::int as pending,
+            count(*) filter (where status = 'live')::int as live,
             count(*) filter (where status = 'retired')::int as retired
        from lessons`,
   );
@@ -862,122 +1150,59 @@ export async function countLessons(db: TenantQueryable): Promise<LessonCounts> {
 }
 
 /**
- * @public Correct a lesson's cue, operation, kind, component or scope. A retired lesson is read-only. Editing the cue
- * clears a stored embedding, which described the old text; the caller then embeds the new cue (`embed-lesson`, ADR 0028).
+ * @public A person corrects a lesson's cue, operation, kind, component or scope (an `edited` event). A retired lesson is
+ * read-only. A changed text is the next revision; a changed cue drops its embedding, which the caller embeds again
+ * (`embed-lesson`, ADR 0028).
  */
 export async function updateLesson(
   db: TenantDb,
   lessonId: string,
   patch: UpdateLessonInput,
+  actor: string,
 ): Promise<LessonRecord> {
   if (!isUuid(lessonId)) throw new LessonNotFoundError("lesson not found");
   if (Object.keys(patch).length === 0) {
     throw new LessonValidationError("name at least one field to change");
   }
-  if (patch.kind !== undefined && !LESSON_KINDS.includes(patch.kind)) {
-    throw new LessonValidationError(`unknown lesson kind "${String(patch.kind)}"`);
-  }
-  if (patch.component !== undefined && !LESSON_COMPONENTS.includes(patch.component)) {
-    throw new LessonValidationError(`unknown lesson component "${String(patch.component)}"`);
-  }
-  if (patch.scope !== undefined && !isLessonScope(patch.scope)) {
-    throw new LessonValidationError(
-      'scope must be "global", "prompt:<name>", or "user:<externalUserId>"',
-    );
-  }
-  let cue: string | undefined;
-  if (patch.cue !== undefined) {
-    cue = patch.cue.trim();
-    if (cue.length === 0 || cue.length > MAX_CUE_TEXT) {
-      throw new LessonValidationError(
-        `cue must be between 1 and ${MAX_CUE_TEXT} characters, got ${cue.length}`,
-      );
-    }
-  }
-  let lesson: string | undefined;
-  if (patch.lesson !== undefined) {
-    lesson = patch.lesson.trim();
-    if (lesson.length === 0 || lesson.length > MAX_LESSON_TEXT) {
-      throw new LessonValidationError(
-        `lesson must be between 1 and ${MAX_LESSON_TEXT} characters, got ${lesson.length}`,
-      );
-    }
-  }
+  const who = validateActor(actor);
   return db.transaction(async (tx) => {
-    const { rows: current } = await tx.query<LessonRow>(
-      `select ${LESSON_COLUMNS} from lessons where id = $1 for update`,
-      [lessonId],
-    );
-    const row = current[0];
-    if (!row) throw new LessonNotFoundError("lesson not found");
-    if (row.status === "retired") {
+    const current = await lockLesson(tx, lessonId);
+    if (current.status === "retired") {
       throw new LessonStateError("a retired lesson cannot be edited");
     }
-    const nextCue = cue ?? row.cue;
-    const keyChanged = cueKey(nextCue) !== row.cue_key;
-    const next = {
-      kind: patch.kind ?? row.kind,
-      component: patch.component ?? row.component,
-      lesson: lesson ?? row.lesson,
-      scope: patch.scope ?? row.scope,
-    };
-    // A new revision only when the text a turn would see changed.
-    const textChanged =
-      next.kind !== row.kind ||
-      next.component !== row.component ||
-      nextCue !== row.cue ||
-      next.lesson !== row.lesson ||
-      next.scope !== row.scope;
-    let updated: LessonRow | undefined;
-    try {
-      const { rows } = await tx.query<LessonRow>(
-        `update lessons
-            set kind = $2,
-                component = $3,
-                cue = $4,
-                lesson = $5,
-                scope = $6,
-                cue_key = $7,
-                embedding = case when $8 then null else embedding end,
-                embedding_model = case when $8 then null else embedding_model end,
-                revision = revision + case when $9 then 1 else 0 end,
-                updated_at = now()
-          where id = $1
-         returning ${LESSON_COLUMNS}`,
-        [
-          lessonId,
-          next.kind,
-          next.component,
-          nextCue,
-          next.lesson,
-          next.scope,
-          cueKey(nextCue),
-          keyChanged,
-          textChanged,
-        ],
-      );
-      updated = rows[0];
-    } catch (error) {
-      if (errorCode(error) === "23505") {
-        throw new LessonValidationError(
-          "another active lesson already occupies this cue's (scope, component) slot",
-          { cause: error },
-        );
-      }
-      throw error;
-    }
-    if (!updated) throw new LessonNotFoundError("lesson not found");
-    if (textChanged) await insertRevisionRow(tx, updated);
-    return lessonFromRow(updated);
+    const next = validateText({
+      kind: patch.kind ?? current.kind,
+      component: patch.component ?? current.component,
+      cue: patch.cue ?? current.cue,
+      lesson: patch.lesson ?? current.lesson,
+      scope: patch.scope ?? current.scope,
+    });
+    const changed =
+      next.kind !== current.kind ||
+      next.component !== current.component ||
+      next.cue !== current.cue ||
+      next.lesson !== current.lesson ||
+      next.scope !== current.scope;
+    if (!changed) return lessonFromRow(current);
+    const row = await applyRevision(tx, current, current.revision + 1, next);
+    await insertEvent(tx, {
+      lessonId,
+      type: "edited",
+      actor: who,
+      revision: row.revision,
+      before: snapshot(current),
+      after: snapshot(row),
+    });
+    return lessonFromRow(row);
   });
 }
 
 /**
  * @public Store the embedding of a lesson's cue, only while its cue is still the one embedded (`cueKey`): an edit in
- * between wins, and its own embed task writes the newer vector. True when it was stored (ADR 0028).
+ * between wins, and its own embed task writes the newer vector. True when it was stored, with an `embedded` event.
  */
 export async function setLessonEmbedding(
-  db: TenantQueryable,
+  db: TenantDb,
   lessonId: string,
   key: string,
   embedding: { model: string; vector: readonly number[] },
@@ -987,12 +1212,25 @@ export async function setLessonEmbedding(
   if (model.length === 0) {
     throw new LessonValidationError("embedding model must be non-empty when embedding is set");
   }
-  const { rowCount } = await db.query(
-    `update lessons set embedding = $3::halfvec, embedding_model = $4
-      where id = $1 and cue_key = $2`,
-    [lessonId, key, vectorLiteral(embedding.vector), model],
-  );
-  return (rowCount ?? 0) > 0;
+  const literal = vectorLiteral(embedding.vector);
+  return db.transaction(async (tx) => {
+    const { rows } = await tx.query<{ revision: number }>(
+      `update lessons set embedding = $3::halfvec, embedding_model = $4
+        where id = $1 and cue_key = $2
+       returning revision`,
+      [lessonId, key, literal, model],
+    );
+    const row = rows[0];
+    if (!row) return false;
+    await insertEvent(tx, {
+      lessonId,
+      type: "embedded",
+      actor: "system",
+      revision: row.revision,
+      after: { model, dimensions: embedding.vector.length },
+    });
+    return true;
+  });
 }
 
 /** @public One lesson as a turn saw it: its id, the revision, and that revision's text (ADR 0028). */
@@ -1046,11 +1284,6 @@ export async function readLessonRevisions(
   });
 }
 
-/** The valid, distinct lesson ids of a counter update; an empty list changes nothing. */
-function counterIds(lessonIds: readonly string[]): string[] {
-  return [...new Set(lessonIds.filter((id) => isUuid(id)))];
-}
-
 /**
  * @public Count one turn's use of each lesson: `uses + 1`, `last_used_at` now. Only a lesson actually injected into a
  * turn is passed here (never a preview or a shadow block), so the count measures application (Plan 0008 E4).
@@ -1059,7 +1292,7 @@ export async function recordLessonUses(
   db: TenantQueryable,
   lessonIds: readonly string[],
 ): Promise<number> {
-  const ids = counterIds(lessonIds);
+  const ids = [...new Set(lessonIds.filter((id) => isUuid(id)))];
   if (ids.length === 0) return 0;
   const { rowCount } = await db.query(
     `update lessons
@@ -1070,33 +1303,9 @@ export async function recordLessonUses(
   return rowCount ?? 0;
 }
 
-/** @public A turn's observed effect on an injected lesson: it completed, or it failed (Plan 0008 E4). */
-export type LessonEffect = "win" | "loss";
-
-/** @public Count one turn's outcome for each injected lesson: a completed turn wins, a failed one loses (Plan 0008 E4). */
-export async function recordLessonEffect(
-  db: TenantQueryable,
-  lessonIds: readonly string[],
-  effect: LessonEffect,
-): Promise<number> {
-  if (effect !== "win" && effect !== "loss") {
-    throw new RangeError(`lesson effect must be "win" or "loss", not ${String(effect)}`);
-  }
-  const ids = counterIds(lessonIds);
-  if (ids.length === 0) return 0;
-  const { rowCount } = await db.query(
-    `update lessons
-        set wins = wins + case when $2 = 'win' then 1 else 0 end,
-            losses = losses + case when $2 = 'loss' then 1 else 0 end
-      where id = any($1::uuid[])`,
-    [ids, effect],
-  );
-  return rowCount ?? 0;
-}
-
 /**
- * @public Record one finished turn's injection: the block's characters and line count, in shadow or inject mode. One row
- * per `(conversation_id, seq)`, so a retried turn overwrites what it already wrote (Plan 0008 E5).
+ * @public Record one finished turn's injection: the lessons by id and revision and the exact block, in shadow or inject
+ * mode. One row per `(conversation_id, seq)`, so a retried turn overwrites what it already wrote (ADR 0028).
  */
 export async function recordTurnExperience(
   db: TenantQueryable,
@@ -1113,60 +1322,80 @@ export async function recordTurnExperience(
   if (!EXPERIENCE_MODES.includes(input.mode)) {
     throw new LessonValidationError(`unknown experience mode "${String(input.mode)}"`);
   }
-  if (!Number.isInteger(input.lessons) || input.lessons < 0) {
-    throw new RangeError(`experience turn lessons must be non-negative, not ${input.lessons}`);
-  }
-  if (!Number.isInteger(input.characters) || input.characters < 0) {
-    throw new RangeError(
-      `experience turn characters must be non-negative, not ${input.characters}`,
-    );
-  }
   await db.query(
-    `insert into experience_turns (conversation_id, seq, mode, lessons, characters)
-     values ($1, $2, $3, $4, $5)
+    `insert into experience_turns (conversation_id, seq, mode, lesson_count, characters, lessons, block)
+     values ($1, $2, $3, $4, $5, $6::jsonb, $7)
      on conflict (conversation_id, seq) do update
        set mode = excluded.mode,
-           lessons = excluded.lessons,
+           lesson_count = excluded.lesson_count,
            characters = excluded.characters,
+           lessons = excluded.lessons,
+           block = excluded.block,
            created_at = now()`,
-    [input.conversationId, input.seq, input.mode, input.lessons, input.characters],
+    [
+      input.conversationId,
+      input.seq,
+      input.mode,
+      input.lessons.length,
+      input.block.length,
+      JSON.stringify(input.lessons.map(({ id, revision }) => ({ id, revision }))),
+      input.block === "" ? null : input.block,
+    ],
   );
 }
 
-async function lessonsByIds(
+/** @public What a turn saw (ADR 0028): its lessons by id and revision and the exact block, if injection was on. */
+export async function readTurnExperience(
   db: TenantQueryable,
-  ids: readonly string[],
-): Promise<Map<string, LessonRecord>> {
-  const unique = [...new Set(ids.filter((id) => isUuid(id)))];
-  if (unique.length === 0) return new Map();
-  const { rows } = await db.query<LessonRow>(
-    `select ${LESSON_COLUMNS} from lessons where id = any($1::uuid[])`,
-    [unique],
-  );
-  return new Map(rows.map((row) => [row.id, lessonFromRow(row)]));
+  conversationId: string,
+  seq: number,
+): Promise<
+  | {
+      mode: ExperienceMode;
+      lessons: { id: string; revision: number }[];
+      block: string | null;
+    }
+  | undefined
+> {
+  if (!isUuid(conversationId)) return undefined;
+  const { rows } = await db.query<{
+    mode: ExperienceMode;
+    lessons: { id: string; revision: number }[];
+    block: string | null;
+  }>("select mode, lessons, block from experience_turns where conversation_id = $1 and seq = $2", [
+    conversationId,
+    seq,
+  ]);
+  return rows[0];
 }
 
 /**
- * @public The library's measured effect for `/dashboard/memory/effect` (Plan 0008 E5): the admission rate of every
- * reflection, the share of honest `confounded` verdicts, the characters injection cost each turn, live lessons with no
- * application in `STALE_LESSON_DAYS`, and contradictions whose replacement still waits for a person.
+ * @public The library's measured effect for `/dashboard/memory/effect` (Plan 0008 E5, ADR 0028): how reflections ended,
+ * the characters injection cost each turn, live lessons with no application in `STALE_LESSON_DAYS`, and refinements
+ * waiting for a person.
  */
 export async function readExperienceEffect(db: TenantQueryable): Promise<ExperienceEffect> {
-  const admissionRows = await db.query<{ total: number; entries: number; no_entries: number }>(
+  const admissionRows = await db.query<{
+    total: number;
+    recorded: number;
+    declined: number;
+    nothing_proposed: number;
+    failed: number;
+  }>(
     `select count(*)::int as total,
-            count(*) filter (where outcome = 'entry')::int as entries,
-            count(*) filter (where outcome = 'no_entry')::int as no_entries
+            count(*) filter (where outcome = 'recorded')::int as recorded,
+            count(*) filter (where outcome = 'declined')::int as declined,
+            count(*) filter (where outcome = 'nothing_proposed')::int as nothing_proposed,
+            count(*) filter (where outcome in ('failed', 'error'))::int as failed
        from reflections`,
   );
-  const admission = admissionRows.rows[0] ?? { total: 0, entries: 0, no_entries: 0 };
-
-  const confoundingRows = await db.query<{ lessons: number; confounded: number }>(
-    `select count(*)::int as lessons,
-            count(*) filter (where verdict = 'confounded')::int as confounded
-       from lessons
-      where status <> 'retired' and superseded_by is null`,
-  );
-  const confounding = confoundingRows.rows[0] ?? { lessons: 0, confounded: 0 };
+  const admission = admissionRows.rows[0] ?? {
+    total: 0,
+    recorded: 0,
+    declined: 0,
+    nothing_proposed: 0,
+    failed: 0,
+  };
 
   const injectionRows = await db.query<{
     turns: number;
@@ -1185,42 +1414,26 @@ export async function readExperienceEffect(db: TenantQueryable): Promise<Experie
 
   const staleRows = await db.query<LessonRow>(
     `select ${LESSON_COLUMNS} from lessons
-      where status = 'live' and superseded_by is null
+      where status = 'live'
         and coalesce(last_used_at, created_at) < now() - make_interval(days => $1)
       order by coalesce(last_used_at, created_at) asc, id asc`,
     [STALE_LESSON_DAYS],
   );
-
-  const contradictionRows = await db.query<{ superseded_id: string; replacement_id: string }>(
-    `select s.id as superseded_id, r.id as replacement_id
-       from lessons s join lessons r on r.id = s.superseded_by
-      where s.superseded_by is not null
-        and r.status = 'proposed' and r.superseded_by is null
-      order by s.updated_at desc, s.id desc
+  const pendingRows = await db.query<LessonRow>(
+    `select ${LESSON_COLUMNS} from lessons
+      where pending_revision is not null and status <> 'retired'
+      order by updated_at desc, id desc
       limit 100`,
   );
-  const contradicted = await lessonsByIds(
-    db,
-    contradictionRows.rows.flatMap((row) => [row.superseded_id, row.replacement_id]),
-  );
-  const contradictions: ExperienceContradiction[] = [];
-  for (const row of contradictionRows.rows) {
-    const superseded = contradicted.get(row.superseded_id);
-    const replacement = contradicted.get(row.replacement_id);
-    if (superseded && replacement) contradictions.push({ superseded, replacement });
-  }
 
   return {
     admission: {
       total: admission.total,
-      entries: admission.entries,
-      noEntries: admission.no_entries,
-      rate: admission.total === 0 ? null : admission.entries / admission.total,
-    },
-    confounding: {
-      lessons: confounding.lessons,
-      confounded: confounding.confounded,
-      share: confounding.lessons === 0 ? null : confounding.confounded / confounding.lessons,
+      recorded: admission.recorded,
+      declined: admission.declined,
+      nothingProposed: admission.nothing_proposed,
+      failed: admission.failed,
+      rate: admission.total === 0 ? null : admission.recorded / admission.total,
     },
     injection: {
       turns: injection.turns,
@@ -1232,15 +1445,14 @@ export async function readExperienceEffect(db: TenantQueryable): Promise<Experie
       days: INJECTION_WINDOW_DAYS,
     },
     stale: staleRows.rows.map(lessonFromRow),
-    contradictions,
+    pendingRevisions: pendingRows.rows.map(lessonFromRow),
     staleDays: STALE_LESSON_DAYS,
   };
 }
 
 /**
  * @public The nearest other live lesson to this one's stored cue embedding, used by the accept-time `already_known`
- * check. Undefined when the lesson has no embedding (it is checked then only for its text) or no live neighbour
- * (Plan 0008 E3).
+ * check. Undefined when the lesson has no embedding or no live neighbour (Plan 0008 E3).
  */
 export async function findNearestLiveLessonTo(
   db: TenantQueryable,
@@ -1257,7 +1469,6 @@ export async function findNearestLiveLessonTo(
        from lessons l, source s
       where l.id <> $1
         and l.status = 'live'
-        and l.superseded_by is null
         and l.scope = s.scope
         and l.component = s.component
         and s.embedding is not null
@@ -1272,8 +1483,8 @@ export async function findNearestLiveLessonTo(
 }
 
 /**
- * @public Record one reflection attempt for `(conversationId, seq)`. Idempotent on `(conversation_id, seq)`:
- * a duplicate write returns `{ recorded: false, reflection }` with the original row (Plan 0008 E2).
+ * @public Record one reflection attempt for `(conversationId, seq)`. Idempotent on `(conversation_id, seq)`: a duplicate
+ * write returns `{ recorded: false, reflection }` with the original row (Plan 0008 E2, ADR 0028).
  */
 export async function recordReflection(
   db: TenantQueryable,
@@ -1282,6 +1493,8 @@ export async function recordReflection(
     seq: number;
     outcome: ReflectionOutcome;
     lessonId?: string | null;
+    reflectionConversationId?: string | null;
+    error?: string | null;
   },
 ): Promise<{ recorded: boolean; reflection: ReflectionRecord }> {
   if (!isUuid(input.conversationId)) {
@@ -1294,18 +1507,25 @@ export async function recordReflection(
     throw new LessonValidationError(`unknown reflection outcome "${String(input.outcome)}"`);
   }
   const lessonId = input.lessonId ?? null;
-  if (input.outcome === "no_entry" && lessonId !== null) {
-    throw new LessonValidationError("a no_entry reflection cannot reference a lesson");
+  if (input.outcome !== "recorded" && lessonId !== null) {
+    throw new LessonValidationError("only a recorded reflection references a lesson");
   }
-  if (input.outcome === "entry" && (lessonId === null || !isUuid(lessonId))) {
-    throw new LessonValidationError("an entry reflection requires a valid lessonId UUID");
+  if (input.outcome === "recorded" && (lessonId === null || !isUuid(lessonId))) {
+    throw new LessonValidationError("a recorded reflection requires a valid lessonId UUID");
   }
   const inserted = await db.query<ReflectionRow>(
-    `insert into reflections (conversation_id, seq, outcome, lesson_id)
-     values ($1, $2, $3, $4)
+    `insert into reflections (conversation_id, seq, outcome, lesson_id, reflection_conversation_id, error)
+     values ($1, $2, $3, $4, $5, $6)
      on conflict (conversation_id, seq) do nothing
      returning ${REFLECTION_COLUMNS}`,
-    [input.conversationId, input.seq, input.outcome, lessonId],
+    [
+      input.conversationId,
+      input.seq,
+      input.outcome,
+      lessonId,
+      input.reflectionConversationId ?? null,
+      input.error ?? null,
+    ],
   );
   if (inserted.rows[0]) {
     return { recorded: true, reflection: reflectionFromRow(inserted.rows[0]) };
@@ -1329,7 +1549,7 @@ function onlySettings(rows: SettingsRow[]): ExperienceSettingsRecord {
   return settingsFromRow(row);
 }
 
-/** @public Read the tenant's single `experience_settings` row (ADR 0026). */
+/** @public Read the tenant's single `experience_settings` row (ADR 0026, 0028). */
 export async function readExperienceSettings(
   db: TenantQueryable,
 ): Promise<ExperienceSettingsRecord> {
@@ -1339,7 +1559,13 @@ export async function readExperienceSettings(
   return onlySettings(rows);
 }
 
-/** @public Update the tenant's single `experience_settings` row (Plan 0008 E4). */
+const rate = (name: string, value: number | undefined): void => {
+  if (value !== undefined && (!Number.isFinite(value) || value < 0 || value > 1)) {
+    throw new LessonValidationError(`${name} must be between 0 and 1, not ${String(value)}`);
+  }
+};
+
+/** @public Update the tenant's single `experience_settings` row: only the fields given change (ADR 0028). */
 export async function updateExperienceSettings(
   db: TenantQueryable,
   patch: UpdateExperienceSettingsInput,
@@ -1347,45 +1573,47 @@ export async function updateExperienceSettings(
   if (patch.mode !== undefined && !EXPERIENCE_MODES.includes(patch.mode)) {
     throw new LessonValidationError(`unknown experience mode "${String(patch.mode)}"`);
   }
-  const hasEnabled = patch.enabled !== undefined;
-  const hasMode = patch.mode !== undefined;
-  const hasCurator = patch.curatorModel !== undefined;
-  const hasEmbedding = patch.embeddingModel !== undefined;
-  const hasFloor = patch.minSimilarity !== undefined;
+  if (patch.approval !== undefined && !APPROVALS.includes(patch.approval)) {
+    throw new LessonValidationError(`unknown approval "${String(patch.approval)}"`);
+  }
+  for (const level of [patch.reflectorReasoning, patch.curatorReasoning]) {
+    if (level != null && !REASONING_LEVELS.includes(level)) {
+      throw new LessonValidationError(`unknown reasoning level "${String(level)}"`);
+    }
+  }
   if (
-    hasFloor &&
-    (!Number.isFinite(patch.minSimilarity) ||
-      (patch.minSimilarity ?? 0) < -1 ||
-      (patch.minSimilarity ?? 0) > 1)
+    patch.minSimilarity !== undefined &&
+    (!Number.isFinite(patch.minSimilarity) || patch.minSimilarity < -1 || patch.minSimilarity > 1)
   ) {
     throw new LessonValidationError(
       `minSimilarity must be between -1 and 1, not ${String(patch.minSimilarity)}`,
     );
   }
-  if (!hasEnabled && !hasMode && !hasCurator && !hasEmbedding && !hasFloor) {
-    return readExperienceSettings(db);
-  }
+  rate("failedCheckRate", patch.failedCheckRate);
+  rate("signalRate", patch.signalRate);
+  rate("passedRate", patch.passedRate);
+  const columns: [string, unknown][] = [
+    ["reflection_enabled", patch.reflectionEnabled],
+    ["injection_enabled", patch.injectionEnabled],
+    ["mode", patch.mode],
+    ["approval", patch.approval],
+    ["reflector_model", patch.reflectorModel],
+    ["reflector_reasoning", patch.reflectorReasoning],
+    ["curator_model", patch.curatorModel],
+    ["curator_reasoning", patch.curatorReasoning],
+    ["embedding_model", patch.embeddingModel],
+    ["min_similarity", patch.minSimilarity],
+    ["failed_check_rate", patch.failedCheckRate],
+    ["signal_rate", patch.signalRate],
+    ["passed_rate", patch.passedRate],
+  ];
+  const given = columns.filter(([, value]) => value !== undefined);
+  if (given.length === 0) return readExperienceSettings(db);
+  // The column names are this function's own, never the caller's.
+  const assignments = given.map(([column], index) => `${column} = $${index + 1}`).join(", ");
   const { rows } = await db.query<SettingsRow>(
-    `update experience_settings
-        set enabled = case when $1 then $2 else enabled end,
-            mode = case when $3 then $4 else mode end,
-            curator_model = case when $5 then $6 else curator_model end,
-            embedding_model = case when $7 then $8 else embedding_model end,
-            min_similarity = case when $9 then $10 else min_similarity end,
-            updated_at = now()
-     returning ${SETTINGS_COLUMNS}`,
-    [
-      hasEnabled,
-      patch.enabled ?? false,
-      hasMode,
-      patch.mode ?? "shadow",
-      hasCurator,
-      patch.curatorModel ?? null,
-      hasEmbedding,
-      patch.embeddingModel ?? null,
-      hasFloor,
-      patch.minSimilarity ?? 0,
-    ],
+    `update experience_settings set ${assignments}, updated_at = now() returning ${SETTINGS_COLUMNS}`,
+    given.map(([, value]) => value),
   );
   return onlySettings(rows);
 }

@@ -1636,12 +1636,10 @@ describe("memory", () => {
     lesson: "Stop retrying the billing tool and explain the temporary rate limit.",
     scope: "global",
     status: "proposed",
-    verdict: "confounded",
-    confidence: 0.5,
+    revision: 1,
+    pendingRevision: null,
+    observations: 1,
     uses: 0,
-    wins: 0,
-    losses: 0,
-    supersededBy: null,
     retiredReason: null,
     lastUsedAt: null,
     createdAt: "2026-12-03T10:00:00.000Z",
@@ -1815,12 +1813,12 @@ describe("memory", () => {
         seq: 3,
         createdAt: "2026-12-03T10:00:00.000Z",
         status: "completed",
-        outcome: "entry",
+        outcome: "recorded",
         lessonId: LESSON_ID,
       });
     expect(await h.service.reflection(h.access, "task-1")).toMatchObject({
       status: "completed",
-      outcome: "entry",
+      outcome: "recorded",
       lessonId: LESSON_ID,
     });
 
@@ -1836,8 +1834,14 @@ describe("memory", () => {
 
     reply = () =>
       json(200, {
-        admission: { total: 4, entries: 1, noEntries: 3, rate: 0.25 },
-        confounding: { lessons: 2, confounded: 1, share: 0.5 },
+        admission: {
+          total: 4,
+          recorded: 1,
+          declined: 1,
+          nothingProposed: 1,
+          failed: 1,
+          rate: 0.25,
+        },
         injection: {
           turns: 2,
           injectedTurns: 1,
@@ -1847,7 +1851,7 @@ describe("memory", () => {
           days: 30,
         },
         stale: [lesson],
-        contradictions: [],
+        pendingRevisions: [],
         staleDays: 30,
       });
     expect(await h.service.experienceEffect(h.access)).toMatchObject({

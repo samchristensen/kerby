@@ -64,6 +64,7 @@ async function prepareControl(config: ControlConfig) {
       clusterPort: config.clusterPort,
       tenantDbSslmode: config.tenantDbSslmode,
       templateDatabase: config.templateDatabase,
+      experienceApproval: config.experienceApproval,
     },
   };
   const close = async () => {

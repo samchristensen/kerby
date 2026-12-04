@@ -150,6 +150,7 @@ import {
   getExperienceProbe,
   getExperienceSettings,
   getReflection,
+  listExperienceLessonEvents,
   listExperienceLessons,
   previewExperience,
   probeExperienceLesson,
@@ -910,6 +911,22 @@ export function createApiApp(deps: ApiDeps): FetchHandler {
         if (!id.success) throw new HttpError(404, "not_found", "lesson not found");
         return json(200, await inTenant(principal, (ctx) => getExperienceLesson(ctx, id.data)));
       }),
+    ],
+    [
+      "GET",
+      "/v1/experience/lessons/:id/events",
+      authed(
+        "GET /v1/experience/lessons/:id/events",
+        "admin",
+        async (_request, params, principal) => {
+          const id = z.uuid().safeParse(params.id);
+          if (!id.success) throw new HttpError(404, "not_found", "lesson not found");
+          return json(
+            200,
+            await inTenant(principal, (ctx) => listExperienceLessonEvents(ctx, id.data)),
+          );
+        },
+      ),
     ],
     [
       "PATCH",

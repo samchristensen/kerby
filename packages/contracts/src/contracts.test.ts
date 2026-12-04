@@ -404,12 +404,10 @@ describe("experience library", () => {
     lesson: "Stop retrying the billing tool and explain the temporary rate limit.",
     scope: "prompt:support",
     status: "proposed",
-    verdict: "confounded",
-    confidence: 0.6,
+    revision: 1,
+    pendingRevision: null,
+    observations: 1,
     uses: 0,
-    wins: 0,
-    losses: 0,
-    supersededBy: null,
     retiredReason: null,
     lastUsedAt: null,
     createdAt: "2026-12-03T10:00:00.000Z",
@@ -428,8 +426,7 @@ describe("experience library", () => {
 
   it("parses the effect view, a probe and a bounded ablation", () => {
     const effect = {
-      admission: { total: 4, entries: 1, noEntries: 3, rate: 0.25 },
-      confounding: { lessons: 2, confounded: 1, share: 0.5 },
+      admission: { total: 4, recorded: 1, declined: 1, nothingProposed: 1, failed: 1, rate: 0.25 },
       injection: {
         turns: 2,
         injectedTurns: 1,
@@ -439,7 +436,7 @@ describe("experience library", () => {
         days: 30,
       },
       stale: [],
-      contradictions: [],
+      pendingRevisions: [],
       staleDays: 30,
     };
     expect(ExperienceEffectSchema.parse(effect)).toEqual(effect);
@@ -539,11 +536,19 @@ describe("experience library", () => {
 
   it("parses injection settings and a preview, and refuses an unknown mode or a stray field", () => {
     const settings = {
-      enabled: false,
+      reflectionEnabled: true,
+      injectionEnabled: false,
       mode: "shadow" as const,
+      approval: "human" as const,
+      reflectorModel: null,
+      reflectorReasoning: null,
       curatorModel: null,
+      curatorReasoning: "low" as const,
       embeddingModel: null,
       minSimilarity: 0.35,
+      failedCheckRate: 1,
+      signalRate: 1,
+      passedRate: 0,
       updatedAt: null,
     };
     expect(ExperienceSettingsSchema.parse(settings)).toEqual(settings);
@@ -554,17 +559,27 @@ describe("experience library", () => {
       false,
     );
     expect(ExperienceSettingsSchema.safeParse({ ...settings, mode: "always" }).success).toBe(false);
-    expect(UpdateExperienceSettingsRequestSchema.safeParse({ enabled: true }).success).toBe(true);
     expect(
-      UpdateExperienceSettingsRequestSchema.safeParse({ enabled: true, mode: "inject" }).success,
+      UpdateExperienceSettingsRequestSchema.safeParse({ injectionEnabled: true }).success,
+    ).toBe(true);
+    expect(
+      UpdateExperienceSettingsRequestSchema.safeParse({
+        reflectionEnabled: false,
+        approval: "auto",
+        curatorModel: null,
+        reflectorReasoning: "medium",
+        passedRate: 0.1,
+      }).success,
     ).toBe(true);
     expect(UpdateExperienceSettingsRequestSchema.safeParse({}).success).toBe(false);
-    expect(
-      UpdateExperienceSettingsRequestSchema.safeParse({ enabled: true, mode: "always" }).success,
-    ).toBe(false);
-    expect(
-      UpdateExperienceSettingsRequestSchema.safeParse({ enabled: true, curatorModel: "x" }).success,
-    ).toBe(false);
+    for (const bad of [
+      { mode: "always" },
+      { approval: "maybe" },
+      { signalRate: 1.5 },
+      { curatorReasoning: "max" },
+      { enabled: true },
+    ])
+      expect(UpdateExperienceSettingsRequestSchema.safeParse(bad).success).toBe(false);
 
     expect(
       ExperiencePreviewQuerySchema.safeParse({

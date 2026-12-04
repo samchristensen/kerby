@@ -14,6 +14,7 @@ import {
   type ExperienceProbe,
   type ExperienceSettings,
   type LessonCounts as LessonCountsView,
+  type LessonEvent,
   type LessonEvidence as LessonEvidenceView,
   type LessonSummary as LessonSummaryView,
   type Lesson as LessonView,
@@ -49,11 +50,13 @@ import {
   type LessonWithEvidence,
   type LintProblem,
   lintLesson,
+  listLessonEvents,
   listLessonsPage,
   readExperienceEffect,
   readExperienceSettings,
   rejectLesson,
   retireLesson,
+  type UpdateExperienceSettingsInput,
   type UpdateLessonInput,
   updateExperienceSettings,
   updateLesson,
@@ -73,7 +76,7 @@ import {
 
 /** A worker's answer to `reflect-conversation`: written by Kerby's own handler, still checked before its fields are read. */
 const ReflectionResultSchema = z.object({
-  outcome: z.enum(["entry", "no_entry"]),
+  outcome: z.enum(["recorded", "declined", "nothing_proposed", "failed", "error"]),
   lessonId: z.uuid().nullable(),
 });
 
@@ -143,7 +146,7 @@ type ReflectionView =
   | (ReflectionIdentity & { status: "pending" | "running" })
   | (ReflectionIdentity & {
       status: "completed";
-      outcome: "entry" | "no_entry";
+      outcome: "recorded" | "declined" | "nothing_proposed" | "failed" | "error";
       lessonId: string | null;
     })
   | (ReflectionIdentity & { status: "failed"; error: string });
@@ -168,12 +171,10 @@ function lessonView(lesson: LessonWithEvidence): LessonView {
     lesson: lesson.lesson,
     scope: lesson.scope,
     status: lesson.status,
-    verdict: lesson.verdict,
-    confidence: lesson.confidence,
+    revision: lesson.revision,
+    pendingRevision: lesson.pendingRevision,
+    observations: lesson.observations,
     uses: lesson.uses,
-    wins: lesson.wins,
-    losses: lesson.losses,
-    supersededBy: lesson.supersededBy,
     retiredReason: lesson.retiredReason,
     lastUsedAt: lesson.lastUsedAt?.toISOString() ?? null,
     createdAt: lesson.createdAt.toISOString(),
@@ -224,13 +225,9 @@ export async function getExperienceEffect(ctx: TenantContext): Promise<Experienc
   const effect = await readExperienceEffect(ctx.db);
   return {
     admission: effect.admission,
-    confounding: effect.confounding,
     injection: effect.injection,
     stale: effect.stale.map(summaryView),
-    contradictions: effect.contradictions.map((contradiction) => ({
-      superseded: summaryView(contradiction.superseded),
-      replacement: summaryView(contradiction.replacement),
-    })),
+    pendingRevisions: effect.pendingRevisions.map(summaryView),
     staleDays: effect.staleDays,
   };
 }
@@ -304,6 +301,31 @@ async function embedLesson(
 }
 
 /**
+ * `GET /v1/experience/lessons/:id/events`: the lesson's timeline, every change with who made it and its before and
+ * after, oldest first (ADR 0028). Tenant content: it quotes the lesson.
+ */
+export async function listExperienceLessonEvents(
+  ctx: TenantContext,
+  id: string,
+): Promise<{ events: LessonEvent[] }> {
+  if (!(await getLesson(ctx.db, id))) throw new NotFoundError("lesson not found");
+  const events = await listLessonEvents(ctx.db, id);
+  return {
+    events: events.map((event) => ({
+      id: event.id,
+      type: event.type,
+      actor: event.actor,
+      conversationId: event.conversationId,
+      seq: event.seq,
+      revision: event.revision,
+      before: event.before,
+      after: event.after,
+      createdAt: event.createdAt.toISOString(),
+    })),
+  };
+}
+
+/**
  * `PATCH /v1/experience/lessons/:id`: correct the cue, operation, kind, component or scope. A retired lesson is
  * read-only. Audited by id only: a cue or a lesson never reaches the audit log (Plan 0008 E3).
  */
@@ -332,7 +354,7 @@ export async function updateExperienceLesson(
     scope: update.scope ?? before.scope,
   });
   if (problems.length > 0) throw new LessonLintError(problems);
-  const updated = await updateLesson(ctx.db, id, update);
+  const updated = await updateLesson(ctx.db, id, update, principal.actor);
   if (updated.cueKey !== before.cueKey) {
     // The edit cleared the old cue's vector; embed the new one now. The edit stands either way: an accept embeds again.
     const embedded = await embedLesson(deps, ctx, updated);
@@ -421,7 +443,7 @@ export async function acceptExperienceLesson(
   });
   if (problems.length > 0) throw new LessonLintError(problems);
   // Only the revision that was checked goes live: an edit in between is a 409, and so is a second reviewer.
-  await acceptLesson(ctx.db, id, current.revision);
+  await acceptLesson(ctx.db, id, { actor: principal.actor, revision: current.revision });
   await audit(deps.control, {
     tenantId: principal.tenantId,
     actor: principal.actor,
@@ -443,7 +465,7 @@ export async function rejectExperienceLesson(
   id: string,
   body: RejectLessonRequest,
 ): Promise<LessonView> {
-  await rejectLesson(ctx.db, id, body.reason);
+  await rejectLesson(ctx.db, id, { actor: principal.actor, reason: body.reason });
   await audit(deps.control, {
     tenantId: principal.tenantId,
     actor: principal.actor,
@@ -463,7 +485,7 @@ export async function retireExperienceLesson(
   principal: Principal,
   id: string,
 ): Promise<LessonView> {
-  await retireLesson(ctx.db, id);
+  await retireLesson(ctx.db, id, { actor: principal.actor });
   await audit(deps.control, {
     tenantId: principal.tenantId,
     actor: principal.actor,
@@ -795,16 +817,23 @@ export async function putExperienceSettings(
   principal: Principal,
   patch: UpdateExperienceSettingsRequest,
 ): Promise<ExperienceSettings> {
-  const updated = await updateExperienceSettings(ctx.db, {
-    ...(patch.enabled === undefined ? {} : { enabled: patch.enabled }),
-    ...(patch.mode === undefined ? {} : { mode: patch.mode }),
-    ...(patch.minSimilarity === undefined ? {} : { minSimilarity: patch.minSimilarity }),
-  });
+  // The request was parsed at the boundary: only the fields it named are here, and only those change.
+  const changed = Object.fromEntries(
+    Object.entries(patch).filter(([, value]) => value !== undefined),
+  ) as UpdateExperienceSettingsInput;
+  const updated = await updateExperienceSettings(ctx.db, changed);
   await audit(deps.control, {
     tenantId: principal.tenantId,
     actor: principal.actor,
     action: "experience.settings.put",
-    detail: { enabled: updated.enabled, mode: updated.mode, minSimilarity: updated.minSimilarity },
+    // Names and switches only: models and rates are the tenant's settings, not its content, but the log needs no more.
+    detail: {
+      fields: Object.keys(changed).sort().join(","),
+      reflectionEnabled: updated.reflectionEnabled,
+      injectionEnabled: updated.injectionEnabled,
+      mode: updated.mode,
+      approval: updated.approval,
+    },
   });
   return settingsView(updated);
 }
@@ -866,11 +895,19 @@ function settingsView(
   settings: Awaited<ReturnType<typeof readExperienceSettings>>,
 ): ExperienceSettings {
   return {
-    enabled: settings.enabled,
+    reflectionEnabled: settings.reflectionEnabled,
+    injectionEnabled: settings.injectionEnabled,
     mode: settings.mode,
+    approval: settings.approval,
+    reflectorModel: settings.reflectorModel,
+    reflectorReasoning: settings.reflectorReasoning,
     curatorModel: settings.curatorModel,
+    curatorReasoning: settings.curatorReasoning,
     embeddingModel: settings.embeddingModel,
     minSimilarity: settings.minSimilarity,
+    failedCheckRate: settings.failedCheckRate,
+    signalRate: settings.signalRate,
+    passedRate: settings.passedRate,
     updatedAt: settings.updatedAt?.toISOString() ?? null,
   };
 }

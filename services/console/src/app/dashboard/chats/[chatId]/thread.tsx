@@ -131,12 +131,12 @@ function ReflectControl({
     case "running":
       return <span className="text-xs text-muted">Reflecting…</span>;
     case "completed":
-      return reflection.outcome === "entry" && reflection.lessonId ? (
+      return reflection.outcome === "recorded" && reflection.lessonId ? (
         <Link
           href={`/dashboard/memory/${reflection.lessonId}`}
           className="text-xs font-medium text-brand-text hover:underline"
         >
-          Reflected · a lesson was proposed →
+          Reflected · a lesson was recorded →
         </Link>
       ) : (
         <span className="text-xs text-muted">Reflected · no lesson</span>
@@ -237,7 +237,7 @@ export function ChatThread({ chat }: { chat: ChatView }) {
     }
   }, [chat.id]);
 
-  /** Poll one reflection until it completes or fails; the thread shows the proposal (a link) or `no_entry`. */
+  /** Poll one reflection until it completes or fails; the thread shows the lesson (a link) or that there was none. */
   async function pollReflection(id: string, seq: number, attempt = 0) {
     const view = await reflectionAction(id).catch(() => undefined);
     if (view !== undefined) {

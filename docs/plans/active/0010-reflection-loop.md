@@ -38,19 +38,19 @@ depend on it and can start at once.
 
 ### R1 The schema cutover
 
-- [ ] `experience/0003_…sql`: `lesson_events`; `lessons.observations` and `revision`; a pending revision for human
+- [x] `experience/0003_…sql`: `lesson_events`; `lessons.observations` and `revision`; a pending revision for human
   approval (`lesson_revisions` or columns, the implementer's call, recorded in the Log); drop `superseded_by`, `verdict`,
   `confidence`, `wins`, `losses`; `reflections` gains `outcome` ∈ `recorded`, `declined`, `nothing_proposed`, `failed`,
   `error`, `reflection_conversation_id`; `curation_rounds`; `tool_proposals`; `reflection_decisions`;
   `reflection_overrides`; `experience_turns` gains `lessons` (ids and revisions) and `block`; `experience_settings`
   splits into `reflection_enabled` (default true), `injection_enabled`/`mode`, and adds `approval`, `min_similarity`,
   reflector and curator `model`/`reasoning`, and the three sampling rates.
-- [ ] `conversations.reflects_conversation_id` and `reflects_seq` for `kind = 'reflection'`.
-- [ ] The repo writes an event for every change (create, revision proposed, refine, corroborate, accept, reject, edit,
+- [x] `conversations.reflects_conversation_id` and `reflects_seq` for `kind = 'reflection'`.
+- [x] The repo writes an event for every change (create, revision proposed, refine, corroborate, accept, reject, edit,
   retire, measured, embedded) in the same transaction as the change, with actor and before/after.
-- [ ] Clean cutover of every caller: api, console, contracts, worker, tests. `EXPERIENCE_APPROVAL` install config sets a
+- [x] Clean cutover of every caller: api, console, contracts, worker, tests. `EXPERIENCE_APPROVAL` install config sets a
   new tenant's default (`human`; Compose dev `auto`).
-- [ ] Tests: each change writes its event; a rejected refinement leaves the live text and retrieval unchanged; a
+- [x] Tests: each change writes its event; a rejected refinement leaves the live text and retrieval unchanged; a
   corroboration raises `observations` and not `uses`.
 
 ### R2 Sampling and the reflector
@@ -132,3 +132,12 @@ retiring probe replay and ablation (they stay until evals have measured enough t
 - 2026-12-04 R0: `LessonStateError` replaces `LessonRetiredError` (409 `lesson_state`, the console shows the api's message); `acceptLesson(id, revision)`, `rejectLesson` and `retireLesson` are single conditional updates; the server lints a PATCH (without the duplicate check, which waits for the accept's vector); shelves page by `created_at` (`experience/0005` swaps the index); `uses` and the effect counters leave `updated_at` alone.
 - 2026-12-04 R0: `upsertLesson` counts under `pg_advisory_xact_lock(hashtext('kerby.lessons.create'))`; a reflection that meets a full library records `no_entry` (logged `library_full`) on its first attempt instead of retrying. R1's `reflections.outcome` will record it as `failed` with the error.
 - 2026-12-04 R0 observed on a Compose stack (fake model): two echo turns reusing a call id wrote two tool-result objects; a full-sentence message matched a live lesson by keyword and got the framed 253-character block (`experience_turns`, `uses` 1); PATCH lint 400, retire-a-proposal and reject-a-live 409 `lesson_state`; accept ran `embed-lesson` (no model: text-only check); no lesson text in the logs.
+- 2026-12-04 R1: `experience/0006_reflection_loop` (the plan's `0003` was taken by R0's migrations). The pending revision
+  is a `lesson_revisions` row past `lessons.revision`, named by `lessons.pending_revision` (one at a time: a newer
+  refinement replaces it); superseded rows became retired (`superseded`) before the pointer went; `experience_turns`
+  keeps `lesson_count` and gains `lessons` (id, revision) and `block`. Every repo write takes an actor and appends its
+  `lesson_events` row in the same transaction; `GET /v1/experience/lessons/:id/events` reads the timeline. The effect
+  view lost confounding and contradictions for the reflection outcomes and the refinements waiting. Until R2's sampling,
+  the old one-shot `reflect-conversation` still runs only where injection is on (as `enabled` did), records `failed`
+  for a full library, and refines (pending under `human`) instead of superseding. `EXPERIENCE_APPROVAL` (control) sets a
+  new tenant's approval; Compose sets `auto`.

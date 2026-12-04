@@ -46,6 +46,11 @@ const controlConfigSchema = z
     /** The install's tenant's name, used when control first makes it (ADR 0024). */
     kerbyTenantName: TenantNameSchema.default("default"),
     /**
+     * Who approves a lesson for a tenant control makes (ADR 0028): `human` (a person accepts each in the console) or
+     * `auto` (the curator's accept makes it live). The tenant changes it in the console afterwards.
+     */
+    experienceApproval: z.enum(["human", "auto"]).default("human"),
+    /**
      * The tenant's configured API key, `kb_<12 hex>_<43 base64url>` (`make secrets-key` makes one), with every scope.
      * Control keeps it live at every start and revokes the one configured before it.
      */

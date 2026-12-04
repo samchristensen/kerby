@@ -93,6 +93,7 @@ async function start(wrap?: (cluster: ClusterAdmin) => ClusterAdmin) {
       clusterHost: adminHost.hostname,
       clusterPort: Number(adminHost.port),
       templateDatabase,
+      experienceApproval: "auto",
     },
   };
   await ensureTemplate(deps);
@@ -138,6 +139,10 @@ describe("provisioning", () => {
       (await own.query("select '[1,0]'::halfvec <=> '[0,1]'::halfvec as distance")).rows,
     ).toEqual([{ distance: 1 }]);
     await own.query("insert into conversations (model) values ('m')"); // the role can use its schema
+    // The install's approval mode (`EXPERIENCE_APPROVAL`) is the new tenant's; the migration's default is `human`.
+    expect((await own.query("select approval from experience_settings")).rows).toEqual([
+      { approval: "auto" },
+    ]);
 
     // A second tenant's role cannot connect to the first tenant's database: the seam a SaaS return relies on.
     const other = await provision("globex");
@@ -487,7 +492,7 @@ describe("migration fan-out", () => {
     // applied, and its database never had `vector`, which its own role may not create: the fan-out installs it first.
     const own = createTenantDb(await tenantUrl(behind.id));
     await own.query(
-      "drop table eval_conversations, eval_results, eval_runs, eval_cases, eval_suites, eval_settings, tool_oauth_flows, conversation_tools, integration_tools, tools, tool_servers, experience_turns, reflections, lesson_revisions, lesson_evidence, lessons, experience_settings, search_chunks, search_progress, search_settings, trace_segments, tool_executions, messages, conversations",
+      "drop table eval_conversations, eval_results, eval_runs, eval_cases, eval_suites, eval_settings, tool_oauth_flows, conversation_tools, integration_tools, tools, tool_servers, experience_turns, reflections, curation_rounds, tool_proposals, reflection_decisions, reflection_overrides, lesson_events, lesson_revisions, lesson_evidence, lessons, experience_settings, search_chunks, search_progress, search_settings, trace_segments, tool_executions, messages, conversations",
     );
     await own.query(
       "delete from schema_migrations where name like 'conversations/%' or name like 'search/%' or name like 'experience/%' or name like 'tools/%' or name like 'evals/%'",

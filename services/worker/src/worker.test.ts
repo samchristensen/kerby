@@ -50,6 +50,7 @@ import {
   listLessons,
   MAX_LESSONS,
   readExperienceSettings,
+  readLessonRevisions,
   retireLesson,
   type UpsertLessonInput,
   updateExperienceSettings,
@@ -3220,7 +3221,7 @@ describe("reflections (reflect-conversation)", () => {
     const task = await reflected(t, id);
     expect(task.state).toBe("completed");
     const lessonId = (task.result as { lessonId: string }).lessonId;
-    expect(task.result).toEqual({ outcome: "entry", lessonId });
+    expect(task.result).toEqual({ outcome: "recorded", lessonId });
 
     const lessons = await listLessons(t.ctx.db);
     expect(lessons).toHaveLength(1);
@@ -3233,9 +3234,8 @@ describe("reflections (reflect-conversation)", () => {
       scope: "global",
       // A proposal: nothing reaches a turn until a person accepts it.
       status: "proposed",
-      verdict: "helped",
+      observations: 1,
     });
-    expect(lessons[0]?.confidence).toBeCloseTo(7 / 9);
 
     const lesson = await getLesson(t.ctx.db, lessonId);
     expect(lesson?.evidence).toHaveLength(1);
@@ -3245,24 +3245,18 @@ describe("reflections (reflect-conversation)", () => {
       kind: "contrast",
     });
     expect(await getReflection(t.ctx.db, turn.id, turn.seq)).toMatchObject({
-      outcome: "entry",
+      outcome: "recorded",
       lessonId,
     });
 
-    // The verdict came from the judgment port, with the turn and the lesson as its state: not the curator's self-report.
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.state).toMatchObject({
-      lesson: expect.objectContaining({ lesson: lessons[0]?.lesson }),
-    });
-    // Both model calls are billed, once each, under the task.
+    // No verdict is asked for any more: the lesson's effect is measured by evals (ADR 0028).
+    expect(calls).toHaveLength(0);
+    // The curator's call is billed, once, under the task.
     const usage = await h.control.db.query<{ dedupe_key: string }>(
       "select dedupe_key from usage where tenant_id = $1 and dedupe_key like 'reflection:%' order by dedupe_key",
       [t.id],
     );
-    expect(usage.rows).toEqual([
-      { dedupe_key: `reflection:${id}:curator:1` },
-      { dedupe_key: `reflection:${id}:verdict` },
-    ]);
+    expect(usage.rows).toEqual([{ dedupe_key: `reflection:${id}:curator:1` }]);
   });
 
   it("embeds a lesson's cue with the tenant's search model and remembers the model", async () => {
@@ -3315,8 +3309,7 @@ describe("reflections (reflect-conversation)", () => {
       cue: "When the billing tool returns a rate limit error",
       lesson: "Stop retrying the billing tool and explain the temporary rate limit.",
       scope: "global",
-      verdict: "confounded",
-      confidence: 0.5,
+      actor: "user:test",
       evidence: { conversationId: turn.id, seq: turn.seq, kind: "adopted" },
     });
     expect(lesson.embeddingModel).toBeNull();
@@ -3356,9 +3349,9 @@ describe("reflections (reflect-conversation)", () => {
     });
     const task = await reflected(t, id);
     expect(task.state).toBe("completed");
-    expect(task.result).toEqual({ outcome: "no_entry", lessonId: null });
+    expect(task.result).toEqual({ outcome: "nothing_proposed", lessonId: null });
     expect(await getReflection(t.ctx.db, turn.id, turn.seq)).toMatchObject({
-      outcome: "no_entry",
+      outcome: "nothing_proposed",
       lessonId: null,
     });
     expect(await listLessons(t.ctx.db)).toEqual([]);
@@ -3379,8 +3372,8 @@ describe("reflections (reflect-conversation)", () => {
     const t = await h.tenant("acme");
     const turn = await finishedTurn(h, t, "I want to cancel");
     await t.ctx.db.query(
-      `insert into lessons (kind, component, cue, lesson, scope, status, verdict, confidence, cue_key)
-       select 'fact', 'system', 'cue ' || i, 'Use system prompt rule ' || i, 'global', 'proposed', 'confounded', 0.5, 'key-' || i
+      `insert into lessons (kind, component, cue, lesson, scope, status, cue_key)
+       select 'fact', 'system', 'cue ' || i, 'Use system prompt rule ' || i, 'global', 'proposed', 'key-' || i
          from generate_series(1, $1) as i`,
       [MAX_LESSONS],
     );
@@ -3388,8 +3381,11 @@ describe("reflections (reflect-conversation)", () => {
     const id = await h.spawn(t, "reflect-conversation", { conversationId: turn.id, seq: turn.seq });
     const task = await reflected(t, id);
     expect(task.state).toBe("completed");
-    expect(task.result).toEqual({ outcome: "no_entry", lessonId: null });
-    expect(await getReflection(t.ctx.db, turn.id, turn.seq)).toMatchObject({ outcome: "no_entry" });
+    expect(task.result).toEqual({ outcome: "failed", lessonId: null });
+    expect(await getReflection(t.ctx.db, turn.id, turn.seq)).toMatchObject({
+      outcome: "failed",
+      error: "the experience library is full: retire stale lessons",
+    });
     const attempts = await t.ctx.db.query<{ attempts: number }>(
       "select attempts from absurd.t_reflect where task_id = $1",
       [id],
@@ -3427,7 +3423,7 @@ describe("reflections (reflect-conversation)", () => {
     expect(await listLessons(t.ctx.db)).toHaveLength(1);
   });
 
-  it("supersedes a lesson when the same cue carries a different operation", async () => {
+  it("refines a lesson when the same cue carries a different operation, pending under human approval", async () => {
     const curated: Curated = {
       replies: [
         entry("check the plan before refunding; the refund tool is the system's"),
@@ -3458,21 +3454,21 @@ describe("reflections (reflect-conversation)", () => {
     });
     const secondTask = await reflected(t, secondId);
     const secondLesson = (secondTask.result as { lessonId: string }).lessonId;
-    expect(secondLesson).not.toBe(firstLesson);
-
-    // Both rows are kept: the old one points at its replacement and leaves the active cue slot.
-    const old = await getLesson(t.ctx.db, firstLesson);
-    expect(old?.supersededBy).toBe(secondLesson);
-    const current = await getLesson(t.ctx.db, secondLesson);
+    // The same lesson, refined: under human approval the better text waits as its next revision (ADR 0028).
+    expect(secondLesson).toBe(firstLesson);
+    const current = await getLesson(t.ctx.db, firstLesson);
     expect(current).toMatchObject({
       status: "proposed",
+      revision: 1,
+      pendingRevision: 2,
+      observations: 2,
       cue: "a customer asks to cancel a subscription",
-      lesson: "ask for the account id before any refund; the account lookup is the system's",
+      lesson: "check the plan before refunding; the refund tool is the system's",
     });
-    expect((await listLessons(t.ctx.db)).map((lesson) => lesson.id)).toEqual([secondLesson]);
-    expect(
-      (await listLessons(t.ctx.db, { includeSuperseded: true })).map((lesson) => lesson.id),
-    ).toEqual(expect.arrayContaining([firstLesson, secondLesson]));
+    expect(await readLessonRevisions(t.ctx.db, [{ id: firstLesson, revision: 2 }])).toMatchObject([
+      { lesson: "ask for the account id before any refund; the account lookup is the system's" },
+    ]);
+    expect((await listLessons(t.ctx.db)).map((lesson) => lesson.id)).toEqual([firstLesson]);
   });
 
   it("shows the curator the turn only: no grader, rubric or score, and no tools", async () => {
@@ -3499,9 +3495,7 @@ describe("reflections (reflect-conversation)", () => {
     expect(run?.tools).toEqual([]);
     // The prompt's contract, in git: at most one entry, and trust calibrated elsewhere.
     expect(run?.system).toContain("There is no grader, rubric, or score in a turn");
-    expect(run?.system).toContain(
-      "a separate calibrated judgment decides how much the lesson is trusted",
-    );
+    expect(run?.system).toContain("whether it helps is measured later, by evals, not by you");
     // What the curator read is this turn's transcript, not a score or a hidden answer.
     expect(run?.history).toContain("I want to cancel");
     expect(run?.history).toContain("outcome: completed");
@@ -3537,8 +3531,7 @@ describe("experience injection", () => {
         lesson: "Check the plan before refunding; the refund tool is the system's.",
         scope: "global",
         status: "live",
-        verdict: "confounded",
-        confidence: 0.6,
+        actor: "user:test",
         evidence: { conversationId, seq: 1, kind: "adopted" },
         ...overrides,
       })
@@ -3546,7 +3539,7 @@ describe("experience injection", () => {
   }
 
   const enabled = (t: Tenant, mode: "shadow" | "inject") =>
-    updateExperienceSettings(t.ctx.db, { enabled: true, mode });
+    updateExperienceSettings(t.ctx.db, { injectionEnabled: true, mode });
 
   it("appends live in-scope lessons as one line each, and nothing else", async () => {
     const systems: string[] = [];
@@ -3560,20 +3553,24 @@ describe("experience injection", () => {
     await h.settled(t, conversation.id, 2);
 
     expect(systems[0]).toBe(`Be brief.\n\n${formatExperienceBlock([lesson])}`);
-    // A lesson injected into a completed turn counts one use and one win.
+    // A lesson injected into a turn counts one use.
     expect(await getLesson(t.ctx.db, lesson.id)).toMatchObject({
       uses: 1,
-      wins: 1,
-      losses: 0,
       lastUsedAt: expect.any(Date),
     });
     // The effect view's measurement: one inject row with the line's exact size.
     const measured = await t.ctx.db.query(
-      "select mode, lessons, characters from experience_turns where conversation_id = $1 and seq = 1",
+      "select mode, lessons, characters, block from experience_turns where conversation_id = $1 and seq = 1",
       [conversation.id],
     );
+    // What the turn saw, exactly: the lesson by id and revision, and the block itself.
     expect(measured.rows).toEqual([
-      { mode: "inject", lessons: 1, characters: formatExperienceBlock([lesson]).length },
+      {
+        mode: "inject",
+        lessons: [{ id: lesson.id, revision: 1 }],
+        characters: formatExperienceBlock([lesson]).length,
+        block: formatExperienceBlock([lesson]),
+      },
     ]);
   });
 
@@ -3589,7 +3586,7 @@ describe("experience injection", () => {
     await h.settled(t, conversation.id, 2);
 
     expect(systems[0]).toBe("Be brief.");
-    expect(await getLesson(t.ctx.db, proposal.id)).toMatchObject({ uses: 0, wins: 0 });
+    expect(await getLesson(t.ctx.db, proposal.id)).toMatchObject({ uses: 0 });
   });
 
   it("drops whole lines to stay within the character budget", async () => {
@@ -3605,7 +3602,6 @@ describe("experience injection", () => {
           cue: `cancel ${"x".repeat(300)}`,
           lesson: `lesson ${index} ${"y".repeat(500)}`,
           component: index === 3 ? "tools" : "system",
-          confidence: 0.9 - index / 100,
         }),
       );
     }
@@ -3644,7 +3640,7 @@ describe("experience injection", () => {
 
     // The shadow turn's messages are byte-identical to a turn with no lessons.
     expect(systems[0]).toBe("Be brief.");
-    expect(await getLesson(t.ctx.db, lesson.id)).toMatchObject({ uses: 0, wins: 0 });
+    expect(await getLesson(t.ctx.db, lesson.id)).toMatchObject({ uses: 0 });
     const shadow = logs.find(
       (line) => line.msg === "experience shadow: the block was not injected",
     );
@@ -3658,7 +3654,11 @@ describe("experience injection", () => {
       [conversation.id],
     );
     expect(measured.rows).toEqual([
-      { mode: "shadow", lessons: 1, characters: formatExperienceBlock([lesson]).length },
+      {
+        mode: "shadow",
+        lessons: [{ id: lesson.id, revision: 1 }],
+        characters: formatExperienceBlock([lesson]).length,
+      },
     ]);
   });
 
@@ -3686,8 +3686,8 @@ describe("experience injection", () => {
     await enabled(t, "inject");
     // Between the attempts a person rewrites the lesson and retires it: neither reaches the retry.
     changeBetween = async () => {
-      await updateLesson(t.ctx.db, lesson.id, { lesson: "Refund first, ask later." });
-      await retireLesson(t.ctx.db, lesson.id);
+      await updateLesson(t.ctx.db, lesson.id, { lesson: "Refund first, ask later." }, "user:test");
+      await retireLesson(t.ctx.db, lesson.id, { actor: "user:test" });
     };
 
     await h.post(t, conversation.id, "I want to cancel my plan", "none");
@@ -3868,8 +3868,7 @@ describe("experience evaluation (Plan 0008 E5)", () => {
         lesson: "check the plan before refunding; the refund tool is the system's",
         scope: "global",
         status: "live",
-        verdict: "confounded",
-        confidence: 0.6,
+        actor: "user:test",
         evidence: { conversationId, seq: 1, kind: "adopted" },
       })
     ).lesson;
@@ -3890,7 +3889,7 @@ describe("experience evaluation (Plan 0008 E5)", () => {
       echo: false,
     });
     const t = await h.tenant("acme");
-    await updateExperienceSettings(t.ctx.db, { enabled: true, mode: "inject" });
+    await updateExperienceSettings(t.ctx.db, { injectionEnabled: true, mode: "inject" });
     const turn = await finished(h, t);
 
     const reflection = await eventually("the background reflection", async () => {
@@ -3904,7 +3903,7 @@ describe("experience evaluation (Plan 0008 E5)", () => {
     });
     expect(reflection.state).toBe("completed");
     expect(reflection.params).toEqual({ conversationId: turn.id, seq: turn.seq });
-    expect(reflection.result).toMatchObject({ outcome: "entry" });
+    expect(reflection.result).toMatchObject({ outcome: "recorded" });
     expect(await listLessons(t.ctx.db)).toHaveLength(1);
     // One turn is one reflection, whatever the retry or the console's own click: the idempotency key is the turn.
     const { rows } = await t.ctx.db.query<{ count: number }>(
@@ -3916,7 +3915,7 @@ describe("experience evaluation (Plan 0008 E5)", () => {
   it("indexes only a chat, and never reflects on a reflection", async () => {
     const h = await harness({ modelKeys: async () => "key-0123456789", echo: false });
     const t = await h.tenant("acme");
-    await updateExperienceSettings(t.ctx.db, { enabled: true, mode: "shadow" });
+    await updateExperienceSettings(t.ctx.db, { injectionEnabled: true, mode: "shadow" });
     const followUps: Record<string, string[]> = {};
     for (const kind of ["chat", "eval", "reflection"] as const) {
       const conversation = await insertConversation(t.ctx.db, {

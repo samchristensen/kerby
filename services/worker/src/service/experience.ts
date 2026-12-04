@@ -132,7 +132,7 @@ export async function chooseTurnLessons(
 ): Promise<TurnLessons> {
   try {
     const settings = await readExperienceSettings(ctx.db);
-    if (!settings.enabled) return { enabled: false, mode: settings.mode, lessons: [] };
+    if (!settings.injectionEnabled) return { enabled: false, mode: settings.mode, lessons: [] };
     const built = await buildExperienceBlock(deps, ctx, conversation, text, signal, usageKey);
     return {
       enabled: true,
@@ -184,7 +184,7 @@ export async function runExperiencePreview(
   );
   return {
     seq,
-    enabled: settings.enabled,
+    enabled: settings.injectionEnabled,
     mode: settings.mode,
     block,
     lessons: lessons.map((lesson: LessonRecord) => ({

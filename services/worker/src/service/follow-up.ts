@@ -12,7 +12,8 @@ import type { WorkerDeps } from "../types/index.ts";
 /** Whether the tenant's experience library is on; an unmigrated tenant is off, never a failed turn. */
 async function experienceEnabled(ctx: TenantContext): Promise<boolean> {
   try {
-    return (await readExperienceSettings(ctx.db)).enabled;
+    // Until sampling (plan 0010 R2), a turn is reflected on only where injection is on, as before the switches split.
+    return (await readExperienceSettings(ctx.db)).injectionEnabled;
   } catch (error) {
     log("warn", "could not read experience settings after a turn", errorFields(error));
     return false;

@@ -14,6 +14,7 @@
     "@kerby/db": "workspace:*",
     "@kerby/durable": "workspace:*",
     "@kerby/events": "workspace:*",
+    "@kerby/experience": "workspace:*",
     "@kerby/observability": "workspace:*",
     "@kerby/secrets": "workspace:*",
     "@kerby/serve": "workspace:*",

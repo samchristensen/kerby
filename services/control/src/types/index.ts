@@ -17,5 +17,7 @@ export type ControlDeps = {
     clusterPort: number;
     tenantDbSslmode?: "disable" | "require" | "verify-full" | undefined;
     templateDatabase: string;
+    /** The experience library's approval mode a tenant starts with (ADR 0028). */
+    experienceApproval: "human" | "auto";
   };
 };

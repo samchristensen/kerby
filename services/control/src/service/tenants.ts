@@ -13,6 +13,7 @@ import {
 } from "@kerby/control-plane";
 import { tenantMigrationDirs } from "@kerby/conversations";
 import { migrate, readMigrations } from "@kerby/db";
+import { updateExperienceSettings } from "@kerby/experience";
 import { alert, errorFields, withTenant } from "@kerby/observability";
 import type { ControlDeps } from "../types/index.ts";
 
@@ -52,7 +53,11 @@ export async function provisionTenant(
     await cluster.reassignOwned(tenant.dbName, tenant.dbRole);
     await cluster.restrictDatabase(tenant.dbName, tenant.dbRole);
     // The copy may predate the newest migrations: catch up, as the tenant's own role.
-    await pools.use(tenant.id, (db) => migrate(db, tenantMigrationDirs));
+    await pools.use(tenant.id, async (db) => {
+      await migrate(db, tenantMigrationDirs);
+      // A new tenant takes the install's approval mode; the tenant changes it in the console afterwards (ADR 0028).
+      await updateExperienceSettings(db, { approval: settings.experienceApproval });
+    });
     await setSchemaVersion(control, tenant.id, currentSchemaVersion());
     await ensureDefaultIntegration(control, tenant.id);
     const active = await setTenantStatus(control, tenant.id, "active");

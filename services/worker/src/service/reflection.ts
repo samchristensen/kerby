@@ -1,8 +1,8 @@
-// The `reflect-conversation` task body (ADR 0026): read one finished turn, ask the curator for at most one lesson,
-// calibrate its verdict with a judgment, and store the result as a proposal. A curator run that fails is a retry,
-// never a partial lesson; the whole body is one Absurd step, so a retry resumes with what it already wrote.
+// The `reflect-conversation` task body (ADR 0026): read one finished turn, ask the curator for at most one lesson, and
+// store it (a proposal, or live under `auto` approval; ADR 0028). A curator run that fails is a retry, never a partial
+// lesson; the whole body is one Absurd step, so a retry resumes with what it already wrote.
 import type { AgentRun } from "@kerby/agent";
-import { DEFAULT_JUDGMENT_MODEL, parseModelId } from "@kerby/contracts";
+import { parseModelId } from "@kerby/contracts";
 import { recordUsage } from "@kerby/control-plane";
 import { findConversation, type StoredMessage } from "@kerby/conversations";
 import type { TenantContext } from "@kerby/db";
@@ -12,42 +12,22 @@ import {
   type CuratorEntry,
   findLessonByCue,
   getReflection as getTurnReflection,
-  LESSON_VERDICTS,
   LessonLimitError,
   type LessonScope,
-  type LessonVerdict,
   parseCuratorReply,
   readExperienceSettings,
   recordReflection,
+  refineLesson,
   scopesForConversation,
-  supersedeLesson,
   upsertLesson,
 } from "@kerby/experience";
 import { log } from "@kerby/observability";
 import type { WorkerDeps } from "../types/index.ts";
 import { embedCue } from "./experience.ts";
-import { runJudgment } from "./judgments.ts";
 import { readTurn, type Turn } from "./turn-read.ts";
 
 /** How much of one turn the curator reads: enough for a tool-heavy turn, bounded so a giant one cannot be a model bill. */
 const MAX_TRANSCRIPT_CHARS = 24_000;
-
-/**
- * The confidence levels the judgment answers on. A provider's `score` is the probability-weighted level, so divide by
- * the last index to get the 0..1 confidence a lesson stores.
- */
-const CONFIDENCE_LEVELS = [
-  "none: the turn says nothing about this lesson",
-  "barely: a guess informed by nothing in the turn",
-  "weak: one weak hint, easily explained another way",
-  "slight: some support, but not enough to act on",
-  "moderate: the turn is consistent with the lesson",
-  "fair: the turn shows the lesson's effect, though another cause is possible",
-  "good: the turn shows the effect, with only minor doubt",
-  "strong: the turn shows the effect clearly",
-  "very strong: the turn isolates the effect",
-  "certain: the turn directly demonstrates the lesson",
-] as const;
 
 /** Cut a transcript in the middle, keeping its opening (the user's ask) and its close (the outcome and errors). */
 function cutTranscript(text: string): string {
@@ -198,117 +178,59 @@ async function curate(
   return reply;
 }
 
-/** A `choice` verdict and a `score` confidence for one proposed lesson, from the calibrated judgment port (ADR 0015). */
-async function judgeLesson(
-  deps: WorkerDeps,
-  ctx: TenantContext,
-  run: RunContext,
-  transcript: string,
-  entry: CuratorEntry,
-): Promise<{ verdict: LessonVerdict; confidence: number }> {
-  const outcome = await runJudgment(
-    deps,
-    ctx.tenantId,
-    `reflection:${run.taskId}:verdict`,
-    {
-      model: DEFAULT_JUDGMENT_MODEL,
-      state: {
-        turn: transcript,
-        lesson: {
-          kind: entry.kind,
-          component: entry.component,
-          cue: entry.cue,
-          lesson: entry.lesson,
-          evidence: entry.evidence,
-        },
-      },
-      questions: {
-        verdict: {
-          type: "choice",
-          instructions:
-            "Did applying `lesson` to `turn` help, hurt, have no observed effect, or is the comparison confounded? One turn without a control is usually confounded; use the turn's evidence, not the author's confidence.",
-          criteria: {
-            helped: "The turn shows the lesson's operation was the right move.",
-            hurt: "The turn shows the lesson's operation made the outcome worse.",
-            no_observed_effect: "The turn shows no difference either way.",
-            confounded:
-              "Something else in the turn (the model, the tools, the context) could explain the outcome.",
-          },
-        },
-        confidence: {
-          type: "score",
-          instructions:
-            "How strongly does `turn` support `lesson`? Judge the evidence in this turn only, not how plausible the lesson sounds.",
-          criteria: [...CONFIDENCE_LEVELS],
-        },
-      },
-    },
-    run.signal,
-  );
-  if (outcome.type === "refused") {
-    throw new Error(`the verdict judgment was refused: ${outcome.error}`);
-  }
-  const choice = outcome.answers.verdict;
-  if (choice?.type !== "choice") {
-    throw new Error("the verdict judgment did not answer the verdict choice");
-  }
-  const verdict = LESSON_VERDICTS.find((candidate) => candidate === choice.choice);
-  if (!verdict) throw new Error(`the verdict judgment chose "${choice.choice}"`);
-  const score = outcome.answers.confidence;
-  if (score?.type !== "score") {
-    throw new Error("the verdict judgment did not answer the confidence score");
-  }
-  const confidence = Math.min(1, Math.max(0, score.score / (CONFIDENCE_LEVELS.length - 1)));
-  return { verdict, confidence };
-}
-
-/** Store the entry (or corroborate/supersede its cue slot) and record the reflection, once. */
+/**
+ * Store the entry: a new lesson, one more observation of the lesson its cue already names, or (a different operation
+ * for that cue) a refinement of it, which waits for a person under `human` approval. Then the reflection, once.
+ */
 async function storeEntry(
   ctx: TenantContext,
   conversationId: string,
   seq: number,
   scope: LessonScope,
   entry: CuratorEntry,
-  verdict: LessonVerdict,
-  confidence: number,
   embedding: { model: string; vector: number[] } | null,
+  actor: string,
 ): Promise<string> {
-  const input = {
+  const { approval } = await readExperienceSettings(ctx.db);
+  const evidence = {
+    conversationId,
+    seq,
+    kind: "contrast" as const,
+    edit: { note: entry.evidence },
+  };
+  const text = {
     kind: entry.kind,
     component: entry.component,
     cue: entry.cue,
     lesson: entry.lesson,
     scope,
-    status: "proposed" as const,
-    verdict,
-    confidence,
-    ...(embedding === null ? {} : { embedding }),
-    evidence: {
-      conversationId,
-      seq,
-      kind: "contrast" as const,
-      edit: { note: entry.evidence },
-    },
   };
   const existing = await findLessonByCue(ctx.db, {
     scope,
     component: entry.component,
     cue: entry.cue,
   });
-  // The cue names the slot; a different operation for it is a contradiction, so the old row is kept and superseded.
-  // Wording and case are not the operation: only a real change in the lesson text replaces it.
+  // Wording and case are not the operation: only a real change in the lesson text refines it.
   const sameLesson =
     existing !== undefined &&
     existing.lesson.trim().toLowerCase().replace(/\s+/g, " ") ===
       entry.lesson.trim().toLowerCase().replace(/\s+/g, " ");
   const lesson =
     existing && !sameLesson
-      ? (await supersedeLesson(ctx.db, existing.id, input)).lesson
-      : (await upsertLesson(ctx.db, input)).lesson;
+      ? (await refineLesson(ctx.db, existing.id, text, { approval, actor, evidence })).lesson
+      : (
+          await upsertLesson(ctx.db, {
+            ...text,
+            status: approval === "auto" ? "live" : "proposed",
+            ...(embedding === null ? {} : { embedding }),
+            evidence,
+            actor,
+          })
+        ).lesson;
   await recordReflection(ctx.db, {
     conversationId,
     seq,
-    outcome: "entry",
+    outcome: "recorded",
     lessonId: lesson.id,
   });
   return lesson.id;
@@ -341,10 +263,9 @@ export async function runReflection(
     const reply = await curate(deps, ctx, run, curatorModel, transcript);
     const entry = parseCuratorReply(reply);
     if (entry === null) {
-      await recordReflection(ctx.db, { conversationId, seq, outcome: "no_entry" });
-      return { outcome: "no_entry" as const, lessonId: null };
+      await recordReflection(ctx.db, { conversationId, seq, outcome: "nothing_proposed" });
+      return { outcome: "nothing_proposed" as const, lessonId: null };
     }
-    const { verdict, confidence } = await judgeLesson(deps, ctx, run, transcript, entry);
     // Embed before storing so the accept-time duplicate check has a neighbor to compare with.
     const embedded = await embedCue(
       deps,
@@ -362,18 +283,22 @@ export async function runReflection(
         seq,
         scopeOf(conversation),
         entry,
-        verdict,
-        confidence,
         embedding,
+        `reflection:${run.taskId}`,
       );
     } catch (error) {
       if (!(error instanceof LessonLimitError)) throw error;
       // A full library is an answer, not an outage: a retry would only pay the curator again to hit the same cap.
       log("warn", "reflection found the experience library full", { reason: "library_full" });
-      await recordReflection(ctx.db, { conversationId, seq, outcome: "no_entry" });
-      return { outcome: "no_entry" as const, lessonId: null };
+      await recordReflection(ctx.db, {
+        conversationId,
+        seq,
+        outcome: "failed",
+        error: "the experience library is full: retire stale lessons",
+      });
+      return { outcome: "failed" as const, lessonId: null };
     }
-    return { outcome: "entry" as const, lessonId };
+    return { outcome: "recorded" as const, lessonId };
   });
   log("info", "reflection completed", {
     outcome: result.outcome,

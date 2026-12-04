@@ -20,7 +20,7 @@ import type { TenantContext } from "@kerby/db";
 import { holdsRun, type RunContext, type TaskParams } from "@kerby/durable";
 import { readEvalConversation } from "@kerby/evals";
 import { notifyDispatchers } from "@kerby/events";
-import { recordLessonEffect, recordLessonUses, recordTurnExperience } from "@kerby/experience";
+import { recordLessonUses, recordTurnExperience } from "@kerby/experience";
 import { alert, errorFields, log } from "@kerby/observability";
 import type { WorkerDeps } from "../types/index.ts";
 import { chooseTurnLessons, type TurnLessons, turnBlock, userText } from "./experience.ts";
@@ -105,25 +105,10 @@ export async function runTurn(
   if (!conversation) throw new Error(`conversation ${conversationId} does not exist`);
   await recordTurnStarted(ctx, conversation, params.seq);
   await notifyDispatchers(deps.control, ctx.tenantId);
-  /** The lessons this turn actually injects; empty when injection is off, in shadow, or nothing matched. */
-  let injectedLessonIds: readonly string[] = [];
   /** The turn's one outcome; a run that lost its task records nothing (the fence is inside). */
   const finish = async (outcome: TurnOutcome): Promise<void> => {
-    const recorded = await recordTurnOutcome(ctx, { conversation, seq: params.seq, run, outcome });
+    await recordTurnOutcome(ctx, { conversation, seq: params.seq, run, outcome });
     await notifyDispatchers(deps.control, ctx.tenantId);
-    // A blocked turn never showed the model its block, so it says nothing about the lessons' effect. A step, so a
-    // retried turn counts its outcome once (Plan 0008 E4).
-    if (recorded && injectedLessonIds.length > 0 && outcome.type !== "blocked") {
-      const effect = outcome.type === "completed" ? "win" : "loss";
-      try {
-        await run.step("experience:effect", () =>
-          recordLessonEffect(ctx.db, injectedLessonIds, effect),
-        );
-      } catch (error) {
-        // Bookkeeping never fails an answer that was already recorded.
-        log("warn", "could not record a lesson's effect", errorFields(error));
-      }
-    }
   };
 
   // Rehydrate: the newest whole turns that fit the history budget, and the position of the next message.
@@ -280,8 +265,8 @@ export async function runTurn(
             conversationId,
             seq: params.seq,
             mode: chosen.mode,
-            lessons: chosen.lessons.length,
-            characters: block.length,
+            lessons: chosen.lessons,
+            block,
           }),
         );
       } catch (error) {
@@ -297,7 +282,7 @@ export async function runTurn(
           });
         } else {
           system = conversation.system === "" ? block : `${conversation.system}\n\n${block}`;
-          injectedLessonIds = chosen.lessons.map((lesson) => lesson.id);
+          const injectedLessonIds = chosen.lessons.map((lesson) => lesson.id);
           try {
             // A step, so a retried turn counts its uses once.
             await run.step("experience:uses", () => recordLessonUses(ctx.db, injectedLessonIds));

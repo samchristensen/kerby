@@ -11,13 +11,6 @@ import { MemoryShell } from "../shell.tsx";
 
 export const metadata: Metadata = { title: "Lesson" };
 
-const VERDICT_TONE = {
-  helped: "live",
-  hurt: "danger",
-  no_observed_effect: "neutral",
-  confounded: "neutral",
-} as const;
-
 const STATUS_TONE = { proposed: "brand", live: "live", retired: "neutral" } as const;
 
 export default async function LessonPage({
@@ -42,9 +35,9 @@ export default async function LessonPage({
           actions={
             <span className="flex items-center gap-2">
               <Badge tone={STATUS_TONE[lesson.status]}>{lesson.status}</Badge>
-              <Badge tone={VERDICT_TONE[lesson.verdict]}>
-                {lesson.verdict.replaceAll("_", " ")}
-              </Badge>
+              {lesson.pendingRevision !== null ? (
+                <Badge tone="brand">refinement waiting</Badge>
+              ) : null}
             </span>
           }
         />
@@ -65,18 +58,13 @@ export default async function LessonPage({
                   term: "Status",
                   value: <Badge tone={STATUS_TONE[lesson.status]}>{lesson.status}</Badge>,
                 },
+                { term: "Revision", value: `${lesson.revision}` },
                 {
-                  term: "Verdict",
-                  value: (
-                    <span className="flex items-center gap-2">
-                      <Badge tone={VERDICT_TONE[lesson.verdict]}>
-                        {lesson.verdict.replaceAll("_", " ")}
-                      </Badge>
-                      <span className="text-muted">
-                        confidence {(lesson.confidence * 100).toFixed(0)}%
-                      </span>
-                    </span>
-                  ),
+                  term: "Observations",
+                  value:
+                    lesson.observations === 1
+                      ? "1 reflection arrived at it"
+                      : `${lesson.observations} reflections arrived at it`,
                 },
                 {
                   term: "Evidence",
@@ -85,16 +73,13 @@ export default async function LessonPage({
                       ? "1 observation"
                       : `${lesson.evidence.length} observations`,
                 },
-                { term: "Effect", value: effectOf(lesson) },
+                { term: "Uses", value: `${lesson.uses} turns saw it` },
                 { term: "Created", value: formatDateTime(lesson.createdAt) },
                 { term: "Updated", value: formatDateTime(lesson.updatedAt) },
                 {
                   term: "Last used",
                   value: lesson.lastUsedAt ? formatDateTime(lesson.lastUsedAt) : "never",
                 },
-                ...(lesson.supersededBy
-                  ? [{ term: "Superseded by", value: <SupersededLink id={lesson.supersededBy} /> }]
-                  : []),
                 ...(lesson.retiredReason
                   ? [{ term: "Retired because", value: lesson.retiredReason.replaceAll("_", " ") }]
                   : []),
@@ -161,25 +146,5 @@ export default async function LessonPage({
         </div>
       </div>
     </MemoryShell>
-  );
-}
-
-/** Uses before a win rate means anything (packages/experience `MIN_EFFECT_USES`, Plan 0008 E4). */
-const MIN_EFFECT_USES = 10;
-
-/** Counts always; a rate only once the sample can say something (Plan 0008 E4). */
-function effectOf(lesson: { uses: number; wins: number; losses: number }): string {
-  const counts = `${lesson.uses} uses · ${lesson.wins} wins · ${lesson.losses} losses`;
-  if (lesson.uses < MIN_EFFECT_USES) return `${counts} · too few uses to show a rate`;
-  const decided = lesson.wins + lesson.losses;
-  if (decided === 0) return `${counts} · no decided outcomes yet`;
-  return `${counts} · ${Math.round((lesson.wins / decided) * 100)}% helped`;
-}
-
-function SupersededLink({ id }: { id: string }) {
-  return (
-    <Link href={`/dashboard/memory/${id}`} className="text-brand-text hover:underline">
-      the replacement lesson
-    </Link>
   );
 }

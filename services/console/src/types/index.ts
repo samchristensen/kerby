@@ -259,7 +259,7 @@ export type ReflectionView =
       seq: number;
       createdAt: string;
       status: "completed";
-      outcome: "entry" | "no_entry";
+      outcome: "recorded" | "declined" | "nothing_proposed" | "failed" | "error";
       lessonId: string | null;
     }
   | {

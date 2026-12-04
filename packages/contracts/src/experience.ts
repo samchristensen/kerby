@@ -1,6 +1,8 @@
-// The experience library (ADR 0026): lessons a person reviews in the console. The tenant-facing shapes of
-// `GET|PATCH /v1/experience/lessons`, the accept/reject/retire actions, and `POST /v1/experience/reflect`.
+// The experience library (ADR 0026, 0028): lessons a person reviews in the console. The tenant-facing shapes of
+// `GET|PATCH /v1/experience/lessons`, the accept/reject/retire actions, a lesson's timeline, and the reflection loop's
+// settings.
 import { z } from "zod";
+import { ReasoningLevelSchema } from "./model.ts";
 
 /** Lesson kinds: the type system that keeps a lesson from being raw trajectory memory (ADR 0026). */
 export const LessonKindSchema = z.enum(["fact", "procedure", "invariant", "preference"]);
@@ -21,10 +23,10 @@ export const LessonStatusSchema = z.enum(["proposed", "live", "retired"]);
 /** @public A lesson's lifecycle status. */
 export type LessonStatus = z.infer<typeof LessonStatusSchema>;
 
-/** @public The calibrated verdict a reflection records; `confounded` is expected when one rollout is all the evidence. */
-export const LessonVerdictSchema = z.enum(["helped", "hurt", "no_observed_effect", "confounded"]);
-/** @public A lesson's calibrated verdict. */
-export type LessonVerdict = z.infer<typeof LessonVerdictSchema>;
+/** @public Who makes a lesson live or a refinement replace its text: a person, or the curator's accept (ADR 0028). */
+export const ApprovalSchema = z.enum(["human", "auto"]);
+/** @public Approval mode. */
+export type Approval = z.infer<typeof ApprovalSchema>;
 
 /** @public How an observation supports a lesson (ADR 0026). */
 export const EvidenceKindSchema = z.enum(["adopted", "contrast", "application"]);
@@ -121,13 +123,14 @@ export const LessonSchema = z.object({
   lesson: z.string().min(1).max(MAX_LESSON_TEXT),
   scope: LessonScopeSchema,
   status: LessonStatusSchema,
-  verdict: LessonVerdictSchema,
-  confidence: z.number().min(0).max(1),
+  /** The text's version: 1 at creation, one more per change (ADR 0028). */
+  revision: z.number().int().positive(),
+  /** A refinement waiting for a person, by its revision; null when none waits. */
+  pendingRevision: z.number().int().positive().nullable(),
+  /** How many separate reflections arrived at this lesson: its weight. */
+  observations: z.number().int().positive(),
+  /** Turns it was injected into. */
   uses: z.number().int().nonnegative(),
-  wins: z.number().int().nonnegative(),
-  losses: z.number().int().nonnegative(),
-  /** The replacement that contradicted this lesson; both rows are kept. */
-  supersededBy: z.uuid().nullable(),
   /** Why a person retired it; null when no reason was given. */
   retiredReason: z.string().nullable(),
   lastUsedAt: Timestamp.nullable(),
@@ -141,7 +144,7 @@ export type Lesson = z.infer<typeof LessonSchema>;
 export const LessonSummarySchema = LessonSchema.omit({ evidence: true });
 export type LessonSummary = z.infer<typeof LessonSummarySchema>;
 
-/** @public The badge counts: proposals waiting, live lessons, and retired ones (superseded rows are history, not tabs). */
+/** @public The badge counts: proposals waiting, live lessons, and retired ones. */
 export const LessonCountsSchema = z.object({
   pending: z.number().int().nonnegative(),
   live: z.number().int().nonnegative(),
@@ -198,32 +201,52 @@ export const ReflectRequestSchema = z.strictObject({
 });
 export type ReflectRequest = z.infer<typeof ReflectRequestSchema>;
 
+const RateValue = z.number().min(0).max(1);
+const ModelId = z.string().min(1).max(200);
+
 /**
- * The tenant's experience settings: off until a person turns it on, and then either shadow (log what would be injected)
- * or inject (Plan 0008 E4).
+ * The tenant's experience settings (ADR 0028): reflection (on by default, sampled per class of turn) and injection (off
+ * until a person turns it on, then shadow or inject) are separate switches; approval is a person's or the curator's;
+ * the reflector and the curator each have a model and a reasoning level.
  */
 export const ExperienceSettingsSchema = z.object({
-  enabled: z.boolean(),
+  reflectionEnabled: z.boolean(),
+  injectionEnabled: z.boolean(),
   mode: ExperienceModeSchema,
-  /** The curator model a reflection uses; null: the conversation's own model. */
+  approval: ApprovalSchema,
+  /** Null: the reflected conversation's own model. */
+  reflectorModel: z.string().nullable(),
+  reflectorReasoning: ReasoningLevelSchema.nullable(),
+  /** Null: the reflected conversation's own model. */
   curatorModel: z.string().nullable(),
+  curatorReasoning: ReasoningLevelSchema.nullable(),
   /** The model lesson cues are embedded with; null: keyword-only matching. */
   embeddingModel: z.string().nullable(),
   /** The cosine similarity below which a semantic match is not offered (ADR 0028). */
   minSimilarity: z.number(),
+  /** How often a finished turn of each class is reflected on, 0…1. */
+  failedCheckRate: RateValue,
+  signalRate: RateValue,
+  passedRate: RateValue,
   updatedAt: Timestamp.nullable(),
 });
 export type ExperienceSettings = z.infer<typeof ExperienceSettingsSchema>;
 
-/**
- * `PUT /v1/experience/settings`: a person turns injection on or off, chooses shadow or inject, and sets the similarity
- * floor.
- */
+/** `PUT /v1/experience/settings`: any of the settings; at least one. */
 export const UpdateExperienceSettingsRequestSchema = z
   .strictObject({
-    enabled: z.boolean(),
+    reflectionEnabled: z.boolean(),
+    injectionEnabled: z.boolean(),
     mode: ExperienceModeSchema,
+    approval: ApprovalSchema,
+    reflectorModel: ModelId.nullable(),
+    reflectorReasoning: ReasoningLevelSchema.nullable(),
+    curatorModel: ModelId.nullable(),
+    curatorReasoning: ReasoningLevelSchema.nullable(),
     minSimilarity: z.number().min(-1).max(1),
+    failedCheckRate: RateValue,
+    signalRate: RateValue,
+    passedRate: RateValue,
   })
   .partial()
   .refine((patch) => Object.keys(patch).length > 0, "name at least one field to change");
@@ -246,6 +269,7 @@ export const ExperiencePreviewSchema = z.object({
   conversationId: z.uuid(),
   /** The user message the preview is for: the conversation's newest, the one the next turn answers. */
   seq: z.number().int().positive(),
+  /** Whether injection is on now. */
   enabled: z.boolean(),
   mode: ExperienceModeSchema,
   /** The block's character count: what the budget bounds. */
@@ -258,21 +282,18 @@ export type ExperiencePreview = z.infer<typeof ExperiencePreviewSchema>;
 /** A rate that has no sample yet is null, never zero: no data is not a measurement (Plan 0008 E5). */
 const RateSchema = z.number().min(0).max(1).nullable();
 
-/** @public `GET /v1/experience/effect`: the library's measured effect (Plan 0008 E5). */
+/** @public `GET /v1/experience/effect`: the library's measured effect (Plan 0008 E5, ADR 0028). */
 export const ExperienceEffectSchema = z.object({
   admission: z.object({
-    /** Every reflection attempt, `no_entry` included. */
+    /** Every reflection attempt, failures included. */
     total: z.number().int().nonnegative(),
-    entries: z.number().int().nonnegative(),
-    noEntries: z.number().int().nonnegative(),
-    /** Entries divided by attempts; null before the first reflection. */
+    recorded: z.number().int().nonnegative(),
+    declined: z.number().int().nonnegative(),
+    nothingProposed: z.number().int().nonnegative(),
+    /** Failed or errored. */
+    failed: z.number().int().nonnegative(),
+    /** Recorded divided by attempts; null before the first reflection. */
     rate: RateSchema,
-  }),
-  confounding: z.object({
-    /** Proposed and live lessons, superseded rows excluded. */
-    lessons: z.number().int().nonnegative(),
-    confounded: z.number().int().nonnegative(),
-    share: RateSchema,
   }),
   injection: z.object({
     /** Turns with injection on in the window, whether or not anything matched. */
@@ -288,10 +309,8 @@ export const ExperienceEffectSchema = z.object({
   }),
   /** Live lessons with no application in `staleDays`. */
   stale: z.array(LessonSummarySchema),
-  /** A contradiction whose replacement is still a proposal: a person has not decided it. */
-  contradictions: z.array(
-    z.object({ superseded: LessonSummarySchema, replacement: LessonSummarySchema }),
-  ),
+  /** Lessons with a refinement waiting for a person. */
+  pendingRevisions: z.array(LessonSummarySchema),
   staleDays: z.number().int().positive(),
 });
 export type ExperienceEffect = z.infer<typeof ExperienceEffectSchema>;
@@ -374,3 +393,35 @@ export const ExperienceAblationSchema = z.discriminatedUnion("status", [
   AblationIdentitySchema.extend({ status: z.literal("failed"), error: z.string() }),
 ]);
 export type ExperienceAblation = z.infer<typeof ExperienceAblationSchema>;
+
+/** @public Every kind of change to a lesson, as its timeline shows it (ADR 0028). */
+export const LessonEventTypeSchema = z.enum([
+  "created",
+  "revision_proposed",
+  "refined",
+  "corroborated",
+  "accepted",
+  "rejected",
+  "edited",
+  "retired",
+  "measured",
+  "embedded",
+]);
+
+/** @public One change to a lesson: who made it, from which turn, and what it was before and after (ADR 0028). */
+export const LessonEventSchema = z.object({
+  id: z.number().int().positive(),
+  type: LessonEventTypeSchema,
+  /** `reflection:<id>`, `curator`, `user:<id>`, `key:<id>`, `eval_run:<id>`, `system`. */
+  actor: z.string(),
+  conversationId: z.uuid().nullable(),
+  seq: z.number().int().positive().nullable(),
+  revision: z.number().int().positive().nullable(),
+  before: z.record(z.string(), z.unknown()).nullable(),
+  after: z.record(z.string(), z.unknown()).nullable(),
+  createdAt: Timestamp,
+});
+export type LessonEvent = z.infer<typeof LessonEventSchema>;
+
+/** @public `GET /v1/experience/lessons/:id/events`: a lesson's timeline, oldest first. */
+export const ListLessonEventsResponseSchema = z.object({ events: z.array(LessonEventSchema) });

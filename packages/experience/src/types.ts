@@ -11,8 +11,6 @@ export const MAX_CUE_TEXT = 500;
 export const EXPERIENCE_BUDGET_CHARS = 1_200;
 /** @public Cosine similarity threshold above which a cue is flagged as already known (Plan 0008 E3). */
 export const ALREADY_KNOWN_SIMILARITY = 0.92;
-/** @public Uses before the console shows a lesson's win rate; below it the sample says nothing (Plan 0008 E4). */
-export const MIN_EFFECT_USES = 10;
 /** @public Reflections one finished turn may spawn in the background: the curator writes at most one entry (Plan 0008 E5). */
 export const MAX_REFLECTIONS_PER_TURN = 1;
 /** @public A live lesson with no application for this many days is stale in the effect view (Plan 0008 E5). */
@@ -42,18 +40,23 @@ export const LESSON_STATUSES = ["proposed", "live", "retired"] as const;
 /** @public Lesson status (ADR 0026). */
 export type LessonStatus = (typeof LESSON_STATUSES)[number];
 
-/** @public Calibrated verdict from JudgmentProvider (ADR 0026). */
-export const LESSON_VERDICTS = ["helped", "hurt", "no_observed_effect", "confounded"] as const;
-/** @public Lesson verdict (ADR 0026). */
-export type LessonVerdict = (typeof LESSON_VERDICTS)[number];
-
 /** @public Supporting observation kinds (ADR 0026). */
 export const EVIDENCE_KINDS = ["adopted", "contrast", "application"] as const;
 /** @public Evidence kind (ADR 0026). */
 export type EvidenceKind = (typeof EVIDENCE_KINDS)[number];
 
-/** @public Reflection attempt outcomes (ADR 0026). */
-export const REFLECTION_OUTCOMES = ["entry", "no_entry"] as const;
+/**
+ * @public Reflection attempt outcomes (ADR 0028): a lesson was recorded (new, corroborated or refined), the curator
+ * declined, the reflector proposed nothing, it could not record (the library is full, its turn did not finish), or the
+ * task failed for good.
+ */
+export const REFLECTION_OUTCOMES = [
+  "recorded",
+  "declined",
+  "nothing_proposed",
+  "failed",
+  "error",
+] as const;
 /** @public Reflection outcome (ADR 0026). */
 export type ReflectionOutcome = (typeof REFLECTION_OUTCOMES)[number];
 
@@ -61,6 +64,55 @@ export type ReflectionOutcome = (typeof REFLECTION_OUTCOMES)[number];
 export const EXPERIENCE_MODES = ["shadow", "inject"] as const;
 /** @public Experience mode (Plan 0008 E4). */
 export type ExperienceMode = (typeof EXPERIENCE_MODES)[number];
+
+/** @public Who makes a lesson live, or a refinement replace its text: a person, or the curator's accept (ADR 0028). */
+export const APPROVALS = ["human", "auto"] as const;
+/** @public Approval mode (ADR 0028). */
+export type Approval = (typeof APPROVALS)[number];
+
+/** @public The reasoning levels an agent of the loop runs at (ADR 0027, 0028). */
+export const REASONING_LEVELS = ["off", "low", "medium", "high"] as const;
+/** @public Reasoning level (ADR 0027). */
+export type ReasoningLevel = (typeof REASONING_LEVELS)[number];
+
+/** @public Every change to a lesson, as `lesson_events` records it (ADR 0028). */
+export const LESSON_EVENT_TYPES = [
+  "created",
+  "revision_proposed",
+  "refined",
+  "corroborated",
+  "accepted",
+  "rejected",
+  "edited",
+  "retired",
+  "measured",
+  "embedded",
+] as const;
+/** @public Lesson event type (ADR 0028). */
+export type LessonEventType = (typeof LESSON_EVENT_TYPES)[number];
+
+/** @public A lesson's text, as a revision holds it (ADR 0028). */
+export type LessonText = {
+  kind: LessonKind;
+  component: LessonComponent;
+  cue: string;
+  lesson: string;
+  scope: LessonScope;
+};
+
+/** @public One change to a lesson, with who made it and its before and after (ADR 0028). */
+export type LessonEventRecord = {
+  id: number;
+  lessonId: string;
+  type: LessonEventType;
+  actor: string;
+  conversationId: string | null;
+  seq: number | null;
+  revision: number | null;
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+  createdAt: Date;
+};
 
 /** @public Lesson scope: global, a named prompt, or an end user (ADR 0026). */
 export type LessonScope = "global" | `prompt:${string}` | `user:${string}`;
@@ -76,12 +128,12 @@ export type LessonRecord = {
   status: LessonStatus;
   /** The text's version: 1 at creation, one more per change of kind, component, cue, lesson or scope (ADR 0028). */
   revision: number;
-  verdict: LessonVerdict;
-  confidence: number;
+  /** A refinement waiting for a person: its revision, past `revision`; null when none waits (ADR 0028). */
+  pendingRevision: number | null;
+  /** How many separate reflections arrived at this lesson: its weight (ADR 0028). */
+  observations: number;
+  /** Turns it was injected into. */
   uses: number;
-  wins: number;
-  losses: number;
-  supersededBy: string | null;
   embeddingModel: string | null;
   cueKey: string;
   retiredReason: string | null;
@@ -106,24 +158,41 @@ export type LessonWithEvidence = LessonRecord & {
   evidence: LessonEvidenceRecord[];
 };
 
-/** @public Recorded reflection attempt (ADR 0026). */
+/** @public Recorded reflection attempt (ADR 0026, 0028). */
 export type ReflectionRecord = {
   id: string;
   conversationId: string;
   seq: number;
   outcome: ReflectionOutcome;
   lessonId: string | null;
+  /** The reflector's own conversation, when it ran. */
+  reflectionConversationId: string | null;
+  /** Why it failed or errored. */
+  error: string | null;
   createdAt: Date;
 };
 
-/** @public The tenant's single `experience_settings` row (ADR 0026). */
+/** @public The tenant's single `experience_settings` row (ADR 0026, 0028). */
 export type ExperienceSettingsRecord = {
-  enabled: boolean;
+  /** Whether finished turns are sampled for reflection. */
+  reflectionEnabled: boolean;
+  /** Whether live lessons reach a turn at all; `mode` says how. */
+  injectionEnabled: boolean;
   mode: ExperienceMode;
+  approval: Approval;
+  /** Null: the reflected conversation's own model. */
+  reflectorModel: string | null;
+  reflectorReasoning: ReasoningLevel | null;
+  /** Null: the reflected conversation's own model. */
   curatorModel: string | null;
+  curatorReasoning: ReasoningLevel | null;
   embeddingModel: string | null;
   /** The cosine similarity below which a semantic match is not offered (ADR 0028). */
   minSimilarity: number;
+  /** Sampling rates per class of finished turn, 0…1. */
+  failedCheckRate: number;
+  signalRate: number;
+  passedRate: number;
   updatedAt: Date | null;
 };
 

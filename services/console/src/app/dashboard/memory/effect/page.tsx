@@ -90,19 +90,12 @@ export default async function EffectPage() {
           }
         />
 
-        <div className="grid gap-6 lg:grid-cols-3">
+        <div className="grid gap-6 lg:grid-cols-2">
           <Card title="Admission">
             <Share
-              label="Reflections that proposed a lesson"
+              label="Reflections that recorded a lesson"
               value={effect.admission.rate}
-              detail={`${effect.admission.entries} of ${effect.admission.total} attempts · ${effect.admission.noEntries} found nothing`}
-            />
-          </Card>
-          <Card title="Confounding">
-            <Share
-              label="Lessons honestly marked confounded"
-              value={effect.confounding.share}
-              detail={`${effect.confounding.confounded} of ${effect.confounding.lessons} proposed or live lessons`}
+              detail={`${effect.admission.recorded} of ${effect.admission.total} attempts · ${effect.admission.declined} declined · ${effect.admission.nothingProposed} found nothing · ${effect.admission.failed} failed`}
             />
           </Card>
           <Card title="Injection cost">
@@ -156,46 +149,37 @@ export default async function EffectPage() {
           </Card>
 
           <Card
-            title="Contradictions awaiting a decision"
+            title="Refinements awaiting a decision"
             actions={
-              <Badge tone={effect.contradictions.length > 0 ? "brand" : "neutral"}>
-                {effect.contradictions.length}
+              <Badge tone={effect.pendingRevisions.length > 0 ? "brand" : "neutral"}>
+                {effect.pendingRevisions.length}
               </Badge>
             }
           >
-            {effect.contradictions.length === 0 ? (
+            {effect.pendingRevisions.length === 0 ? (
               <p className="text-sm text-muted">
-                No superseded lesson is waiting for its replacement to be accepted or rejected.
+                No lesson has a refinement waiting to be accepted or rejected.
               </p>
             ) : (
               <ul className="divide-y divide-line">
-                {effect.contradictions.map((contradiction) => (
-                  <li
-                    key={contradiction.replacement.id}
-                    className="space-y-1 py-3 first:pt-0 last:pb-0"
-                  >
+                {effect.pendingRevisions.map((lesson) => (
+                  <li key={lesson.id} className="py-3 first:pt-0 last:pb-0">
                     <Link
-                      href={`/dashboard/memory/${contradiction.replacement.id}`}
+                      href={`/dashboard/memory/${lesson.id}`}
                       className="text-sm font-medium text-brand-text hover:underline"
                     >
-                      {contradiction.replacement.cue}
+                      {lesson.cue}
                     </Link>
-                    <p className="text-xs text-muted">
-                      Replaces{" "}
-                      <Link
-                        href={`/dashboard/memory/${contradiction.superseded.id}`}
-                        className="underline"
-                      >
-                        {contradiction.superseded.lesson}
-                      </Link>
-                    </p>
+                    <span className="ml-2 text-xs text-muted">
+                      revision {lesson.pendingRevision} waits
+                    </span>
                   </li>
                 ))}
               </ul>
             )}
           </Card>
 
-          {effect.admission.total === 0 && effect.confounding.lessons === 0 ? (
+          {effect.admission.total === 0 && effect.stale.length === 0 ? (
             <EmptyState title="No lessons yet">
               <p>
                 The effect view fills in once a reflection has run and a lesson has been accepted.
