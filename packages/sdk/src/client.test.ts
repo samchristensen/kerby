@@ -415,3 +415,59 @@ describe("judgments.judge", () => {
     expect(error).toMatchObject({ judgment: { status: "refused", error: "bad key" } });
   });
 });
+
+describe("evals", () => {
+  const RUN = "0b6c1f7e-2a4d-4e8b-9c3a-5d7e9f1a2b3c";
+  const AT = "2026-12-04T10:00:00.000Z";
+  const run = (status: string) => ({
+    id: RUN,
+    suiteId: RUN,
+    target: { name: "support", version: 1 },
+    status,
+    total: 1,
+    passed: status === "completed" ? 1 : 0,
+    failed: 0,
+    errored: 0,
+    error: null,
+    createdBy: "key:1",
+    createdAt: AT,
+    finishedAt: status === "completed" ? AT : null,
+    results: [],
+  });
+
+  it("uploads a suite's YAML as it is, downloads it as text, starts a run and waits for it", async () => {
+    const yaml = "version: 1\nprompt: support\nsuite: smoke\ncases: []\n";
+    const { baseUrl, seen } = await stub((request, response, attempt) => {
+      if (request.url === "/v1/evals/suites/import") {
+        reply(response, 200, {
+          suite: {
+            id: RUN,
+            prompt: "support",
+            name: "smoke",
+            caseCount: 0,
+            createdAt: AT,
+            updatedAt: AT,
+          },
+          added: [],
+          changed: [],
+          removed: [],
+        });
+      } else if (request.url.endsWith("/export")) {
+        response.writeHead(200, { "content-type": "application/yaml" });
+        response.end(yaml);
+      } else if (request.method === "POST") {
+        reply(response, 202, { id: RUN });
+      } else {
+        reply(response, 200, run(attempt < 2 ? "running" : "completed"));
+      }
+    });
+    const kerby = new Kerby({ apiKey: "kb_test", baseUrl });
+    expect((await kerby.evals.import(yaml)).suite.name).toBe("smoke");
+    expect(seen[0]?.headers["content-type"]).toBe("application/yaml");
+    expect(seen[0]?.body).toBe(yaml);
+    expect(await kerby.evals.export(RUN)).toBe(yaml);
+    const id = await kerby.evals.run(RUN, { label: "production" });
+    expect(JSON.parse(seen[2]?.body ?? "{}")).toEqual({ target: { label: "production" } });
+    expect((await kerby.evals.wait(id)).status).toBe("completed");
+  });
+});

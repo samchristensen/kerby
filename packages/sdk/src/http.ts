@@ -35,6 +35,8 @@ export type RequestSpec = {
   path: string;
   query?: Query;
   body?: unknown;
+  /** A body that is not JSON (an eval suite's YAML file): sent as it is, with its media type. */
+  text?: { body: string; contentType: string };
   signal?: AbortSignal | undefined;
   /** Overrides the client's limit, for a long poll that is meant to outlast it. */
   timeoutMs?: number;
@@ -147,6 +149,16 @@ export class Transport {
     );
   }
 
+  /** Make the request and return the body as text (a file the API answers with, not JSON). */
+  async requestText(spec: RequestSpec): Promise<string> {
+    const response = await this.#execute(spec);
+    try {
+      return await response.text();
+    } catch (error) {
+      throw this.#failure(error, spec);
+    }
+  }
+
   /** Make the request and discard the body (routes that answer 204). */
   async send(spec: RequestSpec): Promise<void> {
     const response = await this.#execute(spec);
@@ -209,6 +221,7 @@ export class Transport {
     // Only a request that changes nothing twice is repeated after a failure that may have reached the server.
     const repeatable = spec.method === "GET" || spec.method === "PUT" || spec.method === "DELETE";
     const hasBody = spec.body !== undefined;
+    const raw = spec.text;
     for (let attempt = 0; ; attempt++) {
       const timeout = AbortSignal.timeout(spec.timeoutMs ?? this.#timeoutMs);
       const signal = spec.signal ? AbortSignal.any([timeout, spec.signal]) : timeout;
@@ -220,8 +233,10 @@ export class Transport {
             ...this.#baseHeaders(),
             accept: "application/json",
             ...(hasBody ? { "content-type": "application/json" } : {}),
+            ...(raw ? { "content-type": raw.contentType } : {}),
           },
           ...(hasBody ? { body: JSON.stringify(spec.body) } : {}),
+          ...(raw ? { body: raw.body } : {}),
           signal,
         });
       } catch (error) {

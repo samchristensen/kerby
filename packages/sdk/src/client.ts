@@ -1,5 +1,6 @@
 import { type KerbyOptions, Transport } from "./http.ts";
 import { Conversations } from "./resources/conversations.ts";
+import { Evals } from "./resources/evals.ts";
 import { Events } from "./resources/events.ts";
 import { Integrations } from "./resources/integrations.ts";
 import { Judgments } from "./resources/judgments.ts";
@@ -35,6 +36,8 @@ export class Kerby {
   readonly tools: Tools;
   /** Named, versioned chat and decision prompts. Scope `admin`. */
   readonly prompts: Prompts;
+  /** Test suites of a chat prompt: import their YAML, run them, read the results. Scope `admin`. */
+  readonly evals: Evals;
   /** Webhook subscriptions to the event log. Scope `admin`. */
   readonly subscriptions: Subscriptions;
   /** Remote MCP tool servers and their tools. Scope `admin`. */
@@ -52,6 +55,7 @@ export class Kerby {
     this.search = new Search(http);
     this.tools = new Tools(http);
     this.prompts = new Prompts(http);
+    this.evals = new Evals(http);
     this.subscriptions = new Subscriptions(http);
     this.toolServers = new ToolServers(http);
     this.integrations = new Integrations(http);

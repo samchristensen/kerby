@@ -3,6 +3,8 @@
 import {
   AblationRequestSchema,
   CreateConversationRequestSchema,
+  CreateEvalCaseRequestSchema,
+  CreateEvalSuiteRequestSchema,
   CreatePromptRequestSchema,
   CreateSubscriptionRequestSchema,
   CreateToolServerRequestSchema,
@@ -37,11 +39,15 @@ import {
   SearchRequestSchema,
   SetPromptLabelRequestSchema,
   STREAM_INCLUDES,
+  StartEvalRunRequestSchema,
   StreamIncludeSchema,
   SubmitJudgmentRequestSchema,
   ToolGrantsSchema,
   ToolNameSchema,
   ToolServerSlugSchema,
+  UpdateEvalCaseRequestSchema,
+  UpdateEvalSettingsRequestSchema,
+  UpdateEvalSuiteRequestSchema,
   UpdateExperienceSettingsRequestSchema,
   UpdateLessonRequestSchema,
   UpdateSubscriptionRequestSchema,
@@ -56,6 +62,13 @@ import {
   InvalidCursorError,
 } from "@kerby/conversations";
 import { isUuid, type TenantContext, type TenantLease } from "@kerby/db";
+import {
+  EvalCaseTooLargeError,
+  EvalFileError,
+  EvalLimitError,
+  EvalNameTakenError,
+  EvalNotFoundError,
+} from "@kerby/evals";
 import { pollEvents } from "@kerby/events";
 import {
   LessonLimitError,
@@ -86,6 +99,7 @@ import {
   json,
   type Route,
   readJson,
+  readText,
   TokenBuckets,
   TurnsPerKey,
 } from "@kerby/serve";
@@ -110,6 +124,23 @@ import {
   postMessage,
   type StreamItem,
 } from "../service/conversations.ts";
+import {
+  createEvalCase,
+  createEvalSuite,
+  deleteEvalCase,
+  deleteEvalSuite,
+  exportEvalSuite,
+  getEvalRun,
+  getEvalSettings,
+  getEvalSuite,
+  importEvalSuite,
+  listEvalRuns,
+  listEvalSuites,
+  putEvalSettings,
+  renameEvalSuite,
+  startEvalRun,
+  updateEvalCase,
+} from "../service/evals.ts";
 import {
   ablateExperienceLesson,
   acceptExperienceLesson,
@@ -408,6 +439,16 @@ export function createApiApp(deps: ApiDeps): FetchHandler {
               throw new HttpError(409, "unchanged", error.message);
             if (error instanceof PromptKindError)
               throw new HttpError(400, "wrong_kind", error.message);
+            if (error instanceof EvalNotFoundError)
+              throw new HttpError(404, "not_found", error.message);
+            if (error instanceof EvalNameTakenError)
+              throw new HttpError(409, "name_taken", error.message);
+            if (error instanceof EvalLimitError)
+              throw new HttpError(409, "eval_limit", error.message);
+            if (error instanceof EvalCaseTooLargeError)
+              throw new HttpError(413, "case_too_large", error.message);
+            if (error instanceof EvalFileError)
+              throw new HttpError(400, "invalid_file", error.message);
             if (error instanceof NotPublishableError)
               throw new HttpError(400, "not_publishable", error.message);
             if (error instanceof InvalidVariablesError)
@@ -1111,6 +1152,155 @@ export function createApiApp(deps: ApiDeps): FetchHandler {
           await inTenant(principal, (ctx) =>
             putSearchSettings(deps, principal, ctx, body.embeddingModel),
           ),
+        );
+      }),
+    ],
+    [
+      "GET",
+      "/v1/evals/suites",
+      authed("GET /v1/evals/suites", "admin", async (request, _params, principal) => {
+        const prompt = new URL(request.url).searchParams.get("prompt") ?? undefined;
+        return json(200, await inTenant(principal, (ctx) => listEvalSuites(ctx, prompt)));
+      }),
+    ],
+    [
+      "POST",
+      "/v1/evals/suites",
+      authed("POST /v1/evals/suites", "admin", async (request, _params, principal) => {
+        const body = await readJson(request, CreateEvalSuiteRequestSchema);
+        return json(
+          201,
+          await inTenant(principal, (ctx) => createEvalSuite(deps, principal, ctx, body)),
+        );
+      }),
+    ],
+    [
+      "POST",
+      "/v1/evals/suites/import",
+      authed("POST /v1/evals/suites/import", "admin", async (request, _params, principal) => {
+        // The YAML file itself: 200 cases of at most 64 KiB each, and room for the keys.
+        const text = await readText(request, { maxBytes: 16 * 1024 * 1024 });
+        return json(
+          200,
+          await inTenant(principal, (ctx) => importEvalSuite(deps, principal, ctx, text)),
+        );
+      }),
+    ],
+    [
+      "GET",
+      "/v1/evals/suites/:id",
+      authed("GET /v1/evals/suites/:id", "admin", async (_request, params, principal) =>
+        json(200, await inTenant(principal, (ctx) => getEvalSuite(ctx, params.id ?? ""))),
+      ),
+    ],
+    [
+      "PATCH",
+      "/v1/evals/suites/:id",
+      authed("PATCH /v1/evals/suites/:id", "admin", async (request, params, principal) => {
+        const body = await readJson(request, UpdateEvalSuiteRequestSchema);
+        return json(
+          200,
+          await inTenant(principal, (ctx) =>
+            renameEvalSuite(deps, principal, ctx, params.id ?? "", body.name),
+          ),
+        );
+      }),
+    ],
+    [
+      "DELETE",
+      "/v1/evals/suites/:id",
+      authed("DELETE /v1/evals/suites/:id", "admin", async (_request, params, principal) => {
+        await inTenant(principal, (ctx) => deleteEvalSuite(deps, principal, ctx, params.id ?? ""));
+        return new Response(null, { status: 204 });
+      }),
+    ],
+    [
+      "GET",
+      "/v1/evals/suites/:id/export",
+      authed("GET /v1/evals/suites/:id/export", "admin", async (_request, params, principal) => {
+        const yaml = await inTenant(principal, (ctx) => exportEvalSuite(ctx, params.id ?? ""));
+        return new Response(yaml, {
+          status: 200,
+          headers: { "content-type": "application/yaml; charset=utf-8" },
+        });
+      }),
+    ],
+    [
+      "POST",
+      "/v1/evals/suites/:id/cases",
+      authed("POST /v1/evals/suites/:id/cases", "admin", async (request, params, principal) => {
+        const body = await readJson(request, CreateEvalCaseRequestSchema, { maxBytes: 256 * 1024 });
+        return json(
+          201,
+          await inTenant(principal, (ctx) =>
+            createEvalCase(deps, principal, ctx, params.id ?? "", body),
+          ),
+        );
+      }),
+    ],
+    [
+      "PATCH",
+      "/v1/evals/cases/:id",
+      authed("PATCH /v1/evals/cases/:id", "admin", async (request, params, principal) => {
+        const body = await readJson(request, UpdateEvalCaseRequestSchema, { maxBytes: 256 * 1024 });
+        return json(
+          200,
+          await inTenant(principal, (ctx) =>
+            updateEvalCase(deps, principal, ctx, params.id ?? "", body),
+          ),
+        );
+      }),
+    ],
+    [
+      "DELETE",
+      "/v1/evals/cases/:id",
+      authed("DELETE /v1/evals/cases/:id", "admin", async (_request, params, principal) => {
+        await inTenant(principal, (ctx) => deleteEvalCase(deps, principal, ctx, params.id ?? ""));
+        return new Response(null, { status: 204 });
+      }),
+    ],
+    [
+      "POST",
+      "/v1/evals/suites/:id/runs",
+      authed("POST /v1/evals/suites/:id/runs", "admin", async (request, params, principal) => {
+        const body = await readJson(request, StartEvalRunRequestSchema);
+        return json(
+          202,
+          await inTenant(principal, (ctx) =>
+            startEvalRun(deps, principal, ctx, params.id ?? "", body),
+          ),
+        );
+      }),
+    ],
+    [
+      "GET",
+      "/v1/evals/suites/:id/runs",
+      authed("GET /v1/evals/suites/:id/runs", "admin", async (_request, params, principal) =>
+        json(200, await inTenant(principal, (ctx) => listEvalRuns(ctx, params.id ?? ""))),
+      ),
+    ],
+    [
+      "GET",
+      "/v1/evals/runs/:id",
+      authed("GET /v1/evals/runs/:id", "admin", async (_request, params, principal) =>
+        json(200, await inTenant(principal, (ctx) => getEvalRun(ctx, params.id ?? ""))),
+      ),
+    ],
+    [
+      "GET",
+      "/v1/evals/settings",
+      authed("GET /v1/evals/settings", "admin", async (_request, _params, principal) =>
+        json(200, await inTenant(principal, (ctx) => getEvalSettings(ctx))),
+      ),
+    ],
+    [
+      "PUT",
+      "/v1/evals/settings",
+      authed("PUT /v1/evals/settings", "admin", async (request, _params, principal) => {
+        const body = await readJson(request, UpdateEvalSettingsRequestSchema);
+        return json(
+          200,
+          await inTenant(principal, (ctx) => putEvalSettings(deps, principal, ctx, body)),
         );
       }),
     ],

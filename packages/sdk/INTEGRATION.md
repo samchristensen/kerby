@@ -337,6 +337,58 @@ a label: you decide which conversation ids a signed-in user may reach, and never
 you did not issue to it. Verify every webhook. Give each integration the least scope it needs. Never log message
 content or keys.
 
+## 9a. Evals: test a chat prompt from your repository
+
+A suite is a set of test cases next to a chat prompt. Each case runs as a real turn of the prompt (same rendering,
+guardrails, tools) and its answer is checked. Keep suites as YAML files in your repository (`evals/*.yaml`):
+
+```yaml
+version: 1
+prompt: support # a chat prompt of your workspace
+suite: smoke # unique per prompt; importing replaces its cases by name
+cases:
+  - name: nfl
+    input:
+      messages: # earlier turns (seeded, not run), then the user message the turn answers
+        - role: user
+          text: Which NFL team plays in Minnesota?
+      variables: { customer: Ada } # the prompt's {{variables}}
+    fixtures: # canned tool results: a call that matches runs nothing
+      - tool: crm__lookup # the name the model sees: <server>__<tool>
+        args: { id: "42" } # optional: these fields must equal the call's
+        result: { text: '{"plan":"pro"}', isError: false }
+    checks:
+      - { kind: text, op: contains, value: Vikings } # contains | not_contains | equals | regex (RE2, ≤1000 chars)
+      - { kind: tool, op: called, name: crm__lookup, args: { id: "42" } } # called | not_called | max_calls (count)
+      - { kind: outcome, in: [completed] } # completed | failed | refused | blocked
+      - { kind: semantic, expected: The Minnesota Vikings, pass: 3 } # judged on −4…4; passes at `pass` or above
+```
+
+In an eval a `read` tool with no fixture runs for real, and a `write` tool with no fixture never runs: the model reads
+"not run in an eval: give this case a fixture for it". A `semantic` check is a judgment by the grader model
+(`PUT /v1/evals/settings`, default `typesafe/jev-latest`), so the workspace needs that provider's key, or the run is
+refused (`invalid_model`). Each case is a real model call on your key.
+
+```ts
+import { readdir, readFile } from "node:fs/promises";
+
+const failed: string[] = [];
+for (const file of (await readdir("evals")).filter((f) => f.endsWith(".yaml"))) {
+  const { suite } = await kerby.evals.import(await readFile(`evals/${file}`, "utf8"));
+  const runId = await kerby.evals.run(suite.id, { draft: true }); // or { version: 3 } or { label: "production" }
+  const run = await kerby.evals.wait(runId);
+  for (const result of run.results.filter((r) => r.outcome !== "passed")) {
+    failed.push(
+      `${suite.name}/${result.caseName}: ${result.error ?? result.checks.find((c) => !c.passed)?.reason}`,
+    );
+  }
+}
+if (failed.length > 0) throw new Error(`evals failed:\n${failed.join("\n")}`);
+```
+
+`kerby.evals.export(suiteId)` gives back the file (the same suite is the same bytes), so a suite edited in the console
+can be committed too.
+
 ## 10. Test without a model
 
 The Kerby repo's local stack (`make up`) answers with a scripted model, so tests are deterministic: `"echo <text>"` calls
@@ -368,6 +420,7 @@ if (event.type === "turn.failed") console.log(event.data.reason); // narrowed by
 | `kerby.search`        | `query` (`conversations`); `getSettings`, `putSettings` (`admin`)                                                                                      |
 | `kerby.tools`         | `list` (`conversations`)                                                                                                                               |
 | `kerby.prompts`       | `list`, `create`, `get`, `rename`, `delete`, `saveDraft`, `publish`, `getVersion`, `render`, `setLabel`, `removeLabel` (`admin`)                       |
+| `kerby.evals`         | `import`, `export`, `run`, `get`, `wait` (`admin`)                                                                                                     |
 | `kerby.subscriptions` | `create`, `list`, `get`, `update`, `delete`, `rotateSecret`, `sendTestPing`, `redeliver`, `listDeliveries`, `listAllDeliveries` (`admin`)              |
 | `kerby.toolServers`   | `list`, `create`, `get`, `update`, `delete`, `putCredential`, `sync`, `startOAuth`, `finishOAuth`, `updateTool` (`admin`)                              |
 | `kerby.integrations`  | `list`, `getToolGrants`, `setToolGrants` (`admin`)                                                                                                     |

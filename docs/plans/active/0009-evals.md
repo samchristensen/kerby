@@ -68,7 +68,7 @@ clearest trigger and an eval re-run is how it measures a lesson.
 - [x] `semantic` checks run through the judgment port (`runJudgment`, as `reflection.ts` does): one `score` question with
   ADR 0027's nine levels in order, `state` = `{ question, expected, response }`. Store the shifted score (−4…4), the
   rounded level, `confidence` and the distribution; pass when the level ≥ `pass`.
-- [ ] `GET`/`PUT /v1/evals/settings` (`grader_model`); a check's own `model` overrides it. A run with a semantic check and
+- [x] `GET`/`PUT /v1/evals/settings` (`grader_model`); a check's own `model` overrides it. A run with a semantic check and
   no key for the grader's provider is refused at the api (400 `invalid_model`). A grader refusal mid-run makes the case
   `errored` with the refusal's message (scrubbed).
 - [x] Tests with a stubbed judgment provider: level 4 passes at `pass: 3`, level 2 fails, a refusal errors the case; the
@@ -76,12 +76,12 @@ clearest trigger and an eval re-run is how it measures a lesson.
 
 ### E5 The api and the SDK
 
-- [ ] `/v1/evals` routes (scope `admin`, audited by id): suites and cases CRUD, runs (start, get with results, list per
+- [x] `/v1/evals` routes (scope `admin`, audited by id): suites and cases CRUD, runs (start, get with results, list per
   suite), settings, `GET .../export` (YAML), `POST /v1/evals/suites/import`. Parse at the boundary; 404/409/413 as the
   prompts routes do.
-- [ ] `packages/sdk`: `evals.import`, `evals.export`, `evals.run`, `evals.get`; INTEGRATION.md documents the file format
+- [x] `packages/sdk`: `evals.import`, `evals.export`, `evals.run`, `evals.get`; INTEGRATION.md documents the file format
   and a script that imports a directory of suites and runs them.
-- [ ] Tests: api tests for each route and the audit rows; an SDK test against the real api.
+- [x] Tests: api tests for each route and the audit rows; an SDK test against the real api.
 
 ### E6 The console
 
@@ -141,3 +141,9 @@ intermediate messages, and anything that reflects (plan 0010).
   `eval:<run>:<case>:check:<n>`, so a retry pays once); `score − 4` is the position, rounded and clamped the level; a
   refusal leaves the check unevaluated and the case `errored` with the refusal as its error. The settings route and the
   api's refusal of a run without a grader key land with E5's routes.
+- 2026-12-04 E5: `/v1/evals` routes (suites, cases, `GET .../export` as `application/yaml`, `POST /v1/evals/suites/import`
+  taking the YAML body up to 16 MiB via `@kerby/serve`'s new `readText`, runs, settings), each change audited by id;
+  starting a run refuses a missing chat key or a semantic check's grader key (400 `invalid_model`) before anything runs;
+  `PUT /v1/evals/settings` refuses a grader without a key. SDK `kerby.evals.import|export|run|get|wait` (the transport
+  learned a text body and a text answer); INTEGRATION.md §9a. `make sdk-e2e` on a Compose stack (fake model) imports a
+  two-case suite, round-trips its export, runs it against a label and gets 1 passed, 1 failed with the reason.

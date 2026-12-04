@@ -259,7 +259,7 @@ export const EvalRunWithResultsSchema = EvalRunSchema.extend({
 });
 export type EvalRunWithResults = z.infer<typeof EvalRunWithResultsSchema>;
 
-const EvalSuiteSchema = z.object({
+export const EvalSuiteSchema = z.object({
   id: z.uuid(),
   prompt: PromptNameSchema,
   name: z.string(),

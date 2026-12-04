@@ -447,6 +447,9 @@ importers:
       '@kerby/embeddings-openai':
         specifier: workspace:*
         version: link:../../packages/embeddings-openai
+      '@kerby/evals':
+        specifier: workspace:*
+        version: link:../../packages/evals
       '@kerby/events':
         specifier: workspace:*
         version: link:../../packages/events

@@ -11,6 +11,8 @@ import type {
   Scope,
 } from "@kerby/contracts";
 import {
+  EvalRunWithResultsSchema,
+  EvalSuiteSchema,
   ExperienceEffectSchema,
   ExperiencePreviewSchema,
   ExperienceSettingsSchema,
@@ -4279,5 +4281,236 @@ describe("OAuth connections to tool servers (ADR 0022)", () => {
       code: "oauth_not_configured",
       message: expect.stringMatching(/CONSOLE_PUBLIC_URL/),
     });
+  });
+});
+
+describe("evals over http", () => {
+  const chat = (text: string, extra: object = {}) => ({
+    kind: "chat",
+    text,
+    guardrails: [],
+    tools: [],
+    variables: [],
+    ...extra,
+  });
+
+  /** A chat prompt `support` with `texts` published as versions 1, 2, ... */
+  async function publishedSupport(h: Harness, t: Tenant, texts: string[], extra: object = {}) {
+    await h.call(t.secret, "POST", "/v1/prompts", { name: "support", kind: "chat" });
+    for (const [i, text] of texts.entries()) {
+      await h.call(t.secret, "PUT", "/v1/prompts/support/draft", {
+        revision: i,
+        draft: chat(text, extra),
+      });
+      await h.call(t.secret, "POST", "/v1/prompts/support/versions", { revision: i + 1 });
+    }
+  }
+
+  const nfl = {
+    name: "nfl",
+    input: { messages: [{ role: "user", text: "Which NFL team plays in Minnesota?" }] },
+    checks: [{ kind: "text", op: "contains", value: "Vikings" }],
+  };
+
+  it("creates, reads, edits and deletes suites and cases behind admin, audited by id", async () => {
+    const h = await harness();
+    const t = await h.tenant("acme");
+    await publishedSupport(h, t, ["You help."]);
+    const made = await h.call(t.secret, "POST", "/v1/evals/suites", {
+      prompt: "support",
+      name: "smoke",
+    });
+    expect(made.status).toBe(201);
+    const suite = EvalSuiteSchema.parse(await made.json());
+    expect(
+      (await h.call(t.secret, "POST", "/v1/evals/suites", { prompt: "support", name: "smoke" }))
+        .status,
+    ).toBe(409);
+    expect(
+      (await h.call(t.secret, "POST", "/v1/evals/suites", { prompt: "nothing", name: "smoke" }))
+        .status,
+    ).toBe(404);
+
+    const created = await h.call(t.secret, "POST", `/v1/evals/suites/${suite.id}/cases`, nfl);
+    expect(created.status).toBe(201);
+    const evalCase = (await created.json()) as { id: string; checks: unknown[] };
+    expect(evalCase.checks).toEqual([
+      { kind: "text", op: "contains", value: "Vikings", caseSensitive: false },
+    ]);
+    const bad = await h.call(t.secret, "POST", `/v1/evals/suites/${suite.id}/cases`, {
+      ...nfl,
+      name: "bad",
+      checks: [{ kind: "text", op: "regex", value: "x".repeat(1001) }],
+    });
+    expect(bad.status).toBe(400);
+    const patched = await h.call(t.secret, "PATCH", `/v1/evals/cases/${evalCase.id}`, {
+      name: "minnesota",
+    });
+    expect(await patched.json()).toMatchObject({ name: "minnesota" });
+    const read = await h.call(t.secret, "GET", `/v1/evals/suites/${suite.id}`);
+    expect(await read.json()).toMatchObject({ caseCount: 1, cases: [{ name: "minnesota" }] });
+    expect(
+      await (await h.call(t.secret, "GET", "/v1/evals/suites?prompt=support")).json(),
+    ).toMatchObject({ suites: [{ id: suite.id }] });
+    expect(
+      (await h.call(t.secret, "PATCH", `/v1/evals/suites/${suite.id}`, { name: "regressions" }))
+        .status,
+    ).toBe(200);
+    expect((await h.call(t.secret, "DELETE", `/v1/evals/cases/${evalCase.id}`)).status).toBe(204);
+    expect((await h.call(t.secret, "DELETE", `/v1/evals/cases/${evalCase.id}`)).status).toBe(404);
+    expect((await h.call(t.secret, "DELETE", `/v1/evals/suites/${suite.id}`)).status).toBe(204);
+    expect((await h.call(t.secret, "GET", `/v1/evals/suites/${suite.id}`)).status).toBe(404);
+    expect((await h.call(t.secret, "GET", "/v1/evals/suites/not-a-uuid")).status).toBe(404);
+
+    const audit = await h.control.db.query<{ action: string; detail: object }>(
+      "select action, detail from audit_log where tenant_id = $1 and action like 'eval.%' order by id",
+      [t.id],
+    );
+    expect(audit.rows.map((row) => row.action)).toEqual([
+      "eval.suite.create",
+      "eval.case.create",
+      "eval.case.update",
+      "eval.suite.rename",
+      "eval.case.delete",
+      "eval.suite.delete",
+    ]);
+    // Ids only: never a case's or a suite's words.
+    expect(JSON.stringify(audit.rows)).not.toContain("Minnesota");
+    expect(JSON.stringify(audit.rows)).not.toContain("smoke");
+
+    const reader = await h.integration(t.id, ["conversations"]);
+    expect((await h.call(reader.secret, "GET", "/v1/evals/suites")).status).toBe(403);
+  });
+
+  it("exports a suite as YAML and imports it back, replacing cases by name", async () => {
+    const h = await harness();
+    const t = await h.tenant("acme");
+    await publishedSupport(h, t, ["You help."]);
+    const suite = EvalSuiteSchema.parse(
+      await (
+        await h.call(t.secret, "POST", "/v1/evals/suites", { prompt: "support", name: "smoke" })
+      ).json(),
+    );
+    await h.call(t.secret, "POST", `/v1/evals/suites/${suite.id}/cases`, nfl);
+    const exported = await h.call(t.secret, "GET", `/v1/evals/suites/${suite.id}/export`);
+    expect(exported.headers.get("content-type")).toContain("application/yaml");
+    const yaml = await exported.text();
+    expect(yaml).toContain("version: 1\nprompt: support\nsuite: smoke\n");
+
+    const upload = (body: string) =>
+      fetch(`${h.base}/v1/evals/suites/import`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${t.secret}`, "content-type": "application/yaml" },
+        body,
+      });
+    const edited = `${yaml.replace("Minnesota?", "Minnesota today?")}  - name: weather\n    input:\n      messages:\n        - role: user\n          text: What is the weather in Oslo?\n`;
+    const imported = await upload(edited);
+    expect(imported.status).toBe(200);
+    expect(await imported.json()).toMatchObject({
+      suite: { id: suite.id, caseCount: 2 },
+      added: ["weather"],
+      changed: ["nfl"],
+      removed: [],
+    });
+    const invalid = await upload(yaml.replace("op: contains", "op: includes"));
+    expect(invalid.status).toBe(400);
+    expect(await codeOf(invalid)).toMatchObject({
+      code: "invalid_file",
+      message: expect.stringContaining('case "nfl" checks[0]'),
+    });
+    const audit = await h.control.db.query<{ detail: object }>(
+      "select detail from audit_log where tenant_id = $1 and action = 'eval.suite.import'",
+      [t.id],
+    );
+    expect(audit.rows).toEqual([
+      { detail: { suiteId: suite.id, added: 1, changed: 1, removed: 0 } },
+    ]);
+  });
+
+  it("starts a run against a version, a label or the draft, and refuses one whose grader has no key", async () => {
+    const h = await harness();
+    const t = await h.tenant("acme");
+    await publishedSupport(h, t, ["One.", "Two."]);
+    await h.call(t.secret, "PUT", "/v1/prompts/support/labels/production", { version: 1 });
+    const suite = EvalSuiteSchema.parse(
+      await (
+        await h.call(t.secret, "POST", "/v1/evals/suites", { prompt: "support", name: "smoke" })
+      ).json(),
+    );
+    await h.call(t.secret, "POST", `/v1/evals/suites/${suite.id}/cases`, nfl);
+    const start = (target: object) =>
+      h.call(t.secret, "POST", `/v1/evals/suites/${suite.id}/runs`, { target });
+
+    const byLabel = await start({ label: "production" });
+    expect(byLabel.status).toBe(202);
+    const { id } = (await byLabel.json()) as { id: string };
+    const run = EvalRunWithResultsSchema.parse(
+      await (await h.call(t.secret, "GET", `/v1/evals/runs/${id}`)).json(),
+    );
+    expect(run).toMatchObject({
+      target: { name: "support", version: 1 },
+      status: "pending",
+      total: 1,
+      results: [],
+    });
+    const { rows } = await t.ctx.db.query<{ body: { model: string; text: string } }>(
+      "select body from eval_runs where id = $1",
+      [id],
+    );
+    // The run keeps what it resolved: the label's version, with the deployment's model filled in.
+    expect(rows[0]?.body).toMatchObject({ text: "One.", model: "faux/faux-1" });
+    const task = await t.ctx.db.query("select 1 from absurd.t_evals where task_name = 'run-eval'");
+    expect(task.rowCount).toBe(1);
+
+    expect(await (await start({ draft: true })).json()).toMatchObject({ id: expect.any(String) });
+    expect((await start({ version: 2 })).status).toBe(202);
+    expect((await start({ version: 9 })).status).toBe(404);
+    expect((await start({ label: "staging" })).status).toBe(404);
+    const runs = await h.call(t.secret, "GET", `/v1/evals/suites/${suite.id}/runs`);
+    expect(((await runs.json()) as { runs: unknown[] }).runs).toHaveLength(3);
+
+    // A semantic check needs its grader's key: refused for the whole run, before anything starts.
+    await h.call(t.secret, "POST", `/v1/evals/suites/${suite.id}/cases`, {
+      ...nfl,
+      name: "judged",
+      checks: [{ kind: "semantic", expected: "The Minnesota Vikings" }],
+    });
+    const refused = await start({ version: 1 });
+    expect(refused.status).toBe(400);
+    expect(await codeOf(refused)).toMatchObject({
+      code: "invalid_model",
+      message: expect.stringContaining('no model key for provider "typesafe"'),
+    });
+    await h.call(t.secret, "PUT", "/v1/model-keys/typesafe", { apiKey: "ts-key-0123456789" });
+    expect((await start({ version: 1 })).status).toBe(202);
+    const audit = await h.control.db.query(
+      "select 1 from audit_log where tenant_id = $1 and action = 'eval.run.start'",
+      [t.id],
+    );
+    expect(audit.rowCount).toBe(4);
+  });
+
+  it("keeps the grader setting, refusing a model without a key", async () => {
+    const h = await harness();
+    const t = await h.tenant("acme");
+    expect(await (await h.call(t.secret, "GET", "/v1/evals/settings")).json()).toEqual({
+      graderModel: "typesafe/jev-latest",
+      updatedAt: null,
+    });
+    const refused = await h.call(t.secret, "PUT", "/v1/evals/settings", {
+      graderModel: "opencode/judge-1",
+    });
+    expect(refused.status).toBe(400);
+    expect((await codeOf(refused)).code).toBe("invalid_model");
+    await h.call(t.secret, "PUT", "/v1/model-keys/opencode", { apiKey: "oc-key-0123456789" });
+    const put = await h.call(t.secret, "PUT", "/v1/evals/settings", {
+      graderModel: "opencode/judge-1",
+    });
+    expect(await put.json()).toMatchObject({ graderModel: "opencode/judge-1" });
+    const audit = await h.control.db.query<{ detail: object }>(
+      "select detail from audit_log where tenant_id = $1 and action = 'eval.settings.put'",
+      [t.id],
+    );
+    expect(audit.rows).toEqual([{ detail: { graderModel: "opencode/judge-1" } }]);
   });
 });

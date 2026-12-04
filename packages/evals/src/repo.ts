@@ -347,7 +347,7 @@ export async function getCase(db: TenantQueryable, id: string): Promise<EvalCase
 export async function updateCase(
   db: TenantDb,
   id: string,
-  patch: Partial<EvalCaseBody>,
+  patch: { [K in keyof EvalCaseBody]?: EvalCaseBody[K] | undefined },
   quota: Quota,
 ): Promise<EvalCase> {
   if (!isUuid(id)) throw new EvalNotFoundError("case not found");

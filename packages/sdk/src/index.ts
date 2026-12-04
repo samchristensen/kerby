@@ -26,6 +26,7 @@ export type {
   StoredMessage,
   StreamOptions,
 } from "./resources/conversations.ts";
+export type { EvalRunTarget, Evals } from "./resources/evals.ts";
 export type { Events, ListEventsInput, TailEventsInput } from "./resources/events.ts";
 export type { Integrations } from "./resources/integrations.ts";
 export type {

@@ -225,6 +225,58 @@ const conflict = await kerby.prompts
   .catch((e: unknown) => e);
 check(isKerbyApiError(conflict, "draft_conflict"), "a stale draft revision is 409 draft_conflict");
 
+console.log("evals");
+// The fake model answers "Echo: <message>", and runs `echo <text>` as a tool call whose answer is "Tool said: <text>".
+const suiteFile = [
+  "version: 1",
+  `prompt: ${name}`,
+  "suite: sdk-e2e",
+  "cases:",
+  "  - name: greets",
+  "    input:",
+  "      messages:",
+  "        - role: user",
+  "          text: Which NFL team plays in Minnesota? The Vikings.",
+  "    checks:",
+  "      - kind: text",
+  "        op: contains",
+  "        value: vikings",
+  "      - kind: outcome",
+  "  - name: echoes",
+  "    input:",
+  "      messages:",
+  "        - role: user",
+  "          text: echo hello",
+  "    checks:",
+  "      - kind: text",
+  "        op: regex",
+  '        value: "^Tool said: hello$"',
+  "        caseSensitive: true",
+  "",
+].join("\n");
+const imported = await kerby.evals.import(suiteFile);
+check(
+  imported.added.length === 2 && imported.suite.caseCount === 2,
+  "evals.import adds a suite's cases from its YAML file",
+);
+const roundTrip = await kerby.evals.export(imported.suite.id);
+check(
+  (await kerby.evals.import(roundTrip)).changed.length === 0,
+  "evals.export answers a file that imports to no change",
+);
+const runId = await kerby.evals.run(imported.suite.id, { label: "production" });
+const evalRun = await kerby.evals.wait(runId, { timeoutMs: 120_000 });
+check(
+  evalRun.status === "completed" && evalRun.passed === 1 && evalRun.failed === 1,
+  `evals.run and evals.wait: one case passes and the one without the echo tool fails (${evalRun.passed} passed, ${evalRun.failed} failed, ${evalRun.errored} errored)`,
+);
+check(
+  evalRun.results
+    .find((r) => r.caseName === "echoes")
+    ?.checks[0]?.reason.includes("does not match") === true,
+  "a failed check says why",
+);
+
 console.log("subscriptions and webhooks");
 const received: Promise<WebhookEvent>[] = [];
 const receiver = createServer((request, response) => {

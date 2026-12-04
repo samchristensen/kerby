@@ -54,6 +54,14 @@ async function readCapped(request: Request, maxBytes: number): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+/** A request body as text (a file a client uploads), capped at `maxBytes` (default 1 MiB): an oversized one is a 413. */
+export async function readText(
+  request: Request,
+  options: { maxBytes?: number } = {},
+): Promise<string> {
+  return readCapped(request, options.maxBytes ?? DEFAULT_MAX_BODY_BYTES);
+}
+
 /**
  * Parse a JSON request body at the boundary, capped at `maxBytes` (default 1 MiB): a bad body is a 400 naming the
  * offending keys and never echoing values; an oversized one is a 413.
