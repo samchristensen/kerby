@@ -308,11 +308,12 @@ export async function runTurn(
       // (Plan 0001 M7); `recordToolExecution` counts real runs inside the step: a second one means an earlier attempt
       // began this call and never stored its result, so a write tool is reported, not run again.
       executeTool: async (call, signal): Promise<ToolResult> => {
+        const stepKey = { taskId: run.taskId, callId: call.id };
         const stored = await run.step(`tool:${call.id}`, async () => {
           // A guardrail that stops the call answers in the tool's place: the model reads why, and the tool never runs.
           const stopped = await guardToolCall(deps, ctx.tenantId, conversation, call, signal);
           if (stopped) {
-            return storeToolResult(deps.blobs, ctx, conversationId, call.id, stopped);
+            return storeToolResult(deps.blobs, ctx, conversationId, stepKey, stopped);
           }
           await tools.prepare(call.name, signal);
           const runs = await recordToolExecution(ctx.db, {
@@ -324,7 +325,7 @@ export async function runTurn(
             runs > 1 && !tools.repeatable(call.name)
               ? interruptedResult(call.name)
               : await tools.execute(call, signal, `${run.taskId}:${call.id}`);
-          return storeToolResult(deps.blobs, ctx, conversationId, call.id, result);
+          return storeToolResult(deps.blobs, ctx, conversationId, stepKey, result);
         });
         return loadToolResult(deps.blobs, ctx, stored);
       },

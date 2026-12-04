@@ -218,7 +218,8 @@ flowchart LR
    never reads it (see **Trace** below).
 5. **Tools run once.** `AgentRun.executeTool` is an Absurd step keyed by conversation and tool-call id: a retry gets the
    stored result instead of repeating a side effect. The step checkpoints a reference to the result, whose bytes (already
-   cut at 256 KiB) are an object under `conversations/<id>/tool-results/`, so a large result never bloats the checkpoint.
+   cut at 256 KiB) are an object under `conversations/<id>/tool-results/`, keyed by the hash of `<taskId>:<callId>` so
+   a provider that reuses a call id in a later turn never overwrites an earlier one; a large result never bloats the checkpoint.
    A step that finds the call already began in an earlier attempt (`tool_executions` counts runs) runs it again only for
    a `read` tool; a `write` tool answers that it was interrupted and may or may not have taken effect. A remote call
    carries `<taskId>:<callId>` in `_meta` as its idempotency key, so a server that deduplicates drops the repeat when a

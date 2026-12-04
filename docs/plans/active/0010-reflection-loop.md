@@ -20,7 +20,7 @@ depend on it and can start at once.
 
 ### R0 Fixes from the plan 0008 review (no new behavior)
 
-- [ ] Tool results: the S3 key includes the task id (`conversations/<id>/tool-results/<sha256(taskId:callId)>.json`), so
+- [x] Tool results: the S3 key includes the task id (`conversations/<id>/tool-results/<sha256(taskId:callId)>.json`), so
   a provider that reuses a call id across turns cannot overwrite an earlier turn's checkpointed object; regression test.
 - [ ] Retrieval: a similarity floor (`experience_settings.min_similarity`); keyword matching as an OR over the message's
   terms ranked by `ts_rank_cd`; unembedded lessons matched by keyword in the same query; tests with a full-sentence
@@ -125,3 +125,4 @@ retiring probe replay and ablation (they stay until evals have measured enough t
 - 2026-12-04 Planned with the owner after reviewing plan 0008: observability over gating, approval as a toggle (auto in
   dev), three agents with their own model and reasoning, the five-whys curator that may corroborate or refine in
   private, sampling per class with reflection on by default, effect measured by evals, real keys in dev.
+- 2026-12-04 R0: tool-result keys hash `<taskId>:<callId>`; regression test reuses `call-1` across two turns (red before).

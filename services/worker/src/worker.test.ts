@@ -866,6 +866,54 @@ describe("a turn's tools", () => {
     });
   });
 
+  it("keeps an earlier turn's checkpointed result when a provider reuses its call id in a later turn", async () => {
+    // Every turn calls echo as `call-1` with the user's text, as a provider that numbers calls per response would.
+    const runtime: AgentRuntime = {
+      name: "reusing",
+      async *run(run) {
+        yield { type: "run_start" };
+        const last = run.history.at(-1);
+        const call = {
+          type: "tool_call",
+          id: "call-1",
+          name: "kerby__echo",
+          input: { text: textOf(last) },
+        } as const;
+        yield {
+          type: "message_end",
+          message: { role: "assistant", model: run.model, stopReason: "tool_use", content: [call] },
+        };
+        const result = await run.executeTool(call, run.signal);
+        yield {
+          type: "message_end",
+          message: { role: "tool", toolCallId: call.id, content: result.content, isError: false },
+        };
+        yield { type: "run_end", reason: "done" };
+      },
+    };
+    const h = await harness({ runtime });
+    const t = await h.tenant("acme");
+    const conversation = await h.conversation(t, ["kerby/echo"]);
+    await h.post(t, conversation.id, "first");
+    await h.settled(t, conversation.id, 3);
+    await h.post(t, conversation.id, "second");
+    await h.settled(t, conversation.id, 6);
+
+    const { rows } = await t.ctx.db.query<{ state: { blobId: string } }>(
+      "select state from absurd.c_turns where checkpoint_name = 'tool:call-1'",
+    );
+    expect(rows).toHaveLength(2);
+    const texts = await Promise.all(
+      rows.map(async (row) => {
+        const body = await h.blobs.get(t.ctx, row.state.blobId);
+        const result = JSON.parse(new TextDecoder().decode(body.body)) as ToolResult;
+        return textsOf(result).join("");
+      }),
+    );
+    // Each turn's checkpoint still reads its own result: the second never overwrote the first.
+    expect(texts.sort()).toEqual(["first", "second"]);
+  });
+
   it("offers only the named tools that are enabled and listed, each as an admin approved it", async () => {
     const into = seen();
     const h = await harness({ runtime: calling(into, "nothing") });
