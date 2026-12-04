@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { insertConversation, tenantMigrationDirs } from "@kerby/conversations";
 import { createTestTenant, type TestTenant } from "@kerby/conversations/testing";
 import { createTenantDb, migrate } from "@kerby/db";
@@ -283,6 +284,36 @@ describe("supersede and retire", () => {
     const fresh = await upsertLesson(tenant.db, sampleInput(conv));
     expect(fresh.created).toBe(true);
     expect(fresh.lesson.id).not.toBe(retired.id);
+  });
+});
+
+describe("the lesson cap under concurrency", () => {
+  it("makes a lesson racing for the last slot wait for the other creator, then refuses it", async () => {
+    await using tenant = await createTestTenant();
+    const conv = await conversation(tenant);
+    await tenant.db.query(
+      `insert into lessons (kind, component, cue, lesson, scope, status, verdict, confidence, cue_key)
+       select 'fact', 'system', 'cue ' || i, 'Use system prompt rule ' || i, 'global', 'proposed', 'confounded', 0.5, 'key-' || i
+         from generate_series(1, $1) as i`,
+      [MAX_LESSONS - 1],
+    );
+    // Another creator holds the lock and is about to add the last lesson: this one must wait and then see it.
+    let racing: Promise<unknown> | undefined;
+    await tenant.db.transaction(async (tx) => {
+      await tx.query("select pg_advisory_xact_lock(hashtext('kerby.lessons.create'))");
+      racing = upsertLesson(
+        tenant.db,
+        sampleInput(conv, { cue: "When the invoice tool times out" }),
+      );
+      racing.catch(() => {});
+      await sleep(200);
+      await tx.query(
+        `insert into lessons (kind, component, cue, lesson, scope, status, verdict, confidence, cue_key)
+         values ('fact', 'system', 'the last cue', 'Use the last rule', 'global', 'proposed', 'confounded', 0.5, 'key-last')`,
+      );
+    });
+    await expect(racing).rejects.toThrow(LessonLimitError);
+    expect((await countLessons(tenant.db)).pending).toBe(MAX_LESSONS);
   });
 });
 

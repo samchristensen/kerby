@@ -45,6 +45,7 @@ import {
   getLesson,
   getReflection,
   listLessons,
+  MAX_LESSONS,
   readExperienceSettings,
   retireLesson,
   type UpsertLessonInput,
@@ -3330,6 +3331,38 @@ describe("reflections (reflect-conversation)", () => {
     });
     expect(await listLessons(t.ctx.db)).toEqual([]);
     expect(calls).toEqual([]);
+  });
+
+  it("records a full library as the reflection's outcome, on its first attempt", async () => {
+    const curated: Curated = {
+      replies: [entry("check the plan before refunding; the refund tool is the system's")],
+      runs: [],
+    };
+    const h = await harness({
+      runtime: scripted(curated),
+      judgments: [verdict([])],
+      modelKeys: async () => "key-0123456789",
+      echo: false,
+    });
+    const t = await h.tenant("acme");
+    const turn = await finishedTurn(h, t, "I want to cancel");
+    await t.ctx.db.query(
+      `insert into lessons (kind, component, cue, lesson, scope, status, verdict, confidence, cue_key)
+       select 'fact', 'system', 'cue ' || i, 'Use system prompt rule ' || i, 'global', 'proposed', 'confounded', 0.5, 'key-' || i
+         from generate_series(1, $1) as i`,
+      [MAX_LESSONS],
+    );
+
+    const id = await h.spawn(t, "reflect-conversation", { conversationId: turn.id, seq: turn.seq });
+    const task = await reflected(t, id);
+    expect(task.state).toBe("completed");
+    expect(task.result).toEqual({ outcome: "no_entry", lessonId: null });
+    expect(await getReflection(t.ctx.db, turn.id, turn.seq)).toMatchObject({ outcome: "no_entry" });
+    const attempts = await t.ctx.db.query<{ attempts: number }>(
+      "select attempts from absurd.t_reflect where task_id = $1",
+      [id],
+    );
+    expect(attempts.rows).toEqual([{ attempts: 1 }]);
   });
 
   it("writes once for a turn, however many reflections are spawned", async () => {

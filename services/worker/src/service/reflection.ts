@@ -13,6 +13,7 @@ import {
   findLessonByCue,
   getReflection as getTurnReflection,
   LESSON_VERDICTS,
+  LessonLimitError,
   type LessonScope,
   type LessonVerdict,
   parseCuratorReply,
@@ -353,16 +354,25 @@ export async function runReflection(
       `reflection:${run.taskId}:cue`,
     );
     const embedding = "embedding" in embedded ? embedded.embedding : null;
-    const lessonId = await storeEntry(
-      ctx,
-      conversationId,
-      seq,
-      scopeOf(conversation),
-      entry,
-      verdict,
-      confidence,
-      embedding,
-    );
+    let lessonId: string;
+    try {
+      lessonId = await storeEntry(
+        ctx,
+        conversationId,
+        seq,
+        scopeOf(conversation),
+        entry,
+        verdict,
+        confidence,
+        embedding,
+      );
+    } catch (error) {
+      if (!(error instanceof LessonLimitError)) throw error;
+      // A full library is an answer, not an outage: a retry would only pay the curator again to hit the same cap.
+      log("warn", "reflection found the experience library full", { reason: "library_full" });
+      await recordReflection(ctx.db, { conversationId, seq, outcome: "no_entry" });
+      return { outcome: "no_entry" as const, lessonId: null };
+    }
     return { outcome: "entry" as const, lessonId };
   });
   log("info", "reflection completed", {

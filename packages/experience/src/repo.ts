@@ -431,6 +431,8 @@ export async function upsertLesson(
 ): Promise<{ lesson: LessonRecord; evidence: LessonEvidenceRecord; created: boolean }> {
   const data = validateLessonInput(input);
   return db.transaction(async (tx) => {
+    // Tenant-wide: two reflections finishing at once would otherwise both count 499 and both insert.
+    await tx.query("select pg_advisory_xact_lock(hashtext('kerby.lessons.create'))");
     const existing = await tx.query<{ id: string }>(
       `select id from lessons
         where scope = $1 and component = $2 and cue_key = $3
