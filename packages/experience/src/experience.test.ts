@@ -8,11 +8,13 @@ import {
   addEvidence,
   countLessons,
   EvidenceRequiredError,
+  EXPERIENCE_BLOCK_FOOTER,
+  EXPERIENCE_BLOCK_HEADER,
   experienceMigrationsDir,
   findNearestLiveLesson,
   findNearestLiveLessonTo,
+  formatExperienceBlock,
   formatLessonLine,
-  formatLessonsBlock,
   getLesson,
   LessonLimitError,
   LessonNotFoundError,
@@ -25,6 +27,7 @@ import {
   matchLessons,
   readExperienceEffect,
   readExperienceSettings,
+  readLessonRevisions,
   recordLessonEffect,
   recordLessonUses,
   recordReflection,
@@ -282,6 +285,36 @@ describe("supersede and retire", () => {
   });
 });
 
+describe("lesson revisions", () => {
+  it("adds a revision only when the text changes, and reads any revision back as it was", async () => {
+    await using tenant = await createTestTenant();
+    const conv = await conversation(tenant);
+    const { lesson } = await upsertLesson(tenant.db, sampleInput(conv));
+    expect(lesson.revision).toBe(1);
+    // Corroborating the same cue is not a new text.
+    expect((await upsertLesson(tenant.db, sampleInput(conv))).lesson.revision).toBe(1);
+
+    const edited = await updateLesson(tenant.db, lesson.id, {
+      lesson: "Wait a minute, then retry once.",
+    });
+    expect(edited.revision).toBe(2);
+    // The same values again change nothing a turn would see.
+    expect((await updateLesson(tenant.db, lesson.id, { kind: "procedure" })).revision).toBe(2);
+    await retireLesson(tenant.db, lesson.id);
+
+    const read = await readLessonRevisions(tenant.db, [
+      { id: lesson.id, revision: 2 },
+      { id: lesson.id, revision: 1 },
+      { id: lesson.id, revision: 3 },
+      { id: "not-a-uuid", revision: 1 },
+    ]);
+    expect(read.map((r) => [r.revision, r.lesson])).toEqual([
+      [2, "Wait a minute, then retry once."],
+      [1, lesson.lesson],
+    ]);
+  });
+});
+
 describe("matchLessons", () => {
   it("filters by live status, scope, and component, and ranks by cosine similarity over cue", async () => {
     await using tenant = await createTestTenant();
@@ -535,8 +568,10 @@ describe("matchLessons", () => {
 
     const line1 = formatLessonLine(first.lesson);
     const line3 = formatLessonLine(third.lesson);
-    const budget = line1.length + 1 + line3.length;
-    expect(formatLessonLine(huge.lesson).length).toBeGreaterThan(budget);
+    // The header and footer count: the budget holds exactly the frame and two lines.
+    const frame = EXPERIENCE_BLOCK_HEADER.length + 1 + 1 + EXPERIENCE_BLOCK_FOOTER.length;
+    const budget = frame + line1.length + 1 + line3.length;
+    expect(formatLessonLine(huge.lesson).length).toBeGreaterThan(1 + line3.length);
 
     const matched = await matchLessons(tenant.db, {
       scopes: ["global"],
@@ -545,9 +580,22 @@ describe("matchLessons", () => {
       maxChars: budget,
     });
     expect(matched.map((l) => l.id)).toEqual([first.lesson.id, third.lesson.id]);
-    const block = formatLessonsBlock(matched);
-    expect(block.length).toBeLessThanOrEqual(budget);
-    expect(block).toBe(`${line1}\n${line3}`);
+    const block = formatExperienceBlock(matched);
+    expect(block.length).toBe(budget);
+    expect(block).toBe(
+      `${EXPERIENCE_BLOCK_HEADER}\n${line1}\n${line3}\n${EXPERIENCE_BLOCK_FOOTER}`,
+    );
+    // One character less and the second line no longer fits.
+    expect(
+      (
+        await matchLessons(tenant.db, {
+          scopes: ["global"],
+          embedding: { model, vector: [1, 0, 0] },
+          limit: 10,
+          maxChars: budget - 1,
+        })
+      ).map((l) => l.id),
+    ).toEqual([first.lesson.id]);
 
     // A budget smaller than every lesson returns none.
     expect(
@@ -820,6 +868,7 @@ describe("reflections, settings, and migrations", () => {
         "experience/0001_experience.sql",
         "experience/0002_effect.sql",
         "experience/0003_min_similarity.sql",
+        "experience/0004_revisions.sql",
       ]);
       expect((await readExperienceSettings(db)).enabled).toBe(false);
     } finally {

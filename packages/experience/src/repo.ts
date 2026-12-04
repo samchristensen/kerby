@@ -180,6 +180,7 @@ type LessonRow = {
   lesson: string;
   scope: LessonScope;
   status: LessonStatus;
+  revision: number;
   verdict: LessonVerdict;
   confidence: number;
   uses: number;
@@ -222,7 +223,7 @@ type SettingsRow = {
   updated_at: Date | null;
 };
 
-export const LESSON_COLUMNS = `id, kind, component, cue, lesson, scope, status, verdict, confidence,
+export const LESSON_COLUMNS = `id, kind, component, cue, lesson, scope, status, revision, verdict, confidence,
   uses, wins, losses, superseded_by, embedding_model, cue_key, retired_reason, last_used_at, created_at, updated_at`;
 
 const EVIDENCE_COLUMNS = "id, lesson_id, conversation_id, seq, kind, edit, created_at";
@@ -239,6 +240,7 @@ export function lessonFromRow(row: LessonRow): LessonRecord {
     lesson: row.lesson,
     scope: row.scope,
     status: row.status,
+    revision: row.revision,
     verdict: row.verdict,
     confidence: row.confidence,
     uses: row.uses,
@@ -386,6 +388,16 @@ function validateLessonInput(input: UpsertLessonInput): ValidatedLesson {
   };
 }
 
+/** Record a lesson's text as revision `row.revision`; a repeat of the same revision changes nothing. */
+async function insertRevisionRow(db: TenantQueryable, row: LessonRow): Promise<void> {
+  await db.query(
+    `insert into lesson_revisions (lesson_id, revision, kind, component, cue, lesson, scope)
+     values ($1, $2, $3, $4, $5, $6, $7)
+     on conflict (lesson_id, revision) do nothing`,
+    [row.id, row.revision, row.kind, row.component, row.cue, row.lesson, row.scope],
+  );
+}
+
 async function insertEvidenceRow(
   db: TenantQueryable,
   lessonId: string,
@@ -469,6 +481,7 @@ export async function upsertLesson(
     );
     const row = rows[0];
     if (!row) throw new Error("upserting lesson returned no row");
+    if (row.inserted) await insertRevisionRow(tx, row);
     const evidence = await insertEvidenceRow(tx, row.id, data.evidence);
     return { lesson: lessonFromRow(row), evidence, created: row.inserted };
   });
@@ -557,6 +570,7 @@ export async function supersedeLesson(
       throw error;
     }
     if (!insertedRow) throw new Error("inserting superseding lesson returned no row");
+    await insertRevisionRow(tx, insertedRow);
     const evidence = await insertEvidenceRow(tx, newId, data.evidence);
     return {
       superseded: lessonFromRow(supersededRow),
@@ -853,6 +867,19 @@ export async function updateLesson(
     }
     const nextCue = cue ?? row.cue;
     const keyChanged = cueKey(nextCue) !== row.cue_key;
+    const next = {
+      kind: patch.kind ?? row.kind,
+      component: patch.component ?? row.component,
+      lesson: lesson ?? row.lesson,
+      scope: patch.scope ?? row.scope,
+    };
+    // A new revision only when the text a turn would see changed.
+    const textChanged =
+      next.kind !== row.kind ||
+      next.component !== row.component ||
+      nextCue !== row.cue ||
+      next.lesson !== row.lesson ||
+      next.scope !== row.scope;
     let updated: LessonRow | undefined;
     try {
       const { rows } = await tx.query<LessonRow>(
@@ -865,18 +892,20 @@ export async function updateLesson(
                 cue_key = $7,
                 embedding = case when $8 then null else embedding end,
                 embedding_model = case when $8 then null else embedding_model end,
+                revision = revision + case when $9 then 1 else 0 end,
                 updated_at = now()
           where id = $1
          returning ${LESSON_COLUMNS}`,
         [
           lessonId,
-          patch.kind ?? row.kind,
-          patch.component ?? row.component,
+          next.kind,
+          next.component,
           nextCue,
-          lesson ?? row.lesson,
-          patch.scope ?? row.scope,
+          next.lesson,
+          next.scope,
           cueKey(nextCue),
           keyChanged,
+          textChanged,
         ],
       );
       updated = rows[0];
@@ -890,6 +919,7 @@ export async function updateLesson(
       throw error;
     }
     if (!updated) throw new LessonNotFoundError("lesson not found");
+    if (textChanged) await insertRevisionRow(tx, updated);
     return lessonFromRow(updated);
   });
 }
@@ -915,6 +945,57 @@ export async function setLessonEmbedding(
     [lessonId, key, vectorLiteral(embedding.vector), model],
   );
   return (rowCount ?? 0) > 0;
+}
+
+/** @public One lesson as a turn saw it: its id, the revision, and that revision's text (ADR 0028). */
+export type LessonAtRevision = {
+  id: string;
+  revision: number;
+  kind: LessonKind;
+  component: LessonComponent;
+  cue: string;
+  lesson: string;
+};
+
+/**
+ * @public The text of each `(id, revision)`, in the order given, whatever the lesson's status or text is now: a retried
+ * turn rebuilds the block it already decided on from this. A pair with no revision row is left out (ADR 0028).
+ */
+export async function readLessonRevisions(
+  db: TenantQueryable,
+  refs: readonly { id: string; revision: number }[],
+): Promise<LessonAtRevision[]> {
+  const valid = refs.filter((ref) => isUuid(ref.id) && Number.isInteger(ref.revision));
+  if (valid.length === 0) return [];
+  const { rows } = await db.query<{
+    lesson_id: string;
+    revision: number;
+    kind: LessonKind;
+    component: LessonComponent;
+    cue: string;
+    lesson: string;
+  }>(
+    `select r.lesson_id, r.revision, r.kind, r.component, r.cue, r.lesson
+       from unnest($1::uuid[], $2::int[]) as wanted (lesson_id, revision)
+       join lesson_revisions r using (lesson_id, revision)`,
+    [valid.map((ref) => ref.id), valid.map((ref) => ref.revision)],
+  );
+  const byKey = new Map(rows.map((row) => [`${row.lesson_id}:${row.revision}`, row]));
+  return valid.flatMap((ref) => {
+    const row = byKey.get(`${ref.id}:${ref.revision}`);
+    return row
+      ? [
+          {
+            id: row.lesson_id,
+            revision: row.revision,
+            kind: row.kind,
+            component: row.component,
+            cue: row.cue,
+            lesson: row.lesson,
+          },
+        ]
+      : [];
+  });
 }
 
 /** The valid, distinct lesson ids of a counter update; an empty list changes nothing. */

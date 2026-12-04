@@ -27,7 +27,7 @@ depend on it and can start at once.
   message and an unrelated lesson that must not appear.
 - [x] Embed a lesson whenever its cue changes (accept, edit), through a worker task as preview does; the accept-time
   "already known" check then always has a vector; fix the case file's copy.
-- [ ] Turn injection from one checkpointed `experience:block` step returning `{ mode, lessons: [{ id, revision }] }` (add
+- [x] Turn injection from one checkpointed `experience:block` step returning `{ mode, lessons: [{ id, revision }] }` (add
   `lessons.revision`); a retried turn rebuilds the same block from it; `uses` and the effect step use those ids. The block
   gets a fixed header and footer inside the budget; no lessons means no block. Tests: a retried turn sees the same block
   after a lesson is retired between attempts; a turn with no lessons is byte-identical.
@@ -128,3 +128,4 @@ retiring probe replay and ablation (they stay until evals have measured enough t
 - 2026-12-04 R0: tool-result keys hash `<taskId>:<callId>`; regression test reuses `call-1` across two turns (red before).
 - 2026-12-04 R0: `experience_settings.min_similarity` (0.35, `experience/0003`), settable by `PUT /v1/experience/settings`; keyword match is an OR of `plainto_tsquery` terms; with an embedding, lessons the model has not embedded match by word in the same query, ranked after semantic ones. The floor's measurement on a real model waits for a key (plan 0002 Blocked).
 - 2026-12-04 R0: `embed-lesson { lessonId, cueKey }` on the `search` lane; the api spawns it after a cue edit and before accepting a lesson with no vector, and waits `searchWaitMs`; no answer in time is a 503 `embedding_unavailable` on accept (the edit stands). No model or a refusal leaves the check to the text. A task for an older cue writes nothing. Also fixed the contracts test the floor commit broke.
+- 2026-12-04 R0: `lessons.revision` plus `lesson_revisions` (every text a lesson had; `experience/0004`), so a retry rebuilds the block from `(id, revision)` even after an edit or a retire; R1's pending revision will be a row past `lessons.revision`. The block is `<lessons>`, one line of guidance, the lines, `</lessons>`, all inside the 1 200-character budget; probe replay injects the same frame.

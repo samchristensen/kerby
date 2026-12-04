@@ -10,7 +10,7 @@ import type { TenantContext } from "@kerby/db";
 import type { RunContext, TaskParams, TaskResults } from "@kerby/durable";
 import {
   addEvidence,
-  formatLessonLine,
+  formatExperienceBlock,
   getLesson,
   type LessonRecord,
   MAX_ABLATION_CONVERSATIONS,
@@ -277,7 +277,7 @@ export async function runProbeLesson(
     const eligible = await eligibleTurn(deps, ctx, params.conversationId, params.seq);
     if ("reason" in eligible) return skipped(eligible.reason);
     try {
-      const line = formatLessonLine(lesson);
+      const line = formatExperienceBlock([lesson]);
       const without = await replay(deps, ctx, run, eligible, eligible.base, "without");
       const withLesson = await replay(
         deps,
@@ -356,7 +356,7 @@ export async function runAblateLesson(
         `an ablation replays between 1 and ${MAX_ABLATION_CONVERSATIONS} conversations`,
       );
     }
-    const line = formatLessonLine(lesson);
+    const line = formatExperienceBlock([lesson]);
     const turns: TaskResults["ablate-lesson"]["turns"] = [];
     let better = 0;
     let same = 0;

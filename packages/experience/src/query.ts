@@ -39,7 +39,7 @@ export type MatchLessonsQuery = {
   minSimilarity?: number;
   /** Maximum number of lessons to return (integer >= 1). */
   limit: number;
-  /** Hard character budget for `formatLessonsBlock(matched)`; defaults to `EXPERIENCE_BUDGET_CHARS` (1 200). */
+  /** Hard character budget for `formatExperienceBlock(matched)`, frame included; defaults to `EXPERIENCE_BUDGET_CHARS`. */
   maxChars?: number;
 };
 
@@ -59,11 +59,26 @@ export function formatLessonLine(
   return `[${lesson.kind} · ${lesson.component}] ${oneLine(lesson.cue)} → ${oneLine(lesson.lesson)}`;
 }
 
-/** @public Join formatted lesson lines for injection or budget accounting (Plan 0008 E4). */
-export function formatLessonsBlock(
+/** @public The first line of an injected block: what the lines are and when to use one (ADR 0028). */
+export const EXPERIENCE_BLOCK_HEADER =
+  "<lessons>\nLessons from earlier turns. Apply one only when its situation matches this turn.";
+/** @public The last line of an injected block (ADR 0028). */
+export const EXPERIENCE_BLOCK_FOOTER = "</lessons>";
+
+/** The characters the header and footer take in a block, with the newlines around the lines. */
+const FRAME_CHARS = EXPERIENCE_BLOCK_HEADER.length + 1 + 1 + EXPERIENCE_BLOCK_FOOTER.length;
+
+/**
+ * @public The block a turn's system prompt gets: a fixed header, one line per lesson, a fixed footer; nothing at all when
+ * no lesson matched, so such a turn is byte-identical to one without the library (ADR 0028).
+ */
+export function formatExperienceBlock(
   lessons: readonly Pick<LessonRecord, "kind" | "component" | "cue" | "lesson">[],
 ): string {
-  return lessons.map(formatLessonLine).join("\n");
+  if (lessons.length === 0) return "";
+  return [EXPERIENCE_BLOCK_HEADER, ...lessons.map(formatLessonLine), EXPERIENCE_BLOCK_FOOTER].join(
+    "\n",
+  );
 }
 
 /**
@@ -169,7 +184,8 @@ export async function matchLessons(
   );
 
   const selected: MatchedLesson[] = [];
-  let usedChars = 0;
+  // The header and footer count toward the budget: a block is the frame, its lines, and a newline between two lines.
+  let usedChars = FRAME_CHARS;
   for (const row of rows) {
     if (selected.length >= query.limit) break;
     const lesson = lessonFromRow(row);

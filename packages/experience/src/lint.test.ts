@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   ALREADY_KNOWN_SIMILARITY,
   cueKey,
+  EXPERIENCE_BLOCK_FOOTER,
+  EXPERIENCE_BLOCK_HEADER,
+  formatExperienceBlock,
   formatLessonLine,
-  formatLessonsBlock,
   isLessonScope,
   lintLesson,
   MAX_CUE_TEXT,
@@ -191,10 +193,14 @@ describe("value helpers", () => {
     });
     expect(line).toBe("[procedure · tools] When billing fails → Call billing/status first");
     expect(
-      formatLessonsBlock([
+      formatExperienceBlock([
         { kind: "fact", component: "system", cue: "cue one", lesson: "lesson one" },
         { kind: "invariant", component: "guardrails", cue: "cue two", lesson: "lesson two" },
       ]),
-    ).toBe("[fact · system] cue one → lesson one\n[invariant · guardrails] cue two → lesson two");
+    ).toBe(
+      `${EXPERIENCE_BLOCK_HEADER}\n[fact · system] cue one → lesson one\n[invariant · guardrails] cue two → lesson two\n${EXPERIENCE_BLOCK_FOOTER}`,
+    );
+    // No lesson, no block: not even the frame.
+    expect(formatExperienceBlock([])).toBe("");
   });
 });

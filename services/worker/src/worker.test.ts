@@ -40,14 +40,16 @@ import { createEgressFetch } from "@kerby/egress";
 import { createFakeEmbeddings } from "@kerby/embeddings/fake";
 import {
   CURATOR_SYSTEM_PROMPT,
+  formatExperienceBlock,
   formatLessonLine,
-  formatLessonsBlock,
   getLesson,
   getReflection,
   listLessons,
   readExperienceSettings,
+  retireLesson,
   type UpsertLessonInput,
   updateExperienceSettings,
+  updateLesson,
   upsertLesson,
 } from "@kerby/experience";
 import type {
@@ -3492,7 +3494,7 @@ describe("experience injection", () => {
     await h.post(t, conversation.id, "I want to cancel my plan");
     await h.settled(t, conversation.id, 2);
 
-    expect(systems[0]).toBe(`Be brief.\n\n${formatLessonLine(lesson)}`);
+    expect(systems[0]).toBe(`Be brief.\n\n${formatExperienceBlock([lesson])}`);
     // A lesson injected into a completed turn counts one use and one win.
     expect(await getLesson(t.ctx.db, lesson.id)).toMatchObject({
       uses: 1,
@@ -3506,7 +3508,7 @@ describe("experience injection", () => {
       [conversation.id],
     );
     expect(measured.rows).toEqual([
-      { mode: "inject", lessons: 1, characters: formatLessonLine(lesson).length },
+      { mode: "inject", lessons: 1, characters: formatExperienceBlock([lesson]).length },
     ]);
   });
 
@@ -3552,7 +3554,7 @@ describe("experience injection", () => {
     expect(block.length).toBeLessThan(1_200);
     // Every line is a complete lesson line: nothing was cut in the middle.
     const byLine = new Map(lessons.map((lesson) => [formatLessonLine(lesson), lesson]));
-    const lines = block.split("\n");
+    const lines = block.split("\n").slice(2, -1);
     expect(lines.length).toBeGreaterThan(0);
     expect(lines.length).toBeLessThan(lessons.length);
     const ordered = lines.map((line) => {
@@ -3560,7 +3562,7 @@ describe("experience injection", () => {
       if (!found) throw new Error(`a line was not one of the lessons: ${line}`);
       return found;
     });
-    expect(block).toBe(formatLessonsBlock(ordered));
+    expect(block).toBe(formatExperienceBlock(ordered));
   });
 
   it("shadow logs the block by id and length and injects nothing", async () => {
@@ -3583,7 +3585,7 @@ describe("experience injection", () => {
     );
     expect(shadow).toMatchObject({
       lessonIds: lesson.id,
-      characters: formatLessonLine(lesson).length,
+      characters: formatExperienceBlock([lesson]).length,
     });
     // Shadow is measured too, so the effect view can say what enabling would cost; it is never counted as injected.
     const measured = await t.ctx.db.query(
@@ -3591,8 +3593,54 @@ describe("experience injection", () => {
       [conversation.id],
     );
     expect(measured.rows).toEqual([
-      { mode: "shadow", lessons: 1, characters: formatLessonLine(lesson).length },
+      { mode: "shadow", lessons: 1, characters: formatExperienceBlock([lesson]).length },
     ]);
+  });
+
+  it("shows a retried turn the block its first attempt chose, though the lesson changed between attempts", async () => {
+    const systems: string[] = [];
+    let changeBetween: (() => Promise<void>) | undefined;
+    const runtime: AgentRuntime = {
+      name: "dies-once",
+      async *run(run) {
+        systems.push(run.system);
+        if (changeBetween) {
+          const change = changeBetween;
+          changeBetween = undefined;
+          await change();
+          throw new Error("worker died here");
+        }
+        yield* createDevelopmentRuntime().run(run);
+      },
+    };
+    const h = await harness({ runtime, echo: false });
+    const t = await h.tenant("acme");
+    const conversation = await h.conversation(t, []);
+    const lesson = await live(t, conversation.id);
+    const block = formatExperienceBlock([lesson]);
+    await enabled(t, "inject");
+    // Between the attempts a person rewrites the lesson and retires it: neither reaches the retry.
+    changeBetween = async () => {
+      await updateLesson(t.ctx.db, lesson.id, { lesson: "Refund first, ask later." });
+      await retireLesson(t.ctx.db, lesson.id);
+    };
+
+    await h.post(t, conversation.id, "I want to cancel my plan", "none");
+    await retryFast(t);
+    await hintTenantWork(h.control.db, t.id);
+    await h.settled(t, conversation.id, 2);
+
+    // The turn's two attempts (a background reflection may follow with its own prompt).
+    expect(systems.filter((system) => system.startsWith("Be brief."))).toEqual([
+      `Be brief.\n\n${block}`,
+      `Be brief.\n\n${block}`,
+    ]);
+    // Counted once, by the revision it saw.
+    expect(await getLesson(t.ctx.db, lesson.id)).toMatchObject({
+      uses: 1,
+      revision: 2,
+      status: "retired",
+    });
   });
 
   it("leaves a turn without lessons byte-identical to before", async () => {
@@ -3627,7 +3675,7 @@ describe("experience injection", () => {
       seq: 1,
       enabled: true,
       mode: "inject",
-      block: formatLessonLine(lesson),
+      block: formatExperienceBlock([lesson]),
       lessons: [{ id: lesson.id, line: formatLessonLine(lesson) }],
     });
   });
@@ -3838,7 +3886,7 @@ describe("experience evaluation (Plan 0008 E5)", () => {
     // The base answer, then the same turn with exactly one lesson line, then the comparison.
     expect(systems).toHaveLength(3);
     expect(systems[1]).toBe("Be brief.");
-    expect(systems[2]).toBe(`Be brief.\n\n${formatLessonLine(lesson)}`);
+    expect(systems[2]).toBe(`Be brief.\n\n${formatExperienceBlock([lesson])}`);
     const stored = await getLesson(t.ctx.db, lesson.id);
     expect(stored?.evidence).toHaveLength(2);
     expect(stored?.evidence.at(-1)).toMatchObject({

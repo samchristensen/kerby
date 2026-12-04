@@ -22,7 +22,7 @@ import { notifyDispatchers } from "@kerby/events";
 import { recordLessonEffect, recordLessonUses, recordTurnExperience } from "@kerby/experience";
 import { alert, errorFields, log } from "@kerby/observability";
 import type { WorkerDeps } from "../types/index.ts";
-import { experienceForTurn, userText } from "./experience.ts";
+import { chooseTurnLessons, type TurnLessons, turnBlock, userText } from "./experience.ts";
 import { enqueueAfterTurn } from "./follow-up.ts";
 import { checkUserMessage, guardToolCall } from "./guardrails.ts";
 import { loadToolResult, storeToolResult } from "./tool-results.ts";
@@ -242,22 +242,27 @@ export async function runTurn(
       return;
     }
 
-    // Experience injection (ADR 0026, Plan 0008 E4): after the message passed its guardrails, before the run is built.
-    // The turn's own user text is the query; scope comes from the conversation, and the block is bounded by its budget.
-    // A blocked or missing message never reaches an embedding provider. Retrieval failure leaves the turn untouched.
+    // Experience injection (ADR 0026, 0028): after the message passed its guardrails, before the run is built. The
+    // turn's own user text is the query; scope comes from the conversation, and the block is bounded by its budget. A
+    // blocked or missing message never reaches an embedding provider. Retrieval failure leaves the turn untouched.
+    // One step decides which lessons, by id and revision; a retried turn rebuilds the same block from those revisions,
+    // so the record, the `uses` counter and what the model saw agree (ADR 0028).
     const userMessage = history.messages.find((stored) => stored.seq === params.seq)?.message;
-    const experience = userMessage
-      ? await experienceForTurn(
-          deps,
-          ctx,
-          conversation,
-          userText(userMessage),
-          run.signal,
-          `experience:${conversationId}:${params.seq}`,
+    const chosen: TurnLessons = userMessage
+      ? await run.step("experience:block", () =>
+          chooseTurnLessons(
+            deps,
+            ctx,
+            conversation,
+            userText(userMessage),
+            run.signal,
+            `experience:${conversationId}:${params.seq}`,
+          ),
         )
-      : { enabled: false, mode: "shadow" as const, block: "", lessons: [] };
+      : { enabled: false, mode: "shadow", lessons: [] };
+    const block = await turnBlock(ctx, chosen);
     let system = conversation.system;
-    if (experience.enabled) {
+    if (chosen.enabled) {
       // The effect view's per-turn measurement: the block's size even when nothing matched. A step, so a retried turn
       // records once, and never a failed turn for a bookkeeping row (Plan 0008 E5).
       try {
@@ -265,28 +270,25 @@ export async function runTurn(
           recordTurnExperience(ctx.db, {
             conversationId,
             seq: params.seq,
-            mode: experience.mode,
-            lessons: experience.lessons.length,
-            characters: experience.block.length,
+            mode: chosen.mode,
+            lessons: chosen.lessons.length,
+            characters: block.length,
           }),
         );
       } catch (error) {
         log("warn", "could not record a turn's experience measurement", errorFields(error));
       }
-      if (experience.block !== "") {
-        if (experience.mode === "shadow") {
+      if (block !== "") {
+        if (chosen.mode === "shadow") {
           // What would have been injected, by id and size only: the shadow turn's messages stay identical to today's.
           log("info", "experience shadow: the block was not injected", {
             conversationId,
-            lessonIds: experience.lessons.map((lesson) => lesson.id).join(","),
-            characters: experience.block.length,
+            lessonIds: chosen.lessons.map((lesson) => lesson.id).join(","),
+            characters: block.length,
           });
         } else {
-          system =
-            conversation.system === ""
-              ? experience.block
-              : `${conversation.system}\n\n${experience.block}`;
-          injectedLessonIds = experience.lessons.map((lesson) => lesson.id);
+          system = conversation.system === "" ? block : `${conversation.system}\n\n${block}`;
+          injectedLessonIds = chosen.lessons.map((lesson) => lesson.id);
           try {
             // A step, so a retried turn counts its uses once.
             await run.step("experience:uses", () => recordLessonUses(ctx.db, injectedLessonIds));

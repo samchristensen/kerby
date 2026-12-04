@@ -29,9 +29,11 @@ export {
 } from "./prompt.ts";
 /** @public Scoped retrieval and formatting for turn injection and console preview (Plan 0008 E3–E4). */
 export {
+  EXPERIENCE_BLOCK_FOOTER,
+  EXPERIENCE_BLOCK_HEADER,
   findNearestLiveLesson,
+  formatExperienceBlock,
   formatLessonLine,
-  formatLessonsBlock,
   type MatchedLesson,
   type MatchLessonsQuery,
   matchLessons,
@@ -51,6 +53,7 @@ export {
   findNearestLiveLessonTo,
   getLesson,
   getReflection,
+  type LessonAtRevision,
   type LessonCounts,
   type LessonsPage,
   type ListLessonsFilter,
@@ -60,6 +63,7 @@ export {
   listLessonsPage,
   readExperienceEffect,
   readExperienceSettings,
+  readLessonRevisions,
   recordLessonEffect,
   recordLessonUses,
   recordReflection,

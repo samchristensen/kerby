@@ -15,14 +15,15 @@ import type { RunContext, TaskParams, TaskResults } from "@kerby/durable";
 import {
   EXPERIENCE_BUDGET_CHARS,
   type ExperienceMode,
+  formatExperienceBlock,
   formatLessonLine,
-  formatLessonsBlock,
   getLesson,
   type LessonRecord,
   MAX_LESSONS,
   type MatchedLesson,
   matchLessons,
   readExperienceSettings,
+  readLessonRevisions,
   scopesForConversation,
   setLessonEmbedding,
   updateExperienceSettings,
@@ -38,10 +39,14 @@ type ExperienceBlock = {
   lessons: MatchedLesson[];
 };
 
-/** The settings in force and the block a turn would receive; empty when injection is off. */
-export type TurnExperience = ExperienceBlock & {
+/**
+ * What a turn decided to see, as its `experience:block` step checkpoints it (ADR 0028): the mode, and each lesson by id
+ * and revision. Small JSON; the block is rebuilt from the revisions, so a retry shows the model the same text.
+ */
+export type TurnLessons = {
   enabled: boolean;
   mode: ExperienceMode;
+  lessons: { id: string; revision: number }[];
 };
 
 const EMPTY: ExperienceBlock = { block: "", lessons: [] };
@@ -110,32 +115,40 @@ async function buildExperienceBlock(
     limit: MAX_LESSONS,
     maxChars: EXPERIENCE_BUDGET_CHARS,
   });
-  return { block: formatLessonsBlock(lessons), lessons };
+  return { block: formatExperienceBlock(lessons), lessons };
 }
 
 /**
- * The block a live turn receives. With injection off nothing is read or embedded. A failure building the block is
- * logged and leaves the turn untouched: no lesson is better than a failed answer.
+ * The lessons a live turn receives, by id and revision. With injection off nothing is read or embedded. A failure
+ * choosing them is logged and leaves the turn untouched: no lesson is better than a failed answer.
  */
-export async function experienceForTurn(
+export async function chooseTurnLessons(
   deps: WorkerDeps,
   ctx: TenantContext,
   conversation: Pick<ConversationRecord, "prompt" | "externalUserId">,
   text: string,
   signal: AbortSignal,
   usageKey: string,
-): Promise<TurnExperience> {
+): Promise<TurnLessons> {
   try {
     const settings = await readExperienceSettings(ctx.db);
-    if (!settings.enabled) {
-      return { enabled: false, mode: settings.mode, ...EMPTY };
-    }
+    if (!settings.enabled) return { enabled: false, mode: settings.mode, lessons: [] };
     const built = await buildExperienceBlock(deps, ctx, conversation, text, signal, usageKey);
-    return { enabled: true, mode: settings.mode, ...built };
+    return {
+      enabled: true,
+      mode: settings.mode,
+      lessons: built.lessons.map((lesson) => ({ id: lesson.id, revision: lesson.revision })),
+    };
   } catch (error) {
     log("warn", "experience retrieval failed; the turn runs without it", errorFields(error));
-    return { enabled: false, mode: "shadow", ...EMPTY };
+    return { enabled: false, mode: "shadow", lessons: [] };
   }
+}
+
+/** The block a turn's chosen lessons make, from the revisions it chose: the same text on every attempt (ADR 0028). */
+export async function turnBlock(ctx: TenantContext, chosen: TurnLessons): Promise<string> {
+  if (chosen.lessons.length === 0) return "";
+  return formatExperienceBlock(await readLessonRevisions(ctx.db, chosen.lessons));
 }
 
 /**

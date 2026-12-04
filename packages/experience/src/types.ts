@@ -7,7 +7,7 @@ export const MAX_LESSONS = 500;
 export const MAX_LESSON_TEXT = 2_000;
 /** @public Maximum character length of a lesson's cue text (ADR 0026). */
 export const MAX_CUE_TEXT = 500;
-/** @public Default character budget for the injected experience block (Plan 0008 E4). */
+/** @public Character budget for the injected experience block, its header and footer included (Plan 0008 E4, ADR 0028). */
 export const EXPERIENCE_BUDGET_CHARS = 1_200;
 /** @public Cosine similarity threshold above which a cue is flagged as already known (Plan 0008 E3). */
 export const ALREADY_KNOWN_SIMILARITY = 0.92;
@@ -74,6 +74,8 @@ export type LessonRecord = {
   lesson: string;
   scope: LessonScope;
   status: LessonStatus;
+  /** The text's version: 1 at creation, one more per change of kind, component, cue, lesson or scope (ADR 0028). */
+  revision: number;
   verdict: LessonVerdict;
   confidence: number;
   uses: number;
