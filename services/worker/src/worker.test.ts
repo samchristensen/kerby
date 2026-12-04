@@ -631,6 +631,34 @@ describe("a turn", () => {
     await eventually("tenant_events", async () => dispatcherNotices.includes(t.id));
   });
 
+  it("runs a turn at its conversation's reasoning level, and without one when it has none", async () => {
+    const levels: unknown[] = [];
+    const real = createDevelopmentRuntime();
+    const h = await harness({
+      runtime: {
+        name: "levels",
+        run(run) {
+          levels.push("reasoning" in run ? run.reasoning : "absent");
+          return real.run(run);
+        },
+      },
+      echo: false,
+    });
+    const t = await h.tenant("acme");
+    const thinking = await insertConversation(t.ctx.db, {
+      integrationId: t.integrationId,
+      model: "fake/fake-1",
+      system: "Be brief.",
+      reasoning: "medium",
+    });
+    const plain = await h.conversation(t, []);
+    await h.post(t, thinking.id, "hello");
+    await h.settled(t, thinking.id, 2);
+    await h.post(t, plain.id, "hello");
+    await h.settled(t, plain.id, 2);
+    expect(levels).toEqual(["medium", "absent"]);
+  });
+
   it("finds hinted work by its due sweep when no notification arrives", async () => {
     const h = await harness();
     const t = await h.tenant("acme");

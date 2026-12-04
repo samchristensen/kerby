@@ -4,6 +4,7 @@
 // publishing freezes the draft as the next version (1, 2, ...); a label (`production`) points at a version and moves.
 import { z } from "zod";
 import { GuardrailsSchema, QuestionSetSchema } from "./judgment.ts";
+import { ReasoningLevelSchema } from "./model.ts";
 import {
   MAX_PROMPT_TEXT,
   MAX_PROMPT_VARIABLES,
@@ -38,6 +39,8 @@ const ChatPromptBodySchema = z.object({
   text: z.string().max(MAX_PROMPT_TEXT),
   /** `<provider>/<model>`; without one, a conversation gets the deployment's default model. */
   model: ModelId.exactOptional(),
+  /** How hard the model reasons (ADR 0027); without one, the provider's default. */
+  reasoning: ReasoningLevelSchema.exactOptional(),
   guardrails: GuardrailsSchema.default([]),
   /** The tools a conversation from it may call (ADR 0022); resolved when the conversation is made. */
   tools: ToolSelectionSchema.default([]),
@@ -164,6 +167,8 @@ export const RenderedPromptSchema = z.object({
   text: z.string(),
   /** Null: the deployment's default model. */
   model: z.string().nullable(),
+  /** Null: the provider's default reasoning (ADR 0027). */
+  reasoning: ReasoningLevelSchema.nullable(),
   guardrails: GuardrailsSchema,
   tools: z.array(ToolPatternSchema),
 });

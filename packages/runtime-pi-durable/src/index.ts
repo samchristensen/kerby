@@ -193,7 +193,15 @@ async function* runPi(
   let stream: AgentEventStream | undefined;
   const onAbort = () => void root?.abort(context).catch(() => {});
   try {
-    root = await harness.root(context, { agent: { model: ref, instructions: run.system } });
+    // A reasoning level is Pi's `thinkingLevel`; pi-ai maps it per provider (an effort, a budget) and drops it for a
+    // model that does not reason. Absent stays Pi's default, `off`, so a run without one sends what it always did.
+    root = await harness.root(context, {
+      agent: {
+        model: ref,
+        instructions: run.system,
+        ...(run.reasoning === undefined ? {} : { thinkingLevel: run.reasoning }),
+      },
+    });
     const seeded = await seedHistory(root, history, identity, run.readBlob, context);
     stream = await watchEvents(harness, root.id, context);
     stream.start(async (events) => {

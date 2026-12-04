@@ -33,3 +33,7 @@ const ModelKeySchema = z.object({
 
 export const ListModelKeysResponseSchema = z.object({ keys: z.array(ModelKeySchema) });
 export type ListModelKeysResponse = z.infer<typeof ListModelKeysResponseSchema>;
+
+/** How hard the model reasons before it answers (ADR 0027); `off` is the same as none. */
+export const ReasoningLevelSchema = z.enum(["off", "low", "medium", "high"]);
+export type ReasoningLevel = z.infer<typeof ReasoningLevelSchema>;

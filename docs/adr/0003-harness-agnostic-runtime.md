@@ -21,6 +21,10 @@ a conversation, so a chat is pinned to a worker and the harness's state is the s
 - **Tools run through Kerby.** The harness decides when to call; `AgentRun.executeTool` runs it as an Absurd step keyed by
   tool-call id, scoped to the tenant. A runtime never executes a tool itself.
 - A pull-based `AsyncIterable` gives backpressure: the supervisor persists an event before the runtime continues.
+- `AgentRun.reasoning` (`off`, `low`, `medium`, `high`; [ADR 0027](0027-evals.md)) asks for a reasoning level. The
+  adapter maps it to what its provider takes; one that cannot set it ignores it and says so. Pi Durable takes it as the
+  conversation's `thinkingLevel`, which pi-ai sends as an effort or a token budget per provider and drops for a model
+  that does not reason; absent is Pi's default, `off`, so a run without a level sends what it always did.
 - The port carries no tenant, user, or conversation id.
 
 ## Consequences

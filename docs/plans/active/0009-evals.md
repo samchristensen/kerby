@@ -19,13 +19,13 @@ clearest trigger and an eval re-run is how it measures a lesson.
 
 ### E1 Reasoning level on a run (port change)
 
-- [ ] `packages/agent`: `AgentRun.reasoning?: "off" | "low" | "medium" | "high"`; the Pi adapter maps it per provider
+- [x] `packages/agent`: `AgentRun.reasoning?: "off" | "low" | "medium" | "high"`; the Pi adapter maps it per provider
   (open question above). Update ADR 0003's port description.
-- [ ] `conversations.reasoning` (tenant migration in `packages/conversations`), the contracts for creating a conversation,
+- [x] `conversations.reasoning` (tenant migration in `packages/conversations`), the contracts for creating a conversation,
   and a chat prompt body's `reasoning` beside `model` (`packages/prompts`, a body migration that defaults it absent),
   resolved at conversation creation like the model (ADR 0017). Studio's chat form gets the field.
-- [ ] `runTurn` passes the conversation's `reasoning` into the `AgentRun`.
-- [ ] Tests: a conversation from a prompt takes its reasoning; the adapter receives it (faux provider); absent means
+- [x] `runTurn` passes the conversation's `reasoning` into the `AgentRun`.
+- [x] Tests: a conversation from a prompt takes its reasoning; the adapter receives it (faux provider); absent means
   today's behavior, byte for byte.
 
 ### E2 The store
@@ -110,3 +110,10 @@ intermediate messages, and anything that reflects (plan 0010).
 - 2026-12-04 Planned with the owner after the plan 0008 review: suites in the database with YAML import/export, read-only
   tools plus fixtures in an eval, text/tool/semantic checks first, flaky cases deferred, the semantic check as one
   nine-level `score` question.
+- 2026-12-04 Open question, reasoning per provider: Pi Durable 1.4 takes `thinkingLevel` on the agent (default `off`) and
+  passes any other level to pi-ai as `reasoning`, which maps it per provider (OpenAI `reasoning_effort`, Anthropic and
+  Google thinking budgets, OpenAI-compatible `thinkingFormat`) and ignores it for a model with `reasoning: false`. So the
+  adapter passes `AgentRun.reasoning` through as `thinkingLevel`; absent and `off` send nothing. Recorded in ADR 0003.
+- 2026-12-04 E1: `conversations.reasoning` (`conversations/0008`), `CreateConversationRequest.reasoning` (refused beside
+  `prompt`), a chat body's optional `reasoning` (no body migration: absent already means the default), `RenderedPrompt`
+  and the conversation resource carry it, Studio's Model card has a Reasoning select, and `runTurn` passes it.

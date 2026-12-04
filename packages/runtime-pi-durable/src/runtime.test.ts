@@ -535,3 +535,21 @@ describe("fake model", () => {
     expect(inputs).toHaveLength(1);
   });
 });
+
+describe("reasoning level", () => {
+  it("hands the provider the run's reasoning level, and nothing when the run names none", async () => {
+    const { faux, runtime, model } = setup();
+    const seen: unknown[] = [];
+    const answer = (_context: unknown, options: { reasoning?: unknown } | undefined) => {
+      seen.push(options && "reasoning" in options ? options.reasoning : "absent");
+      return fauxAssistantMessage("ok");
+    };
+    faux.setResponses([answer, answer, answer]);
+
+    await collect(runtime.run(makeRun({ model, history: [user("hi")], reasoning: "high" })));
+    await collect(runtime.run(makeRun({ model, history: [user("hi")] })));
+    await collect(runtime.run(makeRun({ model, history: [user("hi")], reasoning: "off" })));
+    // `off` and no level both send none: a run without one is what it always was.
+    expect(seen).toEqual(["high", "absent", "absent"]);
+  });
+});

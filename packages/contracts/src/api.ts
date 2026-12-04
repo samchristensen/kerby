@@ -2,6 +2,7 @@
 import { z } from "zod";
 import { AgentEventSchema, AgentMessageSchema, ContentPartSchema } from "./agent.ts";
 import { GuardrailsSchema } from "./judgment.ts";
+import { ReasoningLevelSchema } from "./model.ts";
 import { ChatPromptRefSchema, MAX_PROMPT_TEXT, PinnedPromptSchema } from "./prompt-ref.ts";
 import { ToolPatternSchema, ToolSelectionSchema } from "./tools.ts";
 
@@ -13,6 +14,8 @@ export const CreateConversationRequestSchema = z
     externalUserId: Id.optional(),
     /** A Kerby model id, `<provider>/<modelId>`; the tenant must hold a key for the provider. Defaults to the deployment default. */
     model: z.string().min(1).max(200).optional(),
+    /** How hard the model reasons (ADR 0027); absent, the provider's default. */
+    reasoning: ReasoningLevelSchema.optional(),
     system: z.string().max(MAX_PROMPT_TEXT).optional(),
     /** Guardrails for this conversation; the tenant must hold a key for the default judgment provider. */
     guardrails: GuardrailsSchema.optional(),
@@ -22,8 +25,8 @@ export const CreateConversationRequestSchema = z
      */
     tools: ToolSelectionSchema.optional(),
     /**
-     * A published chat prompt (ADR 0017): it sets the system prompt (its text, variables filled in), the model, the
-     * guardrails and the tools, so none of those four may be given with it.
+     * A published chat prompt (ADR 0017): it sets the system prompt (its text, variables filled in), the model and its
+     * reasoning, the guardrails and the tools, so none of those may be given with it.
      */
     prompt: ChatPromptRefSchema.optional(),
   })
@@ -32,10 +35,11 @@ export const CreateConversationRequestSchema = z
       request.prompt === undefined ||
       (request.system === undefined &&
         request.model === undefined &&
+        request.reasoning === undefined &&
         request.guardrails === undefined &&
         request.tools === undefined),
     {
-      message: "a prompt sets system, model, guardrails and tools: leave them out",
+      message: "a prompt sets system, model, reasoning, guardrails and tools: leave them out",
       path: ["prompt"],
     },
   );
@@ -47,6 +51,8 @@ export const ConversationSchema = z.object({
   /** The integration that started it (ADR 0020); null when a person started it in the console. */
   integrationId: z.uuid().nullable(),
   model: z.string(),
+  /** The reasoning level its turns run at (ADR 0027); null for the provider's default. */
+  reasoning: ReasoningLevelSchema.nullable().default(null),
   system: z.string(),
   /** The opening of the first user message; null before one is posted, and for conversations older than titles. */
   title: z.string().nullable(),
@@ -65,6 +71,7 @@ export type Conversation = z.infer<typeof ConversationSchema>;
 /** A conversation in a list: everything but the system prompt, guardrails and tools, with how many messages it holds. */
 const ConversationSummarySchema = ConversationSchema.omit({
   system: true,
+  reasoning: true,
   guardrails: true,
   tools: true,
 }).extend({

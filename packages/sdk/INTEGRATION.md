@@ -77,6 +77,7 @@ Never poll `conversations.get` in a tight loop yourself: `ask` and `waitForTurn`
 ```ts
 const chat = await kerby.conversations.create({
   model: "<provider>/<modelId>", // a model your tenant holds a key for; omit for the deployment's default (none set: 400 invalid_model)
+  reasoning: "low", // optional: "off" | "low" | "medium" | "high"; omit for the provider's default
   system: "You are the support assistant for Acme. Be brief.",
   externalUserId: user.id, // your name for the end user; Kerby does not authenticate users
 });
@@ -275,7 +276,7 @@ await kerby.conversations.create({
   pinned until accepted. `effect: "write"` tools are never repeated after a crash.
 - **Prompts** (`prompts.*`, `admin`) are named, versioned chat or decision prompts with labels. A label is resolved
   once when a conversation is made, so moving `production` never changes a running conversation. With `prompt`, do not
-  also send `system`, `model`, `guardrails` or `tools`.
+  also send `system`, `model`, `reasoning`, `guardrails` or `tools`.
 
 ## 9. Errors, retries, limits
 

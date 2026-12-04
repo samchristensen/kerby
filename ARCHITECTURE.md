@@ -270,7 +270,7 @@ flowchart LR
   database (`packages/prompts`): one draft with a revision (a save or publish names the revision it started from, else
   409), immutable versions 1..N, labels that move (`latest` is implied). `POST /v1/conversations { prompt }` and
   `POST /v1/judgments { state, prompt }` resolve a label once, when they are made, and record `{ name, version }`; a
-  conversation keeps the rendered system prompt, model, guardrails and tools in its own row (tools in `conversation_tools`), so a turn never reads the prompt
+  conversation keeps the rendered system prompt, model, reasoning level, guardrails and tools in its own row (tools in `conversation_tools`), so a turn never reads the prompt
   tables and moving a label never changes it. A judgment's task params carry the version; the provider never sees it.
 - **Events** ([ADR 0019](docs/adr/0019-events-and-delivery.md)). Every durable fact (`conversation.created`,
   `message.created`, `turn.started`, one of `turn.completed`/`turn.blocked`/`turn.failed` per turn on every path,

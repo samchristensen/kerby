@@ -209,6 +209,7 @@ export async function renderChatPrompt(
     version: version.version,
     text: renderTemplate(version.body.text, version.body.variables, ref.variables ?? {}),
     model: version.body.model ?? null,
+    reasoning: version.body.reasoning ?? null,
     guardrails: version.body.guardrails,
     tools: version.body.tools,
   };

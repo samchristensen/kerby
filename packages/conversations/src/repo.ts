@@ -1,4 +1,4 @@
-import type { Guardrail, PinnedPrompt, Visibility } from "@kerby/contracts";
+import type { Guardrail, PinnedPrompt, ReasoningLevel, Visibility } from "@kerby/contracts";
 import { isUuid, type TenantDb, type TenantQueryable, type TenantTx } from "@kerby/db";
 import { announceEvents, recordEvent } from "@kerby/events";
 import { InvalidCursorError } from "./errors.ts";
@@ -9,6 +9,8 @@ export type ConversationRecord = {
   /** The integration that started it (ADR 0020); null for a person in the console. */
   integrationId: string | null;
   model: string;
+  /** The reasoning level its turns run at (ADR 0027); null for the provider's default. */
+  reasoning: ReasoningLevel | null;
   system: string;
   title: string | null;
   lastError: string | null;
@@ -24,6 +26,7 @@ type ConversationRow = {
   external_user_id: string | null;
   integration_id: string | null;
   model: string;
+  reasoning: ReasoningLevel | null;
   system: string;
   title: string | null;
   last_error: string | null;
@@ -35,7 +38,7 @@ type ConversationRow = {
 };
 
 const COLUMNS =
-  "id, external_user_id, integration_id, model, system, title, last_error, created_at, updated_at, guardrails, prompt_name, prompt_version";
+  "id, external_user_id, integration_id, model, reasoning, system, title, last_error, created_at, updated_at, guardrails, prompt_name, prompt_version";
 
 /** The `$n` filter of a visibility: null sees the tenant, an id sees that integration's rows only. */
 const visibleTo = (visibility: Visibility): string | null =>
@@ -51,6 +54,7 @@ const fromRow = (row: ConversationRow): ConversationRecord => ({
   externalUserId: row.external_user_id,
   integrationId: row.integration_id,
   model: row.model,
+  reasoning: row.reasoning,
   system: row.system,
   title: row.title,
   lastError: row.last_error,
@@ -63,7 +67,7 @@ const fromRow = (row: ConversationRow): ConversationRecord => ({
 /** A conversation in a list: no system prompt (it may be 100 000 characters), with how many messages it holds. */
 export type ConversationSummaryRecord = Omit<
   ConversationRecord,
-  "system" | "lastError" | "guardrails"
+  "system" | "lastError" | "guardrails" | "reasoning"
 > & {
   messageCount: number;
 };
@@ -101,7 +105,10 @@ export async function listConversations(
     if (!after) throw new InvalidCursorError("cursor is not one this API returned");
   }
   const { rows } = await db.query<
-    Omit<ConversationRow, "system" | "last_error"> & { cursor_at: string; message_count: number }
+    Omit<ConversationRow, "system" | "last_error" | "reasoning"> & {
+      cursor_at: string;
+      message_count: number;
+    }
   >(
     `select c.id, c.external_user_id, c.integration_id, c.model, c.title, c.created_at, c.updated_at, c.prompt_name,
             c.prompt_version,
@@ -144,9 +151,10 @@ type NewConversation = {
   integrationId: string | null;
   externalUserId?: string | undefined;
   model: string;
+  reasoning?: ReasoningLevel | null | undefined;
   system: string;
   guardrails?: Guardrail[] | undefined;
-  /** The chat prompt version `system`, `model` and `guardrails` were taken from. */
+  /** The chat prompt version `system`, `model`, `reasoning` and `guardrails` were taken from. */
   prompt?: PinnedPrompt | undefined;
 };
 
@@ -169,8 +177,9 @@ export async function insertConversationInTx(
   input: NewConversation,
 ): Promise<ConversationRecord> {
   const { rows } = await tx.query<ConversationRow>(
-    `insert into conversations (integration_id, external_user_id, model, system, guardrails, prompt_name, prompt_version)
-     values ($1, $2, $3, $4, $5::jsonb, $6, $7) returning ${COLUMNS}`,
+    `insert into conversations (integration_id, external_user_id, model, system, guardrails, prompt_name, prompt_version,
+                                reasoning)
+     values ($1, $2, $3, $4, $5::jsonb, $6, $7, $8) returning ${COLUMNS}`,
     [
       input.integrationId,
       input.externalUserId ?? null,
@@ -179,6 +188,7 @@ export async function insertConversationInTx(
       JSON.stringify(input.guardrails ?? []),
       input.prompt?.name ?? null,
       input.prompt?.version ?? null,
+      input.reasoning ?? null,
     ],
   );
   const row = rows[0];

@@ -44,6 +44,7 @@ function conversationResource(
     externalUserId: string | null;
     integrationId: string | null;
     model: string;
+    reasoning: Conversation["reasoning"];
     system: string;
     title: string | null;
     createdAt: Date;
@@ -58,6 +59,7 @@ function conversationResource(
     externalUserId: record.externalUserId,
     integrationId: record.integrationId,
     model: record.model,
+    reasoning: record.reasoning,
     system: record.system,
     title: record.title,
     createdAt: record.createdAt.toISOString(),
@@ -139,6 +141,7 @@ export async function createConversation(
       integrationId: principal.integrationId,
       externalUserId: request.externalUserId,
       model,
+      reasoning: fromPrompt ? fromPrompt.reasoning : (request.reasoning ?? null),
       system: fromPrompt?.text ?? request.system ?? deps.settings.defaultSystem,
       guardrails,
       prompt: fromPrompt && { name: fromPrompt.name, version: fromPrompt.version },

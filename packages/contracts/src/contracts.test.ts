@@ -2,6 +2,7 @@ import type {
   AgentEvent,
   AgentMessage,
   ContentPart,
+  ReasoningLevel,
   ToolCall,
   ToolResult,
   Usage,
@@ -42,6 +43,7 @@ import {
   PromptVersionParamSchema,
   parseToolPattern,
   QuestionSchema,
+  type ReasoningLevelSchema,
   ReflectRequestSchema,
   RejectLessonRequestSchema,
   SubmitJudgmentRequestSchema,
@@ -64,6 +66,7 @@ describe("schemas match the AgentRuntime port", () => {
     expectTypeOf<z.infer<typeof ToolResultSchema>>().toEqualTypeOf<ToolResult>();
     expectTypeOf<z.infer<typeof AgentMessageSchema>>().toEqualTypeOf<AgentMessage>();
     expectTypeOf<z.infer<typeof AgentEventSchema>>().toEqualTypeOf<AgentEvent>();
+    expectTypeOf<z.infer<typeof ReasoningLevelSchema>>().toEqualTypeOf<ReasoningLevel>();
   });
 });
 

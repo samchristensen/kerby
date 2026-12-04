@@ -56,10 +56,18 @@ export type ToolResult = { content: ContentPart[]; isError: boolean };
  * What a run is told to do, and with what. There is no tenant, user, or conversation id here, by design:
  * a runtime that never sees them cannot cross them. Kerby's closures carry them.
  */
+/** How hard the model reasons before it answers (ADR 0027). `off` is the same as no level at all. */
+export type ReasoningLevel = "off" | "low" | "medium" | "high";
+
 export type AgentRun = {
   system: string;
   /** A Kerby model id, `<provider>/<modelId>`; the adapter maps it to its provider. */
   model: string;
+  /**
+   * The reasoning level, mapped by the adapter to whatever its provider takes (an effort name, a token budget).
+   * Absent: the harness's default. A model or provider with no such control ignores it; the adapter's docs say how.
+   */
+  reasoning?: ReasoningLevel;
   /**
    * The caller's own API key for the model's provider (bring your own key), opened for this run only. Absent for a
    * model that needs none. An adapter hands it to the provider client and nowhere else: not to a log, an event, a

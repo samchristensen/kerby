@@ -302,6 +302,7 @@ export async function runTurn(
     const agentRun: AgentRun = {
       system,
       model: conversation.model,
+      ...(conversation.reasoning === null ? {} : { reasoning: conversation.reasoning }),
       ...(apiKey === undefined ? {} : { apiKey }),
       history: history.messages.map((s) => s.message),
       tools: tools.specs,

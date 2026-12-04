@@ -60,6 +60,9 @@ export function ChatDraftEditor({
 }) {
   const [text, setText] = useState(draft.text);
   const [model, setModel] = useState(draft.model ?? "");
+  const [reasoning, setReasoning] = useState<ChatPromptBody["reasoning"] | "">(
+    draft.reasoning ?? "",
+  );
   const [toolPatterns, setToolPatterns] = useState(draft.tools);
   const [guardrails, setGuardrails] = useState(() => draft.guardrails.map(toRow));
   const [names, setNames] = useState(() => draft.variables.map((v) => v.name));
@@ -106,6 +109,7 @@ export function ChatDraftEditor({
       kind: "chat",
       text,
       ...(model.trim() ? { model: model.trim() } : {}),
+      ...(reasoning ? { reasoning } : {}),
       guardrails: guardrails.map((row, index) => {
         const blockAt = Number(row.blockAt);
         if (!(blockAt > 0 && blockAt <= 1)) {
@@ -233,6 +237,32 @@ export function ChatDraftEditor({
           {providers.length > 0
             ? `Keys on file for: ${providers.join(", ")}. Leave blank for the workspace default.`
             : "You have no model keys yet: add one under Model providers. Leave blank for the workspace default."}
+        </p>
+        <label htmlFor="prompt-reasoning" className={`${labelClass} mt-4 block`}>
+          Reasoning
+        </label>
+        <select
+          id="prompt-reasoning"
+          value={reasoning}
+          onChange={(event) => {
+            const value = event.target.value;
+            setReasoning(
+              value === "off" || value === "low" || value === "medium" || value === "high"
+                ? value
+                : "",
+            );
+            changed();
+          }}
+          className={`${inputClass} mt-1.5`}
+        >
+          <option value="">Provider default</option>
+          <option value="off">Off</option>
+          <option value="low">Low</option>
+          <option value="medium">Medium</option>
+          <option value="high">High</option>
+        </select>
+        <p className="mt-1.5 text-sm text-muted">
+          How hard the model thinks before it answers. A model that does not reason ignores it.
         </p>
       </Card>
 

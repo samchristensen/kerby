@@ -1508,6 +1508,7 @@ describe("prompts", () => {
       version: 1,
       text: "You help Ada in a warm voice.",
       model: null,
+      reasoning: null,
       guardrails: [],
       tools: [],
     });
@@ -1647,6 +1648,35 @@ describe("prompts", () => {
     });
     // A conversation that wrote its own system prompt has none.
     expect(await newConversation(h, t.secret)).toMatchObject({ prompt: null });
+  });
+
+  it("gives a conversation its prompt's reasoning level, or the request's, and none by default", async () => {
+    const h = await harness();
+    const t = await h.tenant("acme");
+    await h.call(t.secret, "POST", "/v1/prompts", { name: NAME, kind: "chat" });
+    await h.call(t.secret, "PUT", `${path}/draft`, {
+      revision: 0,
+      draft: { ...chatDraft, text: "Hello {{customer}} {{tone}}", reasoning: "high" },
+    });
+    expect((await h.call(t.secret, "POST", `${path}/versions`, { revision: 1 })).status).toBe(201);
+    const create = (body: object) => h.call(t.secret, "POST", "/v1/conversations", body);
+
+    const fromPrompt = await create({
+      prompt: { name: NAME, version: 1, variables: { customer: "Ada" } },
+    });
+    expect(await fromPrompt.json()).toMatchObject({ reasoning: "high" });
+    expect(await (await create({ reasoning: "low" })).json()).toMatchObject({ reasoning: "low" });
+    expect(await (await create({})).json()).toMatchObject({ reasoning: null });
+    // A prompt sets the reasoning, like the model: both together is a 400.
+    expect(
+      (
+        await create({
+          prompt: { name: NAME, version: 1, variables: { customer: "Ada" } },
+          reasoning: "low",
+        })
+      ).status,
+    ).toBe(400);
+    expect((await create({ reasoning: "max" })).status).toBe(400);
   });
 
   it("refuses a conversation whose prompt, variables or resolved model do not fit", async () => {
