@@ -242,3 +242,46 @@ export async function findNearestLiveLesson(
   );
   return rows[0];
 }
+
+/**
+ * @public The lessons nearest a proposed cue that the curator must weigh it against (ADR 0028): live and proposed, in the
+ * given scopes, by cosine similarity when the cue is embedded with the lessons' model, then by shared words, then by
+ * `observations`. A lesson sharing neither is not near.
+ */
+export async function findNearestLessons(
+  db: TenantQueryable,
+  input: {
+    scopes: readonly LessonScope[];
+    cue: string;
+    embedding?: { model: string; vector: readonly number[] } | null;
+    limit: number;
+  },
+): Promise<MatchedLesson[]> {
+  if (input.scopes.length === 0 || input.limit < 1) return [];
+  const params: unknown[] = [input.scopes, input.cue];
+  const keyword = `nullif(replace(plainto_tsquery('english', $2)::text, ' & ', ' | '), '')::tsquery`;
+  let similarity = "null::float8";
+  if (input.embedding) {
+    params.push(
+      vectorLiteral(input.embedding.vector),
+      input.embedding.model,
+      input.embedding.vector.length,
+    );
+    similarity = `case when embedding is not null and embedding_model = $4 and vector_dims(embedding) = $5
+      then (1.0 - (embedding <=> $3::halfvec))::float8 end`;
+  }
+  params.push(input.limit);
+  const { rows } = await db.query<MatchedRow>(
+    `select * from (
+       select ${LESSON_COLUMNS}, ${similarity} as similarity,
+              coalesce(ts_rank_cd(cue_tsv, ${keyword}), 0) as keyword_rank
+         from lessons
+        where status in ('live', 'proposed') and scope = any($1::text[])
+     ) near
+      where similarity is not null or keyword_rank > 0
+      order by similarity desc nulls last, keyword_rank desc, observations desc, id asc
+      limit $${params.length}`,
+    params,
+  );
+  return rows.map((row) => ({ ...lessonFromRow(row), similarity: row.similarity }));
+}

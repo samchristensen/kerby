@@ -9,6 +9,7 @@ import {
   conversationIdsAfter,
   indexCounts,
   indexedSeq,
+  measureCueFiring,
   readHits,
   readSearchSettings,
   searchChunks,
@@ -246,6 +247,49 @@ describe("searchChunks", () => {
       "tenant",
     );
     expect(semantic.map((h) => h.conversationId)).toEqual([close, meaningOnly, wordy]);
+  });
+});
+
+describe("measureCueFiring", () => {
+  it("counts the recent user messages in scope a cue would match, by meaning above the floor or else by any word", async () => {
+    await using tenant = await createTestTenant();
+    const model = "fake/small";
+    const ada = await conversation(tenant, "ada");
+    const bob = await conversation(tenant, "bob");
+    const unembedded = await conversation(tenant, "ada");
+    await indexed(tenant, ada, [
+      { role: "user", text: "I want to stop my subscription" },
+      { role: "assistant", text: "cancel cancel cancel" },
+    ]);
+    await indexed(tenant, bob, [{ role: "user", text: "what is the weather" }]);
+    await indexed(tenant, unembedded, [{ role: "user", text: "please cancel the order" }]);
+    await embed(tenant, ada, model, [1, 0, 0]);
+    await embed(tenant, bob, model, [0, 1, 0]);
+    const cue = "a customer asks to cancel";
+    const embedding = { model, vector: [0.95, 0.05, 0] };
+
+    // Ada's message by meaning (no shared word), the unembedded one by "cancel"; Bob's is below the floor. Assistant
+    // text is never counted.
+    const all = await measureCueFiring(tenant.db, { cue, embedding, minSimilarity: 0.5 });
+    expect(all).toMatchObject({ sampled: 3, matched: 2 });
+    expect(all.examples.map((e) => e.conversationId).sort()).toEqual([ada, unembedded].sort());
+    // One end user's chats only.
+    expect(
+      await measureCueFiring(tenant.db, {
+        cue,
+        embedding,
+        minSimilarity: 0.5,
+        externalUserId: "bob",
+      }),
+    ).toMatchObject({ sampled: 1, matched: 0, examples: [] });
+    // Without a vector, words alone.
+    const words = await measureCueFiring(tenant.db, { cue, minSimilarity: 0.5 });
+    expect(words.matched).toBe(1);
+    expect(words.examples[0]).toMatchObject({
+      conversationId: unembedded,
+      seq: 1,
+      text: "please cancel the order",
+    });
   });
 });
 

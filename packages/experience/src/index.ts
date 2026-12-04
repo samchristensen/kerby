@@ -20,11 +20,12 @@ export {
   lintLesson,
 } from "./lint.ts";
 /** @public The reflection loop's agents' instructions, from markdown in git (ADR 0028). */
-export { REFLECTOR_PROMPT } from "./prompts.ts";
+export { CURATOR_PROMPT, REFLECTOR_PROMPT } from "./prompts.ts";
 /** @public Scoped retrieval and formatting for turn injection and console preview (Plan 0008 E3–E4). */
 export {
   EXPERIENCE_BLOCK_FOOTER,
   EXPERIENCE_BLOCK_HEADER,
+  findNearestLessons,
   findNearestLiveLesson,
   formatExperienceBlock,
   formatLessonLine,
@@ -37,7 +38,11 @@ export {
   acceptLesson,
   acceptRevision,
   addEvidence,
+  CURATOR_ACTIONS,
+  CURATOR_DECISIONS,
+  type CurationRoundRecord,
   corroborateLesson,
+  corroborateLessonInTx,
   countLessons,
   type EvidenceInput,
   type ExperienceAdmission,
@@ -53,6 +58,7 @@ export {
   type LessonsPage,
   type ListLessonsFilter,
   type ListLessonsPageFilter,
+  listCurationRounds,
   listEvidence,
   listLessonEvents,
   listLessons,
@@ -67,12 +73,14 @@ export {
   readLessonRevisions,
   readReflectionOverride,
   readTurnExperience,
+  recordCurationRound,
   recordLessonUses,
   recordReflection,
   recordReflectionDecision,
   recordToolProposal,
   recordTurnExperience,
   refineLesson,
+  refineLessonInTx,
   rejectLesson,
   rejectRevision,
   retireLesson,
@@ -86,6 +94,7 @@ export {
   updateExperienceSettings,
   updateLesson,
   upsertLesson,
+  upsertLessonInTx,
 } from "./repo.ts";
 /** @public Lesson types, enum value lists, limits, and pure helpers for E2–E4 callers (ADR 0026). */
 export {

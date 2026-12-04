@@ -145,3 +145,84 @@ export async function readHits(
     createdAt: row.created_at,
   }));
 }
+
+/** How many recent user messages a cue's firing is measured over (ADR 0028). */
+const FIRING_WINDOW = 200;
+
+/** @public How often a cue would have fired over recent user messages, with a few of the messages it matched. */
+export type CueFiring = {
+  /** User messages looked at: the newest in scope, at most `FIRING_WINDOW`. */
+  sampled: number;
+  matched: number;
+  examples: { conversationId: string; seq: number; text: string }[];
+};
+
+/**
+ * @public Measure a proposed lesson cue against the newest indexed user messages of chats in scope (ADR 0028), as a live
+ * turn's retrieval would match it: by cosine similarity at or above `minSimilarity` where a chunk is embedded with the
+ * cue's model, else by any shared word (the same OR query). A message matches when any of its chunks does.
+ */
+export async function measureCueFiring(
+  db: TenantQueryable,
+  input: {
+    cue: string;
+    embedding?: { model: string; vector: readonly number[] } | null;
+    minSimilarity: number;
+    /** Only this prompt's chats; null for every chat. */
+    promptName?: string | null;
+    /** Only this end user's chats; null for every chat. */
+    externalUserId?: string | null;
+    examples?: number;
+  },
+): Promise<CueFiring> {
+  const params: unknown[] = [
+    input.cue,
+    FIRING_WINDOW,
+    input.promptName ?? null,
+    input.externalUserId ?? null,
+  ];
+  const keyword = `to_tsvector('english', $1) @@ nullif(replace(plainto_tsquery('english', ch.text)::text, ' & ', ' | '), '')::tsquery`;
+  let match = `coalesce(${keyword}, false)`;
+  if (input.embedding) {
+    params.push(
+      vectorLiteral(input.embedding.vector),
+      input.embedding.model,
+      input.embedding.vector.length,
+      input.minSimilarity,
+    );
+    const comparable = `(ch.embedding is not null and ch.embedding_model = $6 and vector_dims(ch.embedding) = $7)`;
+    match = `case when ${comparable} then (1.0 - (ch.embedding <=> $5::halfvec)) >= $8 else coalesce(${keyword}, false) end`;
+  }
+  const { rows } = await db.query<{
+    conversation_id: string;
+    seq: number;
+    fired: boolean;
+    text: string;
+  }>(
+    `with recent as (
+       select ch.conversation_id, ch.seq, ch.created_at
+         from search_chunks ch join conversations c on c.id = ch.conversation_id
+        where ch.role = 'user' and ch.part = 0 and c.kind = 'chat'
+          and ($3::text is null or c.prompt_name = $3)
+          and ($4::text is null or c.external_user_id = $4)
+        order by ch.created_at desc, ch.conversation_id, ch.seq desc
+        limit $2
+     )
+     select r.conversation_id, r.seq, bool_or(${match}) as fired,
+            string_agg(ch.text, ' ' order by ch.part) as text
+       from recent r join search_chunks ch on ch.conversation_id = r.conversation_id and ch.seq = r.seq
+      group by r.conversation_id, r.seq, r.created_at
+      order by r.created_at desc`,
+    params,
+  );
+  const fired = rows.filter((row) => row.fired);
+  return {
+    sampled: rows.length,
+    matched: fired.length,
+    examples: fired.slice(0, input.examples ?? 3).map((row) => ({
+      conversationId: row.conversation_id,
+      seq: row.seq,
+      text: row.text.length > 300 ? `${row.text.slice(0, 300)}…` : row.text,
+    })),
+  };
+}

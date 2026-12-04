@@ -38,16 +38,27 @@ import {
 } from "@kerby/conversations";
 import { createTestTenant } from "@kerby/conversations/testing";
 import { type ControlDb, type TenantContext, type TenantDb, TenantPools } from "@kerby/db";
-import { readTask, spawnInTx, type TaskHandlers, type TaskParams } from "@kerby/durable";
+import {
+  type RunContext,
+  readTask,
+  spawnInTx,
+  type TaskHandlers,
+  type TaskParams,
+} from "@kerby/durable";
 import { createEgressFetch } from "@kerby/egress";
 import { createFakeEmbeddings } from "@kerby/embeddings/fake";
 import { createCase, createSuite, getRun, getSuite, insertRunInTx, startRun } from "@kerby/evals";
 import {
+  acceptRevision,
+  CURATOR_PROMPT,
   formatExperienceBlock,
   formatLessonLine,
   getLesson,
   getReflection,
   getReflectionDecision,
+  listCurationRounds,
+  listLessonEvents,
+  listLessons,
   listToolProposals,
   REFLECTOR_PROMPT,
   reflectionDraw,
@@ -93,6 +104,7 @@ import {
   toolFetches,
   type WorkerDeps,
 } from "./index.ts";
+import { proposeLesson } from "./service/curator.ts";
 import { decideReflection } from "./service/follow-up.ts";
 import { toolServerHeaders } from "./service/mcp.ts";
 import type { WorkerQueue } from "./service/scheduler.ts";
@@ -3104,20 +3116,44 @@ describe("reflections (reflect-turn)", () => {
   type Harness = Awaited<ReturnType<typeof harness>>;
   type Tenant = Awaited<ReturnType<Harness["tenant"]>>;
 
+  /** The curator's scripted replies, in order (a decline once they run out), and the facts it was shown each round. */
+  type Curator = { replies: string[]; shown: string[] };
+
   /**
-   * Chat turns: `refuse` is refused by the provider, `oops` gets a failing tool call, anything else the development
-   * model's answer. The reflector (its system prompt is `REFLECTOR_PROMPT`) runs `reflector`'s calls in order, then
-   * ends; it records what it was shown.
+   * Chat turns: `refuse` is refused by the provider, anything else the development model's answer. The reflector (its
+   * system prompt is `REFLECTOR_PROMPT`) runs `reflector`'s calls in order, then ends; the curator (`CURATOR_PROMPT`)
+   * answers from `curator`. Each records what it was shown.
    */
-  function scripted(reflector: {
-    calls: { name: string; input: unknown }[];
-    shown: string[];
-  }): AgentRuntime {
+  function scripted(
+    reflector: {
+      calls: { name: string; input: unknown }[];
+      shown: string[];
+    },
+    curator: Curator = { replies: [], shown: [] },
+  ): AgentRuntime {
     const turns = createDevelopmentRuntime();
     return {
       name: "scripted",
       async *run(run) {
         const said = textOf(run.history.at(-1));
+        if (run.system === CURATOR_PROMPT) {
+          curator.shown.push(said);
+          const reply =
+            curator.replies.shift() ??
+            JSON.stringify({ decision: "decline", rationale: "no script" });
+          yield {
+            type: "message_end",
+            message: {
+              role: "assistant",
+              model: run.model,
+              stopReason: "end",
+              content: [{ type: "text", text: reply }],
+              usage: { inputTokens: 20, outputTokens: 10 },
+            },
+          };
+          yield { type: "run_end", reason: "done" };
+          return;
+        }
         if (run.system === REFLECTOR_PROMPT) {
           reflector.shown.push(said);
           yield { type: "run_start" };
@@ -3293,7 +3329,7 @@ describe("reflections (reflect-turn)", () => {
     ).toBe(true);
   });
 
-  it("records a tool the reflector proposes, and answers a lesson proposal while no curator is connected", async () => {
+  it("records a tool the reflector proposes, and gives the reflector a decline's reason", async () => {
     const reflector = {
       calls: [
         {
@@ -3340,9 +3376,252 @@ describe("reflections (reflect-turn)", () => {
     const tools = (await h.messages(t, reflectionId)).filter((m) => m.role === "tool").map(textOf);
     expect(tools).toEqual([
       "proposed: a person will read it",
-      "not recorded: the curator is not connected yet",
+      "not recorded: no script",
       expect.stringContaining("kerby__propose_lesson input is invalid"),
     ]);
+  });
+
+  /** A `propose_lesson` call's input. */
+  const proposing = (cue: string, lesson: string) => ({
+    name: "kerby__propose_lesson",
+    input: {
+      mistake: "refunded before checking the plan",
+      why: "the plan decides whether a refund is owed",
+      cue,
+      lesson,
+      kind: "procedure",
+      component: "system",
+    },
+  });
+  const accept = (action: string, cue: string, lesson: string, lessonId?: string) =>
+    JSON.stringify({
+      decision: "accept",
+      action,
+      ...(lessonId ? { lessonId } : {}),
+      cue,
+      lesson,
+      kind: "procedure",
+      component: "system",
+      scope: "global",
+      rationale: "fires on cancellations only, and nothing nearby says it",
+    });
+  const CUE = "a customer asks to cancel a subscription";
+  const LESSON = "look up the customer's plan before offering a refund";
+
+  /** Reflect on one refused turn; the reflection's id, its tool answers and its task's result. */
+  async function reflectWith(h: Harness, t: Tenant) {
+    const conversation = await h.conversation(t, []);
+    await h.post(t, conversation.id, "refuse");
+    const spawned = await eventually("the reflection", async () => {
+      const rows = (await reflections(t)).filter(
+        (r) => r.params.conversationId === conversation.id,
+      );
+      return rows.length > 0 ? rows : false;
+    });
+    const task = await reflected(t, spawned[0]?.task_id ?? "");
+    const reflectionId = (task.result as { reflectionConversationId: string })
+      .reflectionConversationId;
+    const answers = (await h.messages(t, reflectionId))
+      .filter((m) => m.role === "tool")
+      .map(textOf);
+    return { source: conversation.id, reflectionId, answers, result: task.result };
+  }
+
+  it("asks a too-specific proposal to narrow and a platitude why, then records the revision, all of it kept", async () => {
+    const reflector = {
+      calls: [
+        proposing("Ada Lovelace asks on 2026-12-01 to cancel order 4411", LESSON),
+        proposing(CUE, "be careful with refunds"),
+        proposing(CUE, LESSON),
+      ],
+      shown: [] as string[],
+    };
+    const curator: Curator = {
+      replies: [
+        JSON.stringify({
+          decision: "ask",
+          direction: "narrow",
+          question: "What kind of request is this, without the names?",
+          rationale: "matches only its own turn",
+        }),
+        JSON.stringify({
+          decision: "ask",
+          direction: "why",
+          question: "Why does care matter here: what did the agent not know?",
+          rationale: "a platitude",
+        }),
+        accept("new", CUE, LESSON),
+      ],
+      shown: [],
+    };
+    const h = await harness({ reflect: true, runtime: scripted(reflector, curator), echo: false });
+    const t = await h.tenant("acme");
+    const { source, reflectionId, answers, result } = await reflectWith(h, t);
+
+    expect(answers).toEqual([
+      expect.stringContaining("The curator asks (narrow): What kind of request is this"),
+      expect.stringContaining("The curator asks (why): Why does care matter"),
+      "recorded",
+    ]);
+    const rounds = await listCurationRounds(t.ctx.db, reflectionId);
+    expect(rounds.map((r) => [r.round, r.decision, r.direction, r.action])).toEqual([
+      [1, "ask", "narrow", null],
+      [2, "ask", "why", null],
+      [3, "accept", null, "new"],
+    ]);
+    // Every round keeps the facts the curator was given: the lint flagged the first cue's date and names.
+    expect(rounds[0]?.lint).toEqual(
+      expect.arrayContaining([expect.objectContaining({ code: "too_specific" })]),
+    );
+    expect(rounds[0]?.firing).toMatchObject({
+      sampled: expect.any(Number),
+      matched: expect.any(Number),
+    });
+    expect(rounds[2]?.rationale).toBe("fires on cancellations only, and nothing nearby says it");
+    // The curator saw the facts and, from round two, what it said before.
+    expect(curator.shown[0]).toContain("## Lint");
+    expect(curator.shown[0]).toContain("## Firing");
+    expect(curator.shown[0]).toContain("run ended: refused");
+    expect(curator.shown[1]).toContain("you asked (narrow)");
+
+    // Under `human` approval the lesson waits for a person; the reflection is recorded with it.
+    const lessonId = rounds[2]?.lessonId ?? "";
+    expect(await getLesson(t.ctx.db, lessonId)).toMatchObject({
+      status: "proposed",
+      cue: CUE,
+      observations: 1,
+    });
+    expect(result).toMatchObject({ outcome: "recorded", lessonId });
+    expect(await getReflection(t.ctx.db, source, 1)).toMatchObject({
+      outcome: "recorded",
+      lessonId,
+      reflectionConversationId: reflectionId,
+    });
+    expect((await listLessonEvents(t.ctx.db, lessonId)).map((e) => [e.type, e.actor])).toEqual([
+      ["created", `reflection:${reflectionId}`],
+    ]);
+  });
+
+  it("corroborates a known lesson (the reflector still reads recorded), and a refinement waits for a person", async () => {
+    const reflector = { calls: [proposing(CUE, LESSON)], shown: [] as string[] };
+    const curator: Curator = { replies: [], shown: [] };
+    const h = await harness({ reflect: true, runtime: scripted(reflector, curator), echo: false });
+    const t = await h.tenant("acme");
+    const { lesson: known } = await upsertLesson(t.ctx.db, {
+      kind: "procedure",
+      component: "system",
+      cue: CUE,
+      lesson: LESSON,
+      scope: "global",
+      status: "live",
+      evidence: { conversationId: (await h.conversation(t, [])).id, seq: 1, kind: "adopted" },
+      actor: "system",
+    });
+
+    curator.replies.push(accept("corroborate", CUE, LESSON, known.id));
+    const first = await reflectWith(h, t);
+    expect(first.answers).toEqual(["recorded"]);
+    expect(await getLesson(t.ctx.db, known.id)).toMatchObject({
+      observations: 2,
+      lesson: LESSON,
+      revision: 1,
+    });
+    expect((await listCurationRounds(t.ctx.db, first.reflectionId))[0]).toMatchObject({
+      action: "corroborate",
+      lessonId: known.id,
+    });
+
+    const better = "look up the plan first: a refund is owed only on a monthly plan";
+    curator.replies.push(accept("refine", CUE, better, known.id));
+    reflector.calls = [proposing(CUE, better)];
+    const second = await reflectWith(h, t);
+    expect(second.answers).toEqual(["recorded"]);
+    // The live text stays until a person accepts the pending revision.
+    const waiting = await getLesson(t.ctx.db, known.id);
+    expect(waiting).toMatchObject({
+      lesson: LESSON,
+      revision: 1,
+      pendingRevision: 2,
+      observations: 3,
+    });
+    await acceptRevision(t.ctx.db, known.id, 2, "user:ada");
+    expect(await getLesson(t.ctx.db, known.id)).toMatchObject({
+      lesson: better,
+      revision: 2,
+      pendingRevision: null,
+    });
+  });
+
+  it("declines round six without asking the curator", async () => {
+    const reflector = {
+      calls: Array.from({ length: 6 }, (_, i) => proposing(`${CUE} (take ${i + 1})`, LESSON)),
+      shown: [] as string[],
+    };
+    const curator: Curator = {
+      replies: Array.from({ length: 6 }, () =>
+        JSON.stringify({ decision: "ask", direction: "why", question: "Why?" }),
+      ),
+      shown: [],
+    };
+    const h = await harness({ reflect: true, runtime: scripted(reflector, curator), echo: false });
+    const t = await h.tenant("acme");
+    const { answers, reflectionId, result } = await reflectWith(h, t);
+    expect(curator.shown).toHaveLength(5);
+    expect(answers.at(-1)).toBe("not recorded: no agreement in 5 rounds");
+    const rounds = await listCurationRounds(t.ctx.db, reflectionId);
+    expect(rounds.at(-1)).toMatchObject({ round: 6, decision: "decline" });
+    expect(result).toMatchObject({ outcome: "declined", lessonId: null });
+  });
+
+  it("answers a repeated call from its round: a crash after the lesson write records nothing twice", async () => {
+    const curator: Curator = { replies: [accept("new", CUE, LESSON)], shown: [] };
+    const h = await harness({ runtime: scripted({ calls: [], shown: [] }, curator), echo: false });
+    const t = await h.tenant("acme");
+    const source = await h.conversation(t, []);
+    await h.post(t, source.id, "hello");
+    await h.settled(t, source.id, 2);
+    const reflection = await insertConversation(t.ctx.db, {
+      integrationId: null,
+      kind: "reflection",
+      reflects: { conversationId: source.id, seq: 1 },
+      model: "dev/echo",
+      system: REFLECTOR_PROMPT,
+    });
+    const run: RunContext = {
+      taskId: "task",
+      runId: "run",
+      attempt: 1,
+      maxAttempts: 3,
+      queue: "reflect",
+      signal: new AbortController().signal,
+      step: (_name, fn) => fn(),
+    };
+    const proposal = {
+      ...proposing(CUE, LESSON).input,
+      kind: "procedure",
+      component: "system",
+      scope: "global",
+    } as const;
+    const first = await proposeLesson(h.deps, t.ctx, reflection, run, "call-1", proposal);
+    // The step never stored its answer: the retried attempt runs the tool again with the same call.
+    const again = await proposeLesson(
+      h.deps,
+      t.ctx,
+      reflection,
+      { ...run, attempt: 2 },
+      "call-1",
+      proposal,
+    );
+    expect(first).toEqual({ text: "recorded", isError: false });
+    expect(again).toEqual(first);
+    expect(curator.shown).toHaveLength(1);
+    expect(await listCurationRounds(t.ctx.db, reflection.id)).toHaveLength(1);
+    expect(await listLessons(t.ctx.db)).toHaveLength(1);
+    // And a further proposal is told this reflection already recorded one.
+    expect(await proposeLesson(h.deps, t.ctx, reflection, run, "call-2", proposal)).toEqual({
+      text: "not recorded: this reflection already recorded a lesson",
+      isError: false,
+    });
   });
 
   it("embeds an edited lesson's cue (embed-lesson), and leaves a cue that changed again to its own task", async () => {

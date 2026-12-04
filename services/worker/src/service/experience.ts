@@ -198,7 +198,7 @@ export async function runExperiencePreview(
  * Embed a lesson cue with the tenant's embedding model for lessons: the experience setting, else the search setting (and
  * remember it). A missing model, a refusal or an outage is a reason, never a throw: the lesson stays matched by its words.
  */
-async function embedCue(
+export async function embedCue(
   deps: WorkerDeps,
   ctx: TenantContext,
   cue: string,

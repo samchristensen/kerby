@@ -75,15 +75,15 @@ depend on it and can start at once.
 
 ### R3 The curator
 
-- [ ] `propose_lesson` runs the curator in its tool step: inputs per ADR 0028 (proposal, earlier rounds, source summary,
+- [x] `propose_lesson` runs the curator in its tool step: inputs per ADR 0028 (proposal, earlier rounds, source summary,
   eval diff, lint, nearest lessons with `observations`, the firing measurement over the last 200 in-scope user
   messages); `packages/experience/src/prompts/curator.md`; the reply parsed into `ask` (`why`/`narrow`), `accept`
   (`new`/`corroborate`/`refine`), or `decline`. The reflector gets the question, `recorded`, or `not recorded: <reason>`.
-- [ ] At most five rounds and one recorded lesson per reflection; round six is declined without a curator call.
-- [ ] The accept path writes the lesson (live or proposed per `approval`; a refinement replaces or waits as a pending
+- [x] At most five rounds and one recorded lesson per reflection; round six is declined without a curator call.
+- [x] The accept path writes the lesson (live or proposed per `approval`; a refinement replaces or waits as a pending
   revision), evidence, events, the round and the `reflections` row in one transaction.
-- [ ] Usage recorded per reflector and curator run (dedupe keys include the attempt, so a retry's real spend counts).
-- [ ] Tests (faux reflector and curator): an over-specific proposal gets a `narrow` question, a platitude a `why`, and the
+- [x] Usage recorded per reflector and curator run (dedupe keys include the attempt, so a retry's real spend counts).
+- [x] Tests (faux reflector and curator): an over-specific proposal gets a `narrow` question, a platitude a `why`, and the
   revision is accepted; an identical lesson corroborates (the reflector still sees `recorded`); a refinement under
   `human` leaves the live text until accepted; a crash after the lesson write and before the step checkpoint records
   nothing twice; round six is declined.
@@ -151,3 +151,14 @@ retiring probe replay and ablation (they stay until evals have measured enough t
   Until R3, `propose_lesson` checks its input and answers `not recorded: the curator is not connected yet`. A post to an
   eval or reflection conversation is a 409 `not_a_chat`. Observed on the Compose stack: a failed tool call sampled as
   `signal`, its reflection readable at `/v1/conversations/:id`, a post to it refused.
+- 2026-12-04 R3 done. The curator runs in `propose_lesson`'s tool step (`service/curator.ts`, `prompts/curator.md`):
+  the cue is embedded, linted (with the nearest live lesson for `already_known`), set against the five nearest live or
+  proposed lessons in the source's scopes (`findNearestLessons`) and measured for firing (`measureCueFiring` in
+  `packages/search`, over the chat index); a call that already has a round is answered from it, so a retry after the
+  write records nothing twice. An accept writes the lesson (`upsertLessonInTx`, `corroborateLessonInTx`,
+  `refineLessonInTx`), the round, the `reflections` row and, for a cue with no vector, `embed-lesson`, in one
+  transaction; the actor is `reflection:<reflection conversation>`; a proposal's `prompt`/`user` scope falls back to the
+  narrowest the source has. `reflect-turn` takes its outcome from the rounds (an accepted lesson, else `declined` once
+  any round ran, else the turn) and a retry finishes the reflector's turn before answering from the record. Divergences
+  in ADR 0028's amendment. Proven by the worker tests (faux reflector and curator) and the search test; on the Compose
+  stack the fake reflector proposes nothing, so the curator's path waits for R6's real keys.

@@ -8,3 +8,6 @@ const read = (name: string): string =>
 
 /** @public The reflector's system prompt: reflect on one finished turn, then propose a lesson, a tool, or nothing. */
 export const REFLECTOR_PROMPT = read("reflector.md");
+
+/** @public The curator's system prompt: weigh one proposed lesson against the facts and ask, accept or decline. */
+export const CURATOR_PROMPT = read("curator.md");

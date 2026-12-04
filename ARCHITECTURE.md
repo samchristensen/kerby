@@ -338,7 +338,11 @@ flowchart LR
   turn; the reflector's model and reasoning from `experience_settings`), writes the source turn as its first message
   (transcript, tool errors, guardrail blocks, outcome, and an eval case's checks) and runs it inline through `runTurn`,
   which offers only `kerby__propose_lesson` and `kerby__propose_tool`, injects no lessons and queues no follow-up. The
-  api refuses a message posted to an eval or reflection conversation (409 `not_a_chat`).
+  api refuses a message posted to an eval or reflection conversation (409 `not_a_chat`). `propose_lesson` runs the
+  curator in its tool step (`services/worker/src/service/curator.ts`): the facts (lint, the nearest lessons, how often
+  the cue would have fired over the newest 200 indexed user messages in scope) and the curator's JSON decision are a
+  `curation_rounds` row, at most five per reflection; an accept writes the lesson, the round and the `reflections` row
+  in one transaction.
 
 Source of truth for a conversation is the tenant's index plus S3, never Absurd checkpoints: Absurd's retention
 cleanup may delete those. Checkpoint values stay small JSON (references, not bodies).

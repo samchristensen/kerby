@@ -5,7 +5,14 @@ import { join } from "node:path";
 export const searchMigrationsDir = join(import.meta.dirname, "..", "migrations", "tenant");
 
 export { chunkText, indexableText } from "./chunk.ts";
-export { readHits, type SearchHitRecord, type SearchHitRef, searchChunks } from "./query.ts";
+export {
+  type CueFiring,
+  measureCueFiring,
+  readHits,
+  type SearchHitRecord,
+  type SearchHitRef,
+  searchChunks,
+} from "./query.ts";
 export {
   chunksToEmbed,
   conversationIdsAfter,

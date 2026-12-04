@@ -199,3 +199,23 @@ The owner decided (2026-12-04):
   - reflecting across several turns at once;
   - merging two existing lessons into one;
   - automatic retirement of lessons with no measured effect.
+
+## Amendment: what building the curator settled (2026-12-04)
+
+- **A curator that fails is not a round.** A curator run that errors, or a reply that is not one of the three JSON
+  shapes, answers the reflector with an error (`not recorded: the curator could not answer ...`) and records no round,
+  since nothing was decided; the reflector's transcript shows it and the log names the reflection. Only decisions are
+  rounds.
+- **An accept the library refuses is still a round.** When the curator accepts and the write fails (the library is
+  full, the cue's slot is taken, the named lesson is gone or retired), the round is `accept` with no `lesson_id` and the
+  reason at the end of its rationale; the reflector reads `not recorded: <reason>`, and the reflection can propose again.
+- **Firing is measured over the chat search index.** Only `search_chunks` holds message text and vectors in Postgres,
+  so the window is the newest 200 indexed user messages of chats in the proposal's scope (eval and reflection
+  conversations are never indexed). A message fires when any of its chunks does, by cosine at or above `min_similarity`
+  where the chunk has the cue's model, else by any shared word. Before a chat is indexed, its message is not counted.
+- **Usage.** Each curator answer is billed under `curator:<reflection>:<call>:<attempt>:<n>`, so a retried attempt's real
+  spend counts. The reflector's turn is billed as any turn is, per persisted answer (`<conversation>:<seq>`): an answer is
+  persisted once, and one that never was is not billed on any path.
+- **The fake model runs reflection.** A development stack samples, opens the reflection conversation and runs the
+  reflector, which echoes and proposes nothing (`nothing_proposed`). That proves the loop's plumbing on the stack;
+  proposing and curating still need a real model.

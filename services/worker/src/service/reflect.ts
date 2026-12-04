@@ -17,6 +17,7 @@ import { findEvalResultByConversation } from "@kerby/evals";
 import { announceEvents } from "@kerby/events";
 import {
   getReflection,
+  listCurationRounds,
   REFLECTOR_PROMPT,
   readExperienceSettings,
   recordReflection,
@@ -88,12 +89,21 @@ function renderTurn(turn: Turn): string {
   return cutTranscript(lines.join("\n\n"));
 }
 
-/** How the reflection ended, from what its turn recorded (the curator's rounds, in R3). */
+/**
+ * How the reflection ended, from what it recorded: a lesson the curator accepted and the library took, else the last
+ * round's decline, else a failed reflector turn, else nothing proposed.
+ */
 async function outcomeOf(
   ctx: TenantContext,
   reflectionId: string,
 ): Promise<Pick<TaskResults["reflect-turn"], "outcome" | "lessonId"> & { error: string | null }> {
+  const rounds = await listCurationRounds(ctx.db, reflectionId);
+  const recorded = rounds.find((round) => round.decision === "accept" && round.lessonId !== null);
+  if (recorded) return { outcome: "recorded", lessonId: recorded.lessonId, error: null };
   const ended = await readTurnEnd(ctx.db, reflectionId, 1);
+  if (rounds.length > 0 && ended?.type !== "failed") {
+    return { outcome: "declined", lessonId: null, error: null };
+  }
   if (ended?.type === "failed") {
     const conversation = await findConversation(ctx.db, reflectionId, "tenant");
     return {
@@ -160,8 +170,14 @@ export async function runReflectTurn(
 ): Promise<TaskResults["reflect-turn"]> {
   const started = performance.now();
   const { conversationId, seq } = params;
+  // Answered from its record once the reflector's turn is over; an accept records the reflection before that, and a
+  // retry still finishes the turn.
   const already = await getReflection(ctx.db, conversationId, seq);
-  if (already) {
+  if (
+    already &&
+    (already.reflectionConversationId === null ||
+      (await readTurnEnd(ctx.db, already.reflectionConversationId, 1)) !== null)
+  ) {
     return {
       outcome: already.outcome,
       lessonId: already.lessonId,

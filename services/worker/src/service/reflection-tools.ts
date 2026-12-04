@@ -8,6 +8,7 @@ import type { RunContext } from "@kerby/durable";
 import { LESSON_COMPONENTS, LESSON_KINDS, recordToolProposal } from "@kerby/experience";
 import { z } from "zod";
 import type { WorkerDeps } from "../types/index.ts";
+import { proposeLesson } from "./curator.ts";
 import { errorResult, type TurnTools } from "./tools.ts";
 
 const PROPOSE_LESSON = "kerby__propose_lesson";
@@ -105,10 +106,10 @@ const isResult = (value: unknown): value is ToolResult =>
 
 /** The tools of a reflection's turn. Both are safe to run again: each is keyed by its call. */
 export function reflectionTools(
-  _deps: WorkerDeps,
+  deps: WorkerDeps,
   ctx: TenantContext,
   conversation: Pick<ConversationRecord, "id" | "reflects">,
-  _run: RunContext,
+  run: RunContext,
 ): TurnTools {
   return {
     specs: SPECS,
@@ -130,7 +131,8 @@ export function reflectionTools(
       if (call.name === PROPOSE_LESSON) {
         const proposal = parse(LessonProposalSchema, call);
         if (isResult(proposal)) return proposal;
-        return errorResult("not recorded: the curator is not connected yet");
+        const answer = await proposeLesson(deps, ctx, conversation, run, call.id, proposal);
+        return answer.isError ? errorResult(answer.text) : text(answer.text);
       }
       return errorResult(`unknown tool "${call.name}"`);
     },
