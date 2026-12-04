@@ -433,6 +433,73 @@ describe("matchLessons", () => {
     ).toBeUndefined();
   });
 
+  it("matches a full sentence by any of its words, under the floor finds nothing unrelated, and finds unembedded lessons by word", async () => {
+    await using tenant = await createTestTenant();
+    const conv = await conversation(tenant);
+    const model = "fake/small";
+    const refund = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        status: "live",
+        cue: "A customer asks for a refund after thirty days",
+        lesson: "Explain the thirty day policy before offering store credit.",
+      }),
+    );
+    const unrelated = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        status: "live",
+        component: "system",
+        cue: "Formatting a weekly shipping report as a table",
+        lesson: "Use one row per warehouse in the shipping report.",
+        embedding: { model, vector: [0, 1, 0] },
+      }),
+    );
+    const near = await upsertLesson(
+      tenant.db,
+      sampleInput(conv, {
+        status: "live",
+        component: "memory",
+        cue: "Billing disputes over a charged card",
+        lesson: "Look up the charge before answering a billing dispute.",
+        embedding: { model, vector: [0.9, 0.1, 0] },
+      }),
+    );
+    const sentence = "Hi there, I bought a jacket two months ago and I would like a refund please.";
+
+    // Words alone: the sentence shares "refund" with one cue and nothing with the other.
+    const byWords = await matchLessons(tenant.db, {
+      scopes: ["global"],
+      query: sentence,
+      limit: 10,
+    });
+    expect(byWords.map((l) => l.id)).toEqual([refund.lesson.id]);
+
+    // With an embedding and the floor: the unrelated lesson (similarity 0) stays out, the near one comes first, and
+    // the lesson no model embedded is still found by its words.
+    const both = await matchLessons(tenant.db, {
+      scopes: ["global"],
+      query: sentence,
+      embedding: { model, vector: [1, 0, 0] },
+      minSimilarity: 0.35,
+      limit: 10,
+    });
+    expect(both.map((l) => l.id)).toEqual([near.lesson.id, refund.lesson.id]);
+    expect(both.map((l) => l.id)).not.toContain(unrelated.lesson.id);
+    expect(both[1]?.similarity).toBeNull();
+
+    // A sentence with no shared word and a vector under the floor matches nothing at all.
+    expect(
+      await matchLessons(tenant.db, {
+        scopes: ["global"],
+        query: "What is the weather in Oslo?",
+        embedding: { model, vector: [0, 0, 1] },
+        minSimilarity: 0.35,
+        limit: 10,
+      }),
+    ).toEqual([]);
+  });
+
   it("respects the character budget by dropping whole lines and never truncating", async () => {
     await using tenant = await createTestTenant();
     const conv = await conversation(tenant);
@@ -681,8 +748,15 @@ describe("reflections, settings, and migrations", () => {
       mode: "shadow",
       curatorModel: null,
       embeddingModel: null,
+      minSimilarity: 0.35,
       updatedAt: null,
     });
+    await expect(updateExperienceSettings(tenant.db, { minSimilarity: 1.5 })).rejects.toThrow(
+      LessonValidationError,
+    );
+    expect((await updateExperienceSettings(tenant.db, { minSimilarity: 0.5 })).minSimilarity).toBe(
+      0.5,
+    );
 
     const updated = await updateExperienceSettings(tenant.db, {
       enabled: true,
@@ -745,6 +819,7 @@ describe("reflections, settings, and migrations", () => {
       expect(await migrate(db, tenantMigrationDirs)).toEqual([
         "experience/0001_experience.sql",
         "experience/0002_effect.sql",
+        "experience/0003_min_similarity.sql",
       ]);
       expect((await readExperienceSettings(db)).enabled).toBe(false);
     } finally {

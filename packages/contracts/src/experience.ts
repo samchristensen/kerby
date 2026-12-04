@@ -209,15 +209,21 @@ export const ExperienceSettingsSchema = z.object({
   curatorModel: z.string().nullable(),
   /** The model lesson cues are embedded with; null: keyword-only matching. */
   embeddingModel: z.string().nullable(),
+  /** The cosine similarity below which a semantic match is not offered (ADR 0028). */
+  minSimilarity: z.number(),
   updatedAt: Timestamp.nullable(),
 });
 export type ExperienceSettings = z.infer<typeof ExperienceSettingsSchema>;
 
-/** `PUT /v1/experience/settings`: a person turns injection on or off and chooses shadow or inject. */
+/**
+ * `PUT /v1/experience/settings`: a person turns injection on or off, chooses shadow or inject, and sets the similarity
+ * floor.
+ */
 export const UpdateExperienceSettingsRequestSchema = z
   .strictObject({
     enabled: z.boolean(),
     mode: ExperienceModeSchema,
+    minSimilarity: z.number().min(-1).max(1),
   })
   .partial()
   .refine((patch) => Object.keys(patch).length > 0, "name at least one field to change");

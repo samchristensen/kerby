@@ -120,6 +120,8 @@ export type ExperienceSettingsRecord = {
   mode: ExperienceMode;
   curatorModel: string | null;
   embeddingModel: string | null;
+  /** The cosine similarity below which a semantic match is not offered (ADR 0028). */
+  minSimilarity: number;
   updatedAt: Date | null;
 };
 

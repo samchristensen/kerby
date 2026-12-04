@@ -710,12 +710,13 @@ export async function putExperienceSettings(
   const updated = await updateExperienceSettings(ctx.db, {
     ...(patch.enabled === undefined ? {} : { enabled: patch.enabled }),
     ...(patch.mode === undefined ? {} : { mode: patch.mode }),
+    ...(patch.minSimilarity === undefined ? {} : { minSimilarity: patch.minSimilarity }),
   });
   await audit(deps.control, {
     tenantId: principal.tenantId,
     actor: principal.actor,
     action: "experience.settings.put",
-    detail: { enabled: updated.enabled, mode: updated.mode },
+    detail: { enabled: updated.enabled, mode: updated.mode, minSimilarity: updated.minSimilarity },
   });
   return settingsView(updated);
 }
@@ -789,6 +790,7 @@ function settingsView(
     mode: settings.mode,
     curatorModel: settings.curatorModel,
     embeddingModel: settings.embeddingModel,
+    minSimilarity: settings.minSimilarity,
     updatedAt: settings.updatedAt?.toISOString() ?? null,
   };
 }

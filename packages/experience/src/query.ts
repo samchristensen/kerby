@@ -1,6 +1,7 @@
-// Retrieval for the experience library (ADR 0026): live, non-superseded, in-scope lessons only, ranked by cosine
-// similarity over `cue` (or keyword/confidence fallback when no embedding is supplied), bounded by `limit` and a hard
-// character budget that drops whole lines and never truncates.
+// Retrieval for the experience library (ADR 0026, 0028): live, non-superseded, in-scope lessons only, ranked by cosine
+// similarity over `cue` above a floor, with lessons the model has not embedded (or every lesson, without an embedding)
+// matched by any of the turn's words; bounded by `limit` and a hard character budget that drops whole lines and never
+// truncates.
 import { isUuid, type TenantQueryable } from "@kerby/db";
 import { LessonValidationError } from "./errors.ts";
 import { LESSON_COLUMNS, lessonFromRow } from "./repo.ts";
@@ -29,9 +30,12 @@ export type MatchLessonsQuery = {
   components?: readonly LessonComponent[];
   /** Query embedding over `cue`; ranks live lessons embedded by `model` by cosine similarity. */
   embedding?: { model: string; vector: readonly number[] };
-  /** Optional keyword query over `cue` when no embedding is supplied. */
+  /**
+   * The turn's text: lessons share any of its words with their cue (OR, ranked by `ts_rank_cd`). With `embedding`, it
+   * matches only the lessons the model has not embedded.
+   */
   query?: string;
-  /** Minimum cosine similarity in `[-1, 1]` when `embedding` is provided. */
+  /** Minimum cosine similarity in `[-1, 1]` for a semantic match (`experience_settings.min_similarity`). */
   minSimilarity?: number;
   /** Maximum number of lessons to return (integer >= 1). */
   limit: number;
@@ -113,41 +117,53 @@ export async function matchLessons(
     where += ` and component = any($${params.length}::text[])`;
   }
 
-  let selectSimilarity = "null::float8 as similarity";
-  let orderBy = "confidence desc, uses desc, created_at desc, id asc";
+  // Keyword matching is an OR over the message's terms (a full sentence shares a word or two with a cue, never all of
+  // them), ranked by `ts_rank_cd`. An empty query matches nothing.
+  const text = query.query?.trim() ?? "";
+  let keyword: string | undefined;
+  if (text !== "") {
+    params.push(text);
+    keyword = `nullif(replace(plainto_tsquery('english', $${params.length})::text, ' & ', ' | '), '')::tsquery`;
+  }
 
+  let similarity = "null::float8";
+  let match = keyword === undefined ? "false" : `cue_tsv @@ ${keyword}`;
   if (query.embedding) {
     const model = query.embedding.model.trim();
     if (model.length === 0) {
       throw new LessonValidationError("embedding model must be non-empty");
     }
-    const literal = vectorLiteral(query.embedding.vector);
-    params.push(literal, model, query.embedding.vector.length);
-    const vecParam = params.length - 2;
-    const modelParam = params.length - 1;
-    const dimsParam = params.length;
-    where += ` and embedding is not null and embedding_model = $${modelParam} and vector_dims(embedding) = $${dimsParam}`;
-    selectSimilarity = `(1.0 - (embedding <=> $${vecParam}::halfvec))::float8 as similarity`;
+    params.push(vectorLiteral(query.embedding.vector), model, query.embedding.vector.length);
+    const vec = `$${params.length - 2}::halfvec`;
+    const comparable = `(embedding is not null and embedding_model = $${params.length - 1} and vector_dims(embedding) = $${params.length})`;
+    similarity = `case when ${comparable} then (1.0 - (embedding <=> ${vec}))::float8 end`;
+    let semantic = comparable;
     if (query.minSimilarity !== undefined) {
       params.push(query.minSimilarity);
-      where += ` and (1.0 - (embedding <=> $${vecParam}::halfvec)) >= $${params.length}`;
+      semantic += ` and (1.0 - (embedding <=> ${vec})) >= $${params.length}`;
     }
-    orderBy = `embedding <=> $${vecParam}::halfvec asc, confidence desc, uses desc, id asc`;
-  } else if (query.query !== undefined && query.query.trim().length > 0) {
-    params.push(query.query.trim());
-    const qParam = params.length;
-    where += ` and cue_tsv @@ websearch_to_tsquery('english', $${qParam})`;
-    orderBy = `ts_rank_cd(cue_tsv, websearch_to_tsquery('english', $${qParam})) desc, confidence desc, uses desc, id asc`;
+    // A lesson this model has not embedded is still found by its words, in the same query.
+    match =
+      keyword === undefined
+        ? `(${semantic})`
+        : `((${semantic}) or (not ${comparable} and cue_tsv @@ ${keyword}))`;
+  } else if (keyword === undefined) {
+    // Neither an embedding nor words: every live lesson in scope, best supported first.
+    match = "true";
   }
+  where += ` and ${match}`;
+  const rank = keyword === undefined ? "0" : `ts_rank_cd(cue_tsv, ${keyword})`;
 
   params.push(MAX_LESSONS);
   const limitParam = params.length;
 
   const { rows } = await db.query<MatchedRow>(
-    `select ${LESSON_COLUMNS}, ${selectSimilarity}
-       from lessons
-      where ${where}
-      order by ${orderBy}
+    `select * from (
+       select ${LESSON_COLUMNS}, ${similarity} as similarity, ${rank} as keyword_rank
+         from lessons
+        where ${where}
+     ) matched
+      order by similarity desc nulls last, keyword_rank desc, confidence desc, uses desc, id asc
       limit $${limitParam}`,
     params,
   );

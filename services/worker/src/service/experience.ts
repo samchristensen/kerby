@@ -48,8 +48,9 @@ export function userText(message: AgentMessage): string {
 }
 
 /**
- * Embed `text` with the tenant's lesson model and retrieve the live, in-scope lessons it matches. With no model or a
- * provider that refuses, the match is keyword-only over the cue; a lesson that is proposed or retired never appears
+ * Embed `text` with the tenant's lesson model and retrieve the live, in-scope lessons it matches above the tenant's
+ * similarity floor, plus those the model has not embedded that share a word with it. With no model or a provider that
+ * refuses, the match is keyword-only over the cue; a lesson that is proposed or retired never appears
  * (`matchLessons` filters). `usageKey` bills an embedding once.
  */
 async function buildExperienceBlock(
@@ -98,7 +99,9 @@ async function buildExperienceBlock(
   });
   const lessons = await matchLessons(ctx.db, {
     scopes,
-    ...(embedding === undefined ? { query } : { embedding }),
+    // The words always go along: they find the lessons the model has not embedded, and every lesson without a model.
+    query,
+    ...(embedding === undefined ? {} : { embedding, minSimilarity: settings.minSimilarity }),
     // The character budget is the real bound; this keeps a huge library from formatting every row.
     limit: MAX_LESSONS,
     maxChars: EXPERIENCE_BUDGET_CHARS,

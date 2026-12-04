@@ -169,6 +169,7 @@ export type UpdateExperienceSettingsInput = {
   mode?: ExperienceMode;
   curatorModel?: string | null;
   embeddingModel?: string | null;
+  minSimilarity?: number;
 };
 
 type LessonRow = {
@@ -217,6 +218,7 @@ type SettingsRow = {
   mode: ExperienceMode;
   curator_model: string | null;
   embedding_model: string | null;
+  min_similarity: number;
   updated_at: Date | null;
 };
 
@@ -225,7 +227,8 @@ export const LESSON_COLUMNS = `id, kind, component, cue, lesson, scope, status, 
 
 const EVIDENCE_COLUMNS = "id, lesson_id, conversation_id, seq, kind, edit, created_at";
 const REFLECTION_COLUMNS = "id, conversation_id, seq, outcome, lesson_id, created_at";
-const SETTINGS_COLUMNS = "enabled, mode, curator_model, embedding_model, updated_at";
+const SETTINGS_COLUMNS =
+  "enabled, mode, curator_model, embedding_model, min_similarity, updated_at";
 
 export function lessonFromRow(row: LessonRow): LessonRecord {
   return {
@@ -280,6 +283,7 @@ function settingsFromRow(row: SettingsRow): ExperienceSettingsRecord {
     mode: row.mode,
     curatorModel: row.curator_model,
     embeddingModel: row.embedding_model,
+    minSimilarity: row.min_similarity,
     updatedAt: row.updated_at,
   };
 }
@@ -1196,7 +1200,18 @@ export async function updateExperienceSettings(
   const hasMode = patch.mode !== undefined;
   const hasCurator = patch.curatorModel !== undefined;
   const hasEmbedding = patch.embeddingModel !== undefined;
-  if (!hasEnabled && !hasMode && !hasCurator && !hasEmbedding) {
+  const hasFloor = patch.minSimilarity !== undefined;
+  if (
+    hasFloor &&
+    (!Number.isFinite(patch.minSimilarity) ||
+      (patch.minSimilarity ?? 0) < -1 ||
+      (patch.minSimilarity ?? 0) > 1)
+  ) {
+    throw new LessonValidationError(
+      `minSimilarity must be between -1 and 1, not ${String(patch.minSimilarity)}`,
+    );
+  }
+  if (!hasEnabled && !hasMode && !hasCurator && !hasEmbedding && !hasFloor) {
     return readExperienceSettings(db);
   }
   const { rows } = await db.query<SettingsRow>(
@@ -1205,6 +1220,7 @@ export async function updateExperienceSettings(
             mode = case when $3 then $4 else mode end,
             curator_model = case when $5 then $6 else curator_model end,
             embedding_model = case when $7 then $8 else embedding_model end,
+            min_similarity = case when $9 then $10 else min_similarity end,
             updated_at = now()
      returning ${SETTINGS_COLUMNS}`,
     [
@@ -1216,6 +1232,8 @@ export async function updateExperienceSettings(
       patch.curatorModel ?? null,
       hasEmbedding,
       patch.embeddingModel ?? null,
+      hasFloor,
+      patch.minSimilarity ?? 0,
     ],
   );
   return onlySettings(rows);

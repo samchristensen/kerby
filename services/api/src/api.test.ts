@@ -2337,6 +2337,7 @@ describe("experience settings and preview over http", () => {
       mode: "shadow",
       curatorModel: null,
       embeddingModel: null,
+      minSimilarity: 0.35,
       updatedAt: null,
     });
 
@@ -2360,8 +2361,16 @@ describe("experience settings and preview over http", () => {
       [t.id],
     );
     expect(audit.rows).toEqual([
-      { action: "experience.settings.put", detail: { enabled: true, mode: "inject" } },
+      {
+        action: "experience.settings.put",
+        detail: { enabled: true, mode: "inject", minSimilarity: 0.35 },
+      },
     ]);
+    const floor = await h.call(t.secret, "PUT", "/v1/experience/settings", { minSimilarity: 0.5 });
+    expect(await floor.json()).toMatchObject({ minSimilarity: 0.5 });
+    expect(
+      (await h.call(t.secret, "PUT", "/v1/experience/settings", { minSimilarity: 2 })).status,
+    ).toBe(400);
 
     expect((await h.call(t.secret, "PUT", "/v1/experience/settings", {})).status).toBe(400);
     expect(

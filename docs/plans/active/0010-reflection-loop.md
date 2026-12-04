@@ -22,7 +22,7 @@ depend on it and can start at once.
 
 - [x] Tool results: the S3 key includes the task id (`conversations/<id>/tool-results/<sha256(taskId:callId)>.json`), so
   a provider that reuses a call id across turns cannot overwrite an earlier turn's checkpointed object; regression test.
-- [ ] Retrieval: a similarity floor (`experience_settings.min_similarity`); keyword matching as an OR over the message's
+- [x] Retrieval: a similarity floor (`experience_settings.min_similarity`); keyword matching as an OR over the message's
   terms ranked by `ts_rank_cd`; unembedded lessons matched by keyword in the same query; tests with a full-sentence
   message and an unrelated lesson that must not appear.
 - [ ] Embed a lesson whenever its cue changes (accept, edit), through a worker task as preview does; the accept-time
@@ -126,3 +126,4 @@ retiring probe replay and ablation (they stay until evals have measured enough t
   dev), three agents with their own model and reasoning, the five-whys curator that may corroborate or refine in
   private, sampling per class with reflection on by default, effect measured by evals, real keys in dev.
 - 2026-12-04 R0: tool-result keys hash `<taskId>:<callId>`; regression test reuses `call-1` across two turns (red before).
+- 2026-12-04 R0: `experience_settings.min_similarity` (0.35, `experience/0003`), settable by `PUT /v1/experience/settings`; keyword match is an OR of `plainto_tsquery` terms; with an embedding, lessons the model has not embedded match by word in the same query, ranked after semantic ones. The floor's measurement on a real model waits for a key (plan 0002 Blocked).

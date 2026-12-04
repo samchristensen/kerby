@@ -94,3 +94,7 @@ Tick M2 to M6 in plan 0001, move nothing, and stop. M7 onward needs product deci
 ## Blocked
 
 (none: every task T0 to T13 is done. Left open on purpose, outside the runbook: M2 `secrets` and `egress`, M0 CI, M3 `make test` against the real stack with queryable logs.)
+
+- 2026-12-04 Plan 0010 R0, the similarity floor's measurement: no embedding key in this environment, so 0.35 (ADR 0028's
+  starting point) ships unmeasured. To finish: embed a handful of related and unrelated messages against a few cues with
+  the tenant's search model, pick the floor between the two groups, and set the migration's default.
