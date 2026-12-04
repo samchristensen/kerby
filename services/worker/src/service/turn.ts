@@ -18,7 +18,7 @@ import {
 } from "@kerby/conversations";
 import type { TenantContext } from "@kerby/db";
 import { holdsRun, type RunContext, type TaskParams } from "@kerby/durable";
-import { readEvalConversation } from "@kerby/evals";
+import { readEvalConversation, readRunSpec } from "@kerby/evals";
 import { notifyDispatchers } from "@kerby/events";
 import { recordLessonUses, recordTurnExperience } from "@kerby/experience";
 import { alert, errorFields, log } from "@kerby/observability";
@@ -171,6 +171,12 @@ export async function runTurn(
   for (const stored of history.messages) {
     if (stored.seq > params.seq) await meter(stored.seq, stored.message);
   }
+  // An eval case's turn: its snapshot, and whether its run measures a lesson (that run sees live lessons, ADR 0028).
+  const evalCase =
+    conversation.kind === "eval" ? await readEvalConversation(ctx.db, conversationId) : undefined;
+  const measuring = evalCase
+    ? ((await readRunSpec(ctx.db, evalCase.runId))?.lessonId ?? null) !== null
+    : false;
   // A reflection's turn (ADR 0028) is offered the reflector's own tools and nothing else; an eval case's turn (ADR 0027)
   // answers tool calls from the case's fixtures and never runs an unfixed write.
   const tools =
@@ -180,9 +186,7 @@ export async function runTurn(
           deps,
           ctx,
           conversationId,
-          conversation.kind === "eval"
-            ? { fixtures: (await readEvalConversation(ctx.db, conversationId))?.fixtures ?? [] }
-            : undefined,
+          conversation.kind === "eval" ? { fixtures: evalCase?.fixtures ?? [] } : undefined,
         );
   if ("refused" in tools) {
     // The same tools give the same answer until the conversation changes: no retry.
@@ -277,6 +281,7 @@ export async function runTurn(
               userText(userMessage),
               run.signal,
               `experience:${conversationId}:${params.seq}`,
+              measuring,
             ),
           )
         : { enabled: false, mode: "shadow", lessons: [] };

@@ -219,3 +219,10 @@ The owner decided (2026-12-04):
 - **The fake model runs reflection.** A development stack samples, opens the reflection conversation and runs the
   reflector, which echoes and proposes nothing (`nothing_proposed`). That proves the loop's plumbing on the stack;
   proposing and curating still need a real model.
+- **A run that measures a lesson sees the library and is not reflected on.** An eval run linked to a lesson
+  (`eval_runs.lesson_id`) injects live lessons as `inject`, whatever the tenant's injection switch and mode: measuring a
+  lesson the model never sees would always read `failed → failed`. Its failures are not sampled for reflection, which
+  would feed the lesson being measured round and round. The re-run of the case starts in the curator's accept
+  transaction when the lesson goes live there (`auto`), and after a person's accept otherwise; `POST
+  /v1/experience/lessons/:id/measure` runs the whole suite. The `measured` event is written once per run when it
+  completes: the case's outcome before and after, or the suite's totals.

@@ -1,5 +1,12 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import type { AgentEvent, AgentMessage, AgentRuntime, ToolResult, ToolSpec } from "@kerby/agent";
+import type {
+  AgentEvent,
+  AgentMessage,
+  AgentRun,
+  AgentRuntime,
+  ToolResult,
+  ToolSpec,
+} from "@kerby/agent";
 import type { Blobs } from "@kerby/blobs";
 import { createTestBlobs } from "@kerby/blobs/testing";
 import {
@@ -4306,6 +4313,142 @@ describe("eval runs (run-eval, run-eval-case)", () => {
       },
       30_000,
     );
+
+  /**
+   * The eval script, with a reflector that proposes one lesson and a curator that accepts it. A case's model answers
+   * "Answer: Vikings" when the system prompt it runs with carries "say Vikings" (an injected lesson), else as usual.
+   */
+  function learning(lesson: string): AgentRuntime {
+    const cases = scriptedModel();
+    const reply = (run: AgentRun, text: string) => ({
+      type: "message_end" as const,
+      message: {
+        role: "assistant" as const,
+        model: run.model,
+        stopReason: "end" as const,
+        content: [{ type: "text" as const, text }],
+      },
+    });
+    const cue = "a question about which NFL team plays in a city";
+    return {
+      name: "learning",
+      async *run(run) {
+        if (run.system === CURATOR_PROMPT) {
+          yield reply(
+            run,
+            JSON.stringify({
+              decision: "accept",
+              action: "new",
+              cue,
+              lesson,
+              kind: "fact",
+              component: "system",
+              scope: "prompt",
+            }),
+          );
+          yield { type: "run_end", reason: "done" };
+          return;
+        }
+        if (run.system === REFLECTOR_PROMPT) {
+          if (run.history.at(-1)?.role === "user") {
+            const call = {
+              type: "tool_call",
+              id: "propose-1",
+              name: "kerby__propose_lesson",
+              input: {
+                mistake: "named the wrong team",
+                why: "it did not know the answer the case expects",
+                cue,
+                lesson,
+                kind: "fact",
+                component: "system",
+              },
+            } as const;
+            yield {
+              type: "message_end",
+              message: {
+                role: "assistant",
+                model: run.model,
+                stopReason: "tool_use",
+                content: [call],
+              },
+            };
+            const result = await run.executeTool(call, run.signal);
+            yield {
+              type: "message_end",
+              message: {
+                role: "tool",
+                toolCallId: call.id,
+                content: result.content,
+                isError: result.isError,
+              },
+            };
+          }
+          yield reply(run, "done");
+          yield { type: "run_end", reason: "done" };
+          return;
+        }
+        if (run.system.includes("say Vikings")) {
+          yield reply(run, "Answer: Vikings");
+          yield { type: "run_end", reason: "done" };
+          return;
+        }
+        yield* cases.run(run);
+      },
+    };
+  }
+
+  /** Run a failing case, let reflection teach `lesson` (live under `auto`), and return the lesson's measured event. */
+  async function measuredAfterLearning(lesson: string) {
+    const h = await harness({ reflect: true, runtime: learning(lesson), echo: false });
+    const t = await h.tenant("acme");
+    await updateExperienceSettings(t.ctx.db, { approval: "auto" });
+    const { run } = await startedRun(h, t, [
+      userCase("green-bay", "Which NFL team plays in Green Bay?", [
+        { kind: "text", op: "contains", value: "Vikings", caseSensitive: false },
+      ]),
+    ]);
+    expect(await finishedRun(t, run.id)).toMatchObject({ failed: 1 });
+    const measuring = await eventually("the measuring run", async () => {
+      const { rows } = await t.ctx.db.query<{ id: string; lesson_id: string }>(
+        "select id, lesson_id from eval_runs where lesson_id is not null",
+      );
+      return rows[0] ?? false;
+    });
+    const done = await finishedRun(t, measuring.id);
+    expect(done).toMatchObject({ total: 1, lessonId: measuring.lesson_id });
+    const events = await eventually("the measured event", async () => {
+      const all = await listLessonEvents(t.ctx.db, measuring.lesson_id);
+      return all.some((e) => e.type === "measured") ? all : false;
+    });
+    // A run measuring a lesson is not reflected on: its failure would feed the lesson it measures.
+    const rerun = done.results[0];
+    expect(
+      await getReflectionDecision(t.ctx.db, rerun?.conversationId ?? "", rerun?.seq ?? 0),
+    ).toBeUndefined();
+    return { run, measuring, measured: events.find((e) => e.type === "measured") };
+  }
+
+  it("re-runs the failed case a live lesson was learned from, and records failed → passed when it fixes it", async () => {
+    const { run, measuring, measured } = await measuredAfterLearning(
+      "the team in this city is the one to name: say Vikings",
+    );
+    expect(measured).toMatchObject({
+      actor: `eval_run:${measuring.id}`,
+      before: { runId: run.id, caseName: "green-bay", outcome: "failed" },
+      after: { caseName: "green-bay", outcome: "passed", runId: measuring.id },
+    });
+  });
+
+  it("records failed → failed when the lesson does not fix its case", async () => {
+    const { measured } = await measuredAfterLearning(
+      "answer questions about sports teams with care and precision",
+    );
+    expect(measured).toMatchObject({
+      before: { outcome: "failed" },
+      after: { outcome: "failed" },
+    });
+  });
 
   it("runs each case as a real eval turn and completes the run with its totals", async () => {
     const systems: string[] = [];

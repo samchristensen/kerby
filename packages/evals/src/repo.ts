@@ -70,6 +70,8 @@ type RunRow = {
   created_by: string;
   created_at: Date;
   finished_at: Date | null;
+  lesson_id: string | null;
+  baseline: EvalRun["baseline"];
 };
 
 type ResultRow = {
@@ -88,7 +90,7 @@ const SUITE_COLUMNS = `s.id, s.prompt_name, s.name, s.created_at, s.updated_at,
 const CASE_COLUMNS =
   "id, suite_id, name, input, fixtures, checks, bytes, source_conversation_id, source_seq, created_at, updated_at";
 const RUN_COLUMNS =
-  "id, suite_id, target, status, total, passed, failed, errored, error, created_by, created_at, finished_at";
+  "id, suite_id, target, status, total, passed, failed, errored, error, created_by, created_at, finished_at, lesson_id, baseline";
 const RESULT_COLUMNS =
   "case_id, case_name, conversation_id, seq, outcome, checks, error, created_at";
 
@@ -129,6 +131,8 @@ const runFromRow = (row: RunRow): EvalRun => ({
   createdBy: row.created_by,
   createdAt: row.created_at.toISOString(),
   finishedAt: row.finished_at?.toISOString() ?? null,
+  lessonId: row.lesson_id,
+  baseline: row.baseline,
 });
 
 const resultFromRow = (row: ResultRow): EvalResult => ({
@@ -525,11 +529,18 @@ export async function insertRunInTx(
     createdBy: string;
     /** The tenant's storage quota now: each case's messages are posted against it. */
     storageBytes: number;
+    /** Only these cases of the suite; every case when absent. */
+    caseIds?: readonly string[];
+    /** The lesson the run measures, and for a re-run of its case the outcome before (ADR 0028). */
+    lessonId?: string;
+    baseline?: EvalRun["baseline"];
   },
 ): Promise<EvalRun> {
   const { rows } = await tx.query<RunRow>(
-    `insert into eval_runs (suite_id, target, body, total, created_by, storage_bytes)
-     values ($1, $2::jsonb, $3::jsonb, (select count(*) from eval_cases where suite_id = $1), $4, $5)
+    `insert into eval_runs (suite_id, target, body, total, created_by, storage_bytes, case_ids, lesson_id, baseline)
+     values ($1, $2::jsonb, $3::jsonb,
+             (select count(*) from eval_cases where suite_id = $1 and ($6::uuid[] is null or id = any($6::uuid[]))),
+             $4, $5, $6::uuid[], $7, $8::jsonb)
      returning ${RUN_COLUMNS}`,
     [
       input.suiteId,
@@ -537,6 +548,9 @@ export async function insertRunInTx(
       JSON.stringify(input.body),
       input.createdBy,
       input.storageBytes,
+      input.caseIds ?? null,
+      input.lessonId ?? null,
+      input.baseline ? JSON.stringify(input.baseline) : null,
     ],
   );
   const row = rows[0];
@@ -555,6 +569,8 @@ export async function readRunSpec(
       body: PromptBody;
       status: EvalRun["status"];
       storageBytes: number;
+      /** The lesson the run measures, if it does (ADR 0028). */
+      lessonId: string | null;
     }
   | undefined
 > {
@@ -565,7 +581,11 @@ export async function readRunSpec(
     body: PromptBody;
     status: EvalRun["status"];
     storage_bytes: string;
-  }>("select suite_id, target, body, status, storage_bytes from eval_runs where id = $1", [runId]);
+    lesson_id: string | null;
+  }>(
+    "select suite_id, target, body, status, storage_bytes, lesson_id from eval_runs where id = $1",
+    [runId],
+  );
   const row = rows[0];
   return row
     ? {
@@ -574,6 +594,7 @@ export async function readRunSpec(
         body: row.body,
         status: row.status,
         storageBytes: Number(row.storage_bytes),
+        lessonId: row.lesson_id,
       }
     : undefined;
 }
@@ -665,15 +686,18 @@ export async function startRun(
   runId: string,
 ): Promise<{ id: string; name: string }[]> {
   return db.transaction(async (tx) => {
-    const { rows } = await tx.query<{ suite_id: string; status: EvalRun["status"] }>(
-      "select suite_id, status from eval_runs where id = $1 for update",
-      [runId],
-    );
+    const { rows } = await tx.query<{
+      suite_id: string;
+      status: EvalRun["status"];
+      case_ids: string[] | null;
+    }>("select suite_id, status, case_ids from eval_runs where id = $1 for update", [runId]);
     const run = rows[0];
     if (!run) throw new EvalNotFoundError("run not found");
     const { rows: cases } = await tx.query<{ id: string; name: string }>(
-      "select id, name from eval_cases where suite_id = $1 order by name",
-      [run.suite_id],
+      `select id, name from eval_cases
+        where suite_id = $1 and ($2::uuid[] is null or id = any($2::uuid[]))
+        order by name`,
+      [run.suite_id, run.case_ids],
     );
     if (run.status === "pending") {
       await tx.query(
@@ -843,4 +867,55 @@ export async function findEvalResultByConversation(
     [conversationId],
   );
   return rows[0] ? resultFromRow(rows[0]) : undefined;
+}
+
+/**
+ * @public What re-running the case that ran in `conversationId` takes (ADR 0028): its run's suite, target, body and quota,
+ * the case, and the outcome it had. Undefined unless that conversation is an eval case's, its case still exists, and it
+ * did not pass (a lesson cannot improve a pass).
+ */
+export async function findCaseToMeasure(
+  db: TenantQueryable,
+  conversationId: string,
+): Promise<
+  | {
+      suiteId: string;
+      target: EvalTarget;
+      body: PromptBody;
+      storageBytes: number;
+      caseId: string;
+      baseline: NonNullable<EvalRun["baseline"]>;
+    }
+  | undefined
+> {
+  if (!isUuid(conversationId)) return undefined;
+  const { rows } = await db.query<{
+    run_id: string;
+    suite_id: string;
+    target: EvalTarget;
+    body: PromptBody;
+    storage_bytes: string;
+    case_id: string;
+    case_name: string;
+    outcome: EvalOutcome;
+  }>(
+    `select r.run_id, run.suite_id, run.target, run.body, run.storage_bytes, r.case_id, c.name as case_name, r.outcome
+       from eval_results r
+       join eval_runs run on run.id = r.run_id
+       join eval_cases c on c.id = r.case_id
+      where r.conversation_id = $1 and r.outcome <> 'passed'
+      order by r.created_at desc
+      limit 1`,
+    [conversationId],
+  );
+  const row = rows[0];
+  if (!row) return undefined;
+  return {
+    suiteId: row.suite_id,
+    target: row.target,
+    body: row.body,
+    storageBytes: Number(row.storage_bytes),
+    caseId: row.case_id,
+    baseline: { runId: row.run_id, caseName: row.case_name, outcome: row.outcome },
+  };
 }

@@ -74,6 +74,7 @@ export {
   readReflectionOverride,
   readTurnExperience,
   recordCurationRound,
+  recordLessonMeasured,
   recordLessonUses,
   recordReflection,
   recordReflectionDecision,

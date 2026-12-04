@@ -213,6 +213,17 @@ const EvalRunSchema = z.object({
   createdBy: z.string(),
   createdAt: Timestamp,
   finishedAt: Timestamp.nullable(),
+  /** The lesson this run measures (ADR 0028); null for an ordinary run. */
+  lessonId: z.uuid().nullable().default(null),
+  /** For a re-run of the case a lesson was learned from: that case and the outcome it had before. */
+  baseline: z
+    .object({
+      runId: z.uuid(),
+      caseName: z.string(),
+      outcome: z.enum(["passed", "failed", "errored"]),
+    })
+    .nullable()
+    .default(null),
 });
 export type EvalRun = z.infer<typeof EvalRunSchema>;
 

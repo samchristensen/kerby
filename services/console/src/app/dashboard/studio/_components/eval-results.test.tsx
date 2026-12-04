@@ -21,6 +21,8 @@ const run: EvalRunWithResults = {
   createdBy: "user:1",
   createdAt: AT,
   finishedAt: AT,
+  lessonId: null,
+  baseline: null,
   results: [
     {
       caseId: null,

@@ -50,6 +50,7 @@ import { completeTurnWith, createTestTenant, type TestTenant } from "@kerby/conv
 import { LISTEN_APPLICATION_NAME, type TenantDb, TenantPools } from "@kerby/db";
 import { createTenantExecutor, readTask, type TaskHandlers } from "@kerby/durable";
 import { createEgressFetch } from "@kerby/egress";
+import { recordResult } from "@kerby/evals";
 import {
   formatLessonLine,
   recordReflection,
@@ -4600,5 +4601,77 @@ describe("evals over http", () => {
       [t.id],
     );
     expect(audit.rows).toEqual([{ detail: { graderModel: "opencode/judge-1" } }]);
+  });
+
+  it("measures a live lesson on the whole suite of the failed case it was learned from, and refuses otherwise", async () => {
+    const h = await harness();
+    const t = await h.tenant("acme");
+    await publishedSupport(h, t, ["You help."]);
+    const suite = EvalSuiteSchema.parse(
+      await (
+        await h.call(t.secret, "POST", "/v1/evals/suites", { prompt: "support", name: "smoke" })
+      ).json(),
+    );
+    const evalCase = (await (
+      await h.call(t.secret, "POST", `/v1/evals/suites/${suite.id}/cases`, nfl)
+    ).json()) as { id: string };
+    const started = (await (
+      await h.call(t.secret, "POST", `/v1/evals/suites/${suite.id}/runs`, {
+        target: { version: 1 },
+      })
+    ).json()) as { id: string };
+    // The case failed in a conversation of its own, and a lesson was learned from that turn.
+    const conversation = await insertConversation(t.ctx.db, {
+      integrationId: null,
+      kind: "eval",
+      model: "faux/faux-1",
+      system: "You help.",
+    });
+    await recordResult(t.ctx.db, {
+      runId: started.id,
+      caseId: evalCase.id,
+      caseName: "nfl",
+      conversationId: conversation.id,
+      seq: 1,
+      outcome: "failed",
+      checks: [],
+      error: null,
+    });
+    const lesson = (text: string, status: "live" | "proposed", conversationId = conversation.id) =>
+      upsertLesson(t.ctx.db, {
+        kind: "fact",
+        component: "system",
+        cue: `a question about which team plays in a city ${text}`,
+        lesson: "name the team the city is home to",
+        scope: "global",
+        status,
+        evidence: { conversationId, seq: 1, kind: "contrast" },
+        actor: "system",
+      });
+    const measure = (id: string) =>
+      h.call(t.secret, "POST", `/v1/experience/lessons/${id}/measure`);
+
+    const { lesson: live } = await lesson("one", "live");
+    const measured = await measure(live.id);
+    expect(measured.status).toBe(202);
+    const run = (await measured.json()) as {
+      id: string;
+      lessonId: string;
+      baseline: unknown;
+      total: number;
+    };
+    expect(run).toMatchObject({ lessonId: live.id, baseline: null, total: 1 });
+    const task = await t.ctx.db.query("select 1 from absurd.t_evals where task_name = 'run-eval'");
+    expect(task.rowCount).toBe(2);
+
+    const { lesson: proposed } = await lesson("two", "proposed");
+    expect(await codeOf(await measure(proposed.id))).toMatchObject({ code: "lesson_state" });
+    const chat = await newConversation(h, t.secret);
+    const { lesson: fromChat } = await lesson("three", "live", chat.id);
+    expect(await codeOf(await measure(fromChat.id))).toMatchObject({
+      code: "lesson_state",
+      message: expect.stringContaining("not learned from a failed eval case"),
+    });
+    expect((await measure(crypto.randomUUID())).status).toBe(404);
   });
 });

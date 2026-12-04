@@ -1980,3 +1980,42 @@ export async function listCurationRounds(
   );
   return rows.map(roundFromRow);
 }
+
+/**
+ * @public Record what an eval run measured of a lesson (ADR 0028), once per run: for a re-run of the case it was learned
+ * from, that case's outcome before and after; for a suite run with it live, the run's totals. A lesson that is gone
+ * records nothing. The actor is the run.
+ */
+export async function recordLessonMeasured(
+  db: TenantDb,
+  lessonId: string,
+  measured: {
+    runId: string;
+    before: Record<string, unknown> | null;
+    after: Record<string, unknown>;
+  },
+): Promise<boolean> {
+  if (!isUuid(lessonId) || !isUuid(measured.runId)) return false;
+  return db.transaction(async (tx) => {
+    const { rows } = await tx.query<{ revision: number }>(
+      "select revision from lessons where id = $1 for update",
+      [lessonId],
+    );
+    const lesson = rows[0];
+    if (!lesson) return false;
+    const { rows: seen } = await tx.query(
+      "select 1 from lesson_events where lesson_id = $1 and type = 'measured' and after ->> 'runId' = $2",
+      [lessonId, measured.runId],
+    );
+    if (seen.length > 0) return false;
+    await insertEvent(tx, {
+      lessonId,
+      type: "measured",
+      actor: `eval_run:${measured.runId}`,
+      revision: lesson.revision,
+      before: measured.before,
+      after: { ...measured.after, runId: measured.runId },
+    });
+    return true;
+  });
+}

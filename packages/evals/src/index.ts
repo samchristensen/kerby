@@ -21,6 +21,7 @@ export {
   type EvalConversation,
   exportSuite,
   failRun,
+  findCaseToMeasure,
   findEvalConversation,
   findEvalResultByConversation,
   getCase,

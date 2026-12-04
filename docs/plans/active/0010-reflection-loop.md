@@ -90,10 +90,10 @@ depend on it and can start at once.
 
 ### R4 Effect from evals
 
-- [ ] When a lesson learned from a failed eval case goes live (new or refined), spawn a one-case eval run against the same
+- [x] When a lesson learned from a failed eval case goes live (new or refined), spawn a one-case eval run against the same
   target and record a `measured` event with the outcome before and after.
 - [ ] The case file can start a full-suite run with the lesson live and links the run on the timeline.
-- [ ] Tests: a lesson that fixes its case records `failed → passed`; one that does not records `failed → failed`.
+- [x] Tests: a lesson that fixes its case records `failed → passed`; one that does not records `failed → failed`.
 
 ### R5 The console
 
@@ -162,3 +162,11 @@ retiring probe replay and ablation (they stay until evals have measured enough t
   any round ran, else the turn) and a retry finishes the reflector's turn before answering from the record. Divergences
   in ADR 0028's amendment. Proven by the worker tests (faux reflector and curator) and the search test; on the Compose
   stack the fake reflector proposes nothing, so the curator's path waits for R6's real keys.
+- 2026-12-04 R4: `eval_runs` gains `case_ids`, `lesson_id` and `baseline` (`evals/0003_lesson_runs.sql`); a lesson that
+  goes live with new text (the curator's accept under `auto`, or a person's accept) re-runs the newest failed case it
+  has evidence from, and the case task that completes a lesson's run writes `measured` once (`recordLessonMeasured`,
+  actor `eval_run:<id>`). Measuring runs inject live lessons whatever the switch and are not reflected on (ADR 0028
+  amendment). `POST /v1/experience/lessons/:id/measure` starts the whole suite; its console button (the second box)
+  lands with R5's case file. Accepting a pending revision measures too once R5 adds its route. Observed on the Compose stack: `POST .../measure` on a live
+  lesson with evidence from the failed `echoes` case ran the suite with the lesson injected (mode `inject`, injection
+  off), wrote one `measured` event with the totals, and sampled none of its cases.

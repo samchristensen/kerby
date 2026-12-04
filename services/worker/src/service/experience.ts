@@ -129,14 +129,18 @@ export async function chooseTurnLessons(
   text: string,
   signal: AbortSignal,
   usageKey: string,
+  /** An eval run measuring a lesson: live lessons are injected whatever the tenant's switch and mode (ADR 0028). */
+  measuring = false,
 ): Promise<TurnLessons> {
   try {
     const settings = await readExperienceSettings(ctx.db);
-    if (!settings.injectionEnabled) return { enabled: false, mode: settings.mode, lessons: [] };
+    if (!settings.injectionEnabled && !measuring) {
+      return { enabled: false, mode: settings.mode, lessons: [] };
+    }
     const built = await buildExperienceBlock(deps, ctx, conversation, text, signal, usageKey);
     return {
       enabled: true,
-      mode: settings.mode,
+      mode: measuring ? "inject" : settings.mode,
       lessons: built.lessons.map((lesson) => ({ id: lesson.id, revision: lesson.revision })),
     };
   } catch (error) {

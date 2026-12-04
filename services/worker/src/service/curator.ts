@@ -12,8 +12,9 @@ import {
   readMessages,
   type StoredMessage,
 } from "@kerby/conversations";
-import type { TenantContext } from "@kerby/db";
+import type { TenantContext, TenantTx } from "@kerby/db";
 import { type RunContext, spawnInTx } from "@kerby/durable";
+import { findCaseToMeasure, insertRunInTx } from "@kerby/evals";
 import {
   CURATOR_PROMPT,
   type CurationRoundRecord,
@@ -231,6 +232,32 @@ function describeFacts(input: {
     );
   }
   return sections.join("\n\n");
+}
+
+/**
+ * Re-run the failed eval case that ran in `conversationId` against its run's target, linked to `lessonId`, so the
+ * lesson's timeline gets its outcome before and after. Nothing when that conversation is not a failed case's.
+ */
+async function measureOnItsCase(
+  tx: TenantTx,
+  lessonId: string,
+  conversationId: string,
+  createdBy: string,
+): Promise<string | undefined> {
+  const found = await findCaseToMeasure(tx, conversationId);
+  if (!found) return undefined;
+  const run = await insertRunInTx(tx, {
+    suiteId: found.suiteId,
+    target: found.target,
+    body: found.body,
+    createdBy,
+    storageBytes: found.storageBytes,
+    caseIds: [found.caseId],
+    lessonId,
+    baseline: found.baseline,
+  });
+  await spawnInTx(tx, "run-eval", { runId: run.id }, { idempotencyKey: `eval:${run.id}` });
+  return run.id;
 }
 
 /** One curator run: no tools, its answers billed per attempt (a retry's real spend counts). */
@@ -483,6 +510,7 @@ export async function proposeLesson(
   try {
     const round = await ctx.db.transaction(async (tx) => {
       let lesson: LessonRecord;
+      let pending = false;
       if (reply.action === "new") {
         ({ lesson } = await upsertLessonInTx(tx, {
           ...accepted,
@@ -496,16 +524,19 @@ export async function proposeLesson(
         if (named === null) {
           throw new LessonValidationError(`a ${reply.action} names the lesson it is about`);
         }
-        lesson =
-          reply.action === "corroborate"
-            ? (await corroborateLessonInTx(tx, named, { evidence, actor })).lesson
-            : (
-                await refineLessonInTx(tx, named, accepted, {
-                  approval: settings.approval,
-                  actor,
-                  evidence,
-                })
-              ).lesson;
+        if (reply.action === "corroborate") {
+          ({ lesson } = await corroborateLessonInTx(tx, named, { evidence, actor }));
+        } else {
+          ({ lesson, pending } = await refineLessonInTx(tx, named, accepted, {
+            approval: settings.approval,
+            actor,
+            evidence,
+          }));
+        }
+      }
+      // A lesson that went live with new text, learned from a failed eval case, is measured on that case (ADR 0028).
+      if (lesson.status === "live" && reply.action !== "corroborate" && !pending) {
+        await measureOnItsCase(tx, lesson.id, sourceTurn.conversationId, actor);
       }
       // A lesson whose cue has no vector gets one, so retrieval and the "already known" check find it (ADR 0028).
       if (lesson.embeddingModel === null) {

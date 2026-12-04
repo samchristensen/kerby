@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   type AblationRequest,
+  type EvalRun,
   type ExperienceAblation,
   type ExperienceEffect,
   type ExperiencePreview,
@@ -37,6 +38,7 @@ import {
 } from "@kerby/conversations";
 import type { TenantContext } from "@kerby/db";
 import { readTask, spawnInTx } from "@kerby/durable";
+import { findCaseToMeasure, insertRunInTx } from "@kerby/evals";
 import {
   acceptLesson,
   countLessons,
@@ -46,10 +48,12 @@ import {
   type LessonEvidenceRecord,
   type LessonRecord,
   type LessonScope,
+  LessonStateError,
   LessonValidationError,
   type LessonWithEvidence,
   type LintProblem,
   lintLesson,
+  listEvidence,
   listLessonEvents,
   listLessonsPage,
   readExperienceEffect,
@@ -453,7 +457,82 @@ export async function acceptExperienceLesson(
     detail: { lessonId: id },
   });
   await draftForAcceptedLesson(deps, ctx, principal, current);
+  // A lesson learned from a failed eval case is measured on that case now that it is live (ADR 0028).
+  await measureLesson(deps, ctx, principal, current.id, "case").catch((error: unknown) => {
+    log("warn", "could not start measuring an accepted lesson", {
+      lessonId: id,
+      ...errorFields(error),
+    });
+  });
   return getExperienceLesson(ctx, id);
+}
+
+/**
+ * Start an eval run that measures a live lesson (ADR 0028): `case` re-runs the failed case it was learned from (the
+ * newest such evidence) against that run's target, with the outcome it had as the baseline; `suite` runs that case's
+ * whole suite. The run is linked to the lesson, whose timeline records what it measured. Undefined when no evidence of
+ * the lesson is a failed case that still exists.
+ */
+async function measureLesson(
+  deps: ApiDeps,
+  ctx: TenantContext,
+  principal: Principal,
+  lessonId: string,
+  scope: "case" | "suite",
+): Promise<EvalRun | undefined> {
+  const evidence = await listEvidence(ctx.db, lessonId);
+  for (const seen of evidence.toReversed()) {
+    const found = await findCaseToMeasure(ctx.db, seen.conversationId);
+    if (!found) continue;
+    const run = await ctx.db.transaction(async (tx) => {
+      const made = await insertRunInTx(tx, {
+        suiteId: found.suiteId,
+        target: found.target,
+        body: found.body,
+        createdBy: principal.actor,
+        storageBytes: principal.limits.storageBytes ?? deps.settings.defaultStorageBytes,
+        lessonId,
+        ...(scope === "case" ? { caseIds: [found.caseId], baseline: found.baseline } : {}),
+      });
+      await spawnInTx(tx, "run-eval", { runId: made.id }, { idempotencyKey: `eval:${made.id}` });
+      return made;
+    });
+    await audit(deps.control, {
+      tenantId: principal.tenantId,
+      actor: principal.actor,
+      action: "experience.lesson.measure",
+      detail: { lessonId, runId: run.id, scope },
+    });
+    await hintTenantWork(deps.control, ctx.tenantId).catch((error: unknown) => {
+      log("warn", "could not hint workers; the full sweep will find the run", errorFields(error));
+    });
+    return run;
+  }
+  return undefined;
+}
+
+/**
+ * `POST /v1/experience/lessons/:id/measure`: run the whole suite of the eval case a live lesson was learned from, with
+ * the lesson live (ADR 0028). 409 when the lesson is not live or was not learned from a failed eval case.
+ */
+export async function measureExperienceLesson(
+  deps: ApiDeps,
+  ctx: TenantContext,
+  principal: Principal,
+  id: string,
+): Promise<EvalRun> {
+  const lesson = await getLesson(ctx.db, id);
+  if (!lesson) throw new NotFoundError("lesson not found");
+  if (lesson.status !== "live") {
+    throw new LessonStateError("only a live lesson can be measured: accept it first");
+  }
+  const run = await measureLesson(deps, ctx, principal, id, "suite");
+  if (!run) {
+    throw new LessonStateError(
+      "this lesson was not learned from a failed eval case that still exists: there is no suite to measure it on",
+    );
+  }
+  return run;
 }
 
 /**

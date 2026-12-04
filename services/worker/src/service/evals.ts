@@ -28,6 +28,7 @@ import {
   failRun,
   findEvalConversation,
   getCase,
+  getRun,
   insertEvalConversationInTx,
   readEvalConversation,
   readEvalSettings,
@@ -37,6 +38,7 @@ import {
   startRun,
 } from "@kerby/evals";
 import { announceEvents } from "@kerby/events";
+import { recordLessonMeasured } from "@kerby/experience";
 import { errorFields, log } from "@kerby/observability";
 import { renderTemplate } from "@kerby/prompts";
 import { resolveToolPatterns, setConversationTools } from "@kerby/tools";
@@ -293,8 +295,49 @@ async function judgeSemantic(
     : { check, passed: false, reason: `level ${name}, below ${check.pass}`, semantic };
 }
 
-/** The `run-eval-case` task body: run one case of a run as a real turn and record its result once. */
+/**
+ * The `run-eval-case` task body: run one case of a run as a real turn and record its result once. The case that
+ * completes a run measuring a lesson records what it measured on the lesson's timeline (ADR 0028).
+ */
 export async function runEvalCase(
+  deps: WorkerDeps,
+  ctx: TenantContext,
+  params: TaskParams["run-eval-case"],
+  run: RunContext,
+): Promise<TaskResults["run-eval-case"]> {
+  const result = await runCase(deps, ctx, params, run);
+  await recordMeasured(ctx, params.runId).catch((error: unknown) => {
+    log("warn", "could not record what a run measured of its lesson", {
+      runId: params.runId,
+      ...errorFields(error),
+    });
+  });
+  return result;
+}
+
+/** When `runId` measures a lesson and has completed: the case outcome before and after, or the suite's totals. */
+async function recordMeasured(ctx: TenantContext, runId: string): Promise<void> {
+  const done = await getRun(ctx.db, runId);
+  if (done?.status !== "completed" || done.lessonId === null) return;
+  const { baseline } = done;
+  if (baseline) {
+    const after = done.results.find((result) => result.caseName === baseline.caseName);
+    if (!after) return;
+    await recordLessonMeasured(ctx.db, done.lessonId, {
+      runId,
+      before: { ...baseline },
+      after: { caseName: after.caseName, outcome: after.outcome },
+    });
+    return;
+  }
+  await recordLessonMeasured(ctx.db, done.lessonId, {
+    runId,
+    before: null,
+    after: { total: done.total, passed: done.passed, failed: done.failed, errored: done.errored },
+  });
+}
+
+async function runCase(
   deps: WorkerDeps,
   ctx: TenantContext,
   params: TaskParams["run-eval-case"],
@@ -391,7 +434,12 @@ export async function runEvalCase(
     return verdict;
   });
   // Now that its checks are known, the case's turn is classified for reflection (ADR 0028): a failed or errored case is
-  // the clearest reason to reflect. Recorded once; a retry decides the same way.
+  // the clearest reason to reflect. Recorded once; a retry decides the same way. A run measuring a lesson is not
+  // reflected on: its failure would feed the lesson it measures, round and round.
+  if (spec.lessonId !== null) {
+    log("info", "eval case finished", { runId, caseId, outcome: result, attempt: run.attempt });
+    return { outcome: result };
+  }
   const turn = await readTurn(deps, ctx, conversation.id, seq);
   const toolTrouble = turn.messages.some(
     (stored) => stored.message.role === "tool" && stored.message.isError,

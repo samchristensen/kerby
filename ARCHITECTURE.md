@@ -342,7 +342,9 @@ flowchart LR
   curator in its tool step (`services/worker/src/service/curator.ts`): the facts (lint, the nearest lessons, how often
   the cue would have fired over the newest 200 indexed user messages in scope) and the curator's JSON decision are a
   `curation_rounds` row, at most five per reflection; an accept writes the lesson, the round and the `reflections` row
-  in one transaction.
+  in one transaction. A lesson that goes live with new text and was learned from a failed eval case re-runs that case
+  (`eval_runs.lesson_id`, `baseline`); the run sees live lessons whatever the injection switch, is not reflected on, and
+  when it completes writes a `measured` event with the case's outcome before and after.
 
 Source of truth for a conversation is the tenant's index plus S3, never Absurd checkpoints: Absurd's retention
 cleanup may delete those. Checkpoint values stay small JSON (references, not bodies).
