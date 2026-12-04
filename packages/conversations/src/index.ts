@@ -51,6 +51,7 @@ export {
   insertConversation,
   insertConversationInTx,
   isBusy,
+  latestUserSeq,
   listConversations,
   listMessageRows,
   recordToolExecution,

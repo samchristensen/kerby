@@ -11,6 +11,8 @@ import type {
   Scope,
 } from "@kerby/contracts";
 import {
+  ExperiencePreviewSchema,
+  ExperienceSettingsSchema,
   LessonSchema,
   ListAvailableToolsResponseSchema,
   ListIntegrationsResponseSchema,
@@ -44,7 +46,7 @@ import { completeTurnWith, createTestTenant, type TestTenant } from "@kerby/conv
 import { LISTEN_APPLICATION_NAME, TenantPools } from "@kerby/db";
 import { createTenantExecutor, readTask, type TaskHandlers } from "@kerby/durable";
 import { createEgressFetch } from "@kerby/egress";
-import { type UpsertLessonInput, upsertLesson } from "@kerby/experience";
+import { formatLessonLine, type UpsertLessonInput, upsertLesson } from "@kerby/experience";
 import { parseOAuthCredential } from "@kerby/mcp";
 import { startOAuthFixture } from "@kerby/mcp/testing";
 import { chunkText, writeChunks, writeEmbeddings } from "@kerby/search";
@@ -2296,6 +2298,143 @@ describe("experience lessons over http", () => {
     // Curating a lesson is tenant-wide: a key without `admin` cannot see the review loop.
     const reader = await h.integration(t.id, ["conversations"]);
     expect((await h.call(reader.secret, "GET", "/v1/experience/lessons")).status).toBe(403);
+  });
+});
+
+describe("experience settings and preview over http", () => {
+  const lessonBody = (
+    conversationId: string,
+    overrides: Partial<UpsertLessonInput> = {},
+  ): UpsertLessonInput => ({
+    kind: "procedure",
+    component: "system",
+    cue: "When a customer wants to cancel a plan",
+    lesson: "Check the plan before refunding; the refund tool is the system's.",
+    scope: "global",
+    status: "live",
+    verdict: "confounded",
+    confidence: 0.6,
+    evidence: { conversationId, seq: 1, kind: "adopted" },
+    ...overrides,
+  });
+
+  it("defaults off and shadow, turns on behind admin, and audits the switch", async () => {
+    const h = await harness();
+    const t = await h.tenant("acme");
+    const settings = await h.call(t.secret, "GET", "/v1/experience/settings");
+    expect(settings.status).toBe(200);
+    expect(ExperienceSettingsSchema.parse(await settings.json())).toEqual({
+      enabled: false,
+      mode: "shadow",
+      curatorModel: null,
+      embeddingModel: null,
+      updatedAt: null,
+    });
+
+    const put = await h.call(t.secret, "PUT", "/v1/experience/settings", {
+      enabled: true,
+      mode: "inject",
+    });
+    expect(put.status).toBe(200);
+    expect(ExperienceSettingsSchema.parse(await put.json())).toMatchObject({
+      enabled: true,
+      mode: "inject",
+    });
+    expect(
+      ExperienceSettingsSchema.parse(
+        await (await h.call(t.secret, "GET", "/v1/experience/settings")).json(),
+      ),
+    ).toMatchObject({ enabled: true, mode: "inject" });
+
+    const audit = await h.control.db.query<{ action: string; detail: unknown }>(
+      "select action, detail from audit_log where tenant_id = $1 and action = 'experience.settings.put'",
+      [t.id],
+    );
+    expect(audit.rows).toEqual([
+      { action: "experience.settings.put", detail: { enabled: true, mode: "inject" } },
+    ]);
+
+    expect((await h.call(t.secret, "PUT", "/v1/experience/settings", {})).status).toBe(400);
+    expect(
+      (await h.call(t.secret, "PUT", "/v1/experience/settings", { mode: "always" })).status,
+    ).toBe(400);
+    // Injection is tenant-wide: a key without `admin` cannot read or change it.
+    const reader = await h.integration(t.id, ["conversations"]);
+    expect((await h.call(reader.secret, "GET", "/v1/experience/settings")).status).toBe(403);
+    expect(
+      (await h.call(reader.secret, "PUT", "/v1/experience/settings", { enabled: true })).status,
+    ).toBe(403);
+  });
+
+  it("returns the exact block a worker builds for the newest user message", async () => {
+    const h = await harness();
+    const t = await h.tenant("acme");
+    const conversation = await newConversation(h, t.secret);
+    const posted = await h.call(t.secret, "POST", `/v1/conversations/${conversation.id}/messages`, {
+      content: "I want to cancel my plan",
+    });
+    expect(posted.status).toBe(202);
+    await completeTurnWith(t.ctx, h.blobs, conversation.id, [assistant("done")]);
+    const { lesson } = await upsertLesson(t.ctx.db, lessonBody(conversation.id));
+    const line = formatLessonLine(lesson);
+
+    // Claim and answer the preview task the way a worker would, with the block it builds.
+    const answering = (async () => {
+      const executor = createTenantExecutor(
+        t.ctx.db,
+        {
+          "preview-experience": async () => ({
+            seq: 1,
+            enabled: true,
+            mode: "inject" as const,
+            block: line,
+            lessons: [{ id: lesson.id, line }],
+          }),
+        },
+        { workerId: "w", queue: "search" },
+      );
+      for (let tries = 0; tries < 200; tries++) {
+        const [task] = (await executor.claim(1)).tasks;
+        if (task) return executor.execute(task);
+        await sleep(20);
+      }
+      throw new Error("no preview to claim");
+    })();
+
+    const response = await h.call(
+      t.secret,
+      "GET",
+      `/v1/experience/preview?conversationId=${conversation.id}`,
+    );
+    expect(response.status).toBe(200);
+    expect(ExperiencePreviewSchema.parse(await response.json())).toEqual({
+      conversationId: conversation.id,
+      seq: 1,
+      enabled: true,
+      mode: "inject",
+      characters: line.length,
+      block: line,
+      lessons: [{ id: lesson.id, line }],
+    });
+    await answering;
+
+    // A conversation with no user message has nothing to preview; an unknown one is not found.
+    const empty = await newConversation(h, t.secret);
+    expect(
+      (await h.call(t.secret, "GET", `/v1/experience/preview?conversationId=${empty.id}`)).status,
+    ).toBe(400);
+    expect(
+      (
+        await h.call(
+          t.secret,
+          "GET",
+          `/v1/experience/preview?conversationId=${crypto.randomUUID()}`,
+        )
+      ).status,
+    ).toBe(404);
+    expect(
+      (await h.call(t.secret, "GET", "/v1/experience/preview?conversationId=nope")).status,
+    ).toBe(400);
   });
 });
 

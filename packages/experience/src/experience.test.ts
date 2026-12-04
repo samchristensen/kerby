@@ -24,6 +24,8 @@ import {
   MAX_LESSONS,
   matchLessons,
   readExperienceSettings,
+  recordLessonEffect,
+  recordLessonUses,
   recordReflection,
   retireLesson,
   supersedeLesson,
@@ -637,6 +639,32 @@ describe("the review loop's reads and edits", () => {
       sampleInput(conv, { cue: "When a refund is requested by email", component: "system" }),
     );
     expect(await findNearestLiveLessonTo(tenant.db, plain.lesson.id)).toBeUndefined();
+  });
+});
+
+describe("effect counters", () => {
+  it("counts a use and an outcome on the injected lessons only", async () => {
+    await using tenant = await createTestTenant();
+    const conv = await conversation(tenant);
+    const { lesson } = await upsertLesson(tenant.db, sampleInput(conv, { status: "live" }));
+
+    const before = await getLesson(tenant.db, lesson.id);
+    expect(before).toMatchObject({ uses: 0, wins: 0, losses: 0, lastUsedAt: null });
+
+    expect(await recordLessonUses(tenant.db, [lesson.id, lesson.id, "not-a-uuid"])).toBe(1);
+    const used = await getLesson(tenant.db, lesson.id);
+    expect(used).toMatchObject({ uses: 1, lastUsedAt: expect.any(Date) });
+    // Only a lesson actually injected is passed: a proposed lesson never gets a use this way.
+    expect(await recordLessonUses(tenant.db, [])).toBe(0);
+
+    expect(await recordLessonEffect(tenant.db, [lesson.id], "win")).toBe(1);
+    expect(await getLesson(tenant.db, lesson.id)).toMatchObject({ wins: 1, losses: 0 });
+
+    expect(await recordLessonEffect(tenant.db, [lesson.id], "loss")).toBe(1);
+    expect(await getLesson(tenant.db, lesson.id)).toMatchObject({ wins: 1, losses: 1 });
+    await expect(
+      recordLessonEffect(tenant.db, [lesson.id], "maybe" as unknown as "win"),
+    ).rejects.toThrow(RangeError);
   });
 });
 

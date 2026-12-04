@@ -40,10 +40,15 @@ import { createEgressFetch } from "@kerby/egress";
 import { createFakeEmbeddings } from "@kerby/embeddings/fake";
 import {
   CURATOR_SYSTEM_PROMPT,
+  formatLessonLine,
+  formatLessonsBlock,
   getLesson,
   getReflection,
   listLessons,
   readExperienceSettings,
+  type UpsertLessonInput,
+  updateExperienceSettings,
+  upsertLesson,
 } from "@kerby/experience";
 import type {
   JudgmentOutcome,
@@ -3300,6 +3305,182 @@ describe("reflections (reflect-conversation)", () => {
     // What the curator read is this turn's transcript, not a score or a hidden answer.
     expect(run?.history).toContain("I want to cancel");
     expect(run?.history).toContain("outcome: completed");
+  });
+});
+
+describe("experience injection", () => {
+  type Harness = Awaited<ReturnType<typeof harness>>;
+  type Tenant = Awaited<ReturnType<Harness["tenant"]>>;
+
+  /** The system prompt each run was offered, in order. */
+  function capture(systems: string[]): AgentRuntime {
+    const turns = createDevelopmentRuntime();
+    return {
+      name: "capture-system",
+      async *run(run) {
+        systems.push(run.system);
+        yield* turns.run(run);
+      },
+    };
+  }
+
+  async function live(
+    t: Tenant,
+    conversationId: string,
+    overrides: Partial<UpsertLessonInput> = {},
+  ) {
+    return (
+      await upsertLesson(t.ctx.db, {
+        kind: "procedure",
+        component: "system",
+        cue: "When the customer wants to cancel a plan",
+        lesson: "Check the plan before refunding; the refund tool is the system's.",
+        scope: "global",
+        status: "live",
+        verdict: "confounded",
+        confidence: 0.6,
+        evidence: { conversationId, seq: 1, kind: "adopted" },
+        ...overrides,
+      })
+    ).lesson;
+  }
+
+  const enabled = (t: Tenant, mode: "shadow" | "inject") =>
+    updateExperienceSettings(t.ctx.db, { enabled: true, mode });
+
+  it("appends live in-scope lessons as one line each, and nothing else", async () => {
+    const systems: string[] = [];
+    const h = await harness({ runtime: capture(systems), echo: false });
+    const t = await h.tenant("acme");
+    const conversation = await h.conversation(t, []);
+    const lesson = await live(t, conversation.id);
+    await enabled(t, "inject");
+
+    await h.post(t, conversation.id, "I want to cancel my plan");
+    await h.settled(t, conversation.id, 2);
+
+    expect(systems[0]).toBe(`Be brief.\n\n${formatLessonLine(lesson)}`);
+    // A lesson injected into a completed turn counts one use and one win.
+    expect(await getLesson(t.ctx.db, lesson.id)).toMatchObject({
+      uses: 1,
+      wins: 1,
+      losses: 0,
+      lastUsedAt: expect.any(Date),
+    });
+  });
+
+  it("never injects a proposed lesson", async () => {
+    const systems: string[] = [];
+    const h = await harness({ runtime: capture(systems), echo: false });
+    const t = await h.tenant("acme");
+    const conversation = await h.conversation(t, []);
+    const proposal = await live(t, conversation.id, { status: "proposed" });
+    await enabled(t, "inject");
+
+    await h.post(t, conversation.id, "I want to cancel my plan");
+    await h.settled(t, conversation.id, 2);
+
+    expect(systems[0]).toBe("Be brief.");
+    expect(await getLesson(t.ctx.db, proposal.id)).toMatchObject({ uses: 0, wins: 0 });
+  });
+
+  it("drops whole lines to stay within the character budget", async () => {
+    const systems: string[] = [];
+    const h = await harness({ runtime: capture(systems), echo: false });
+    const t = await h.tenant("acme");
+    const conversation = await h.conversation(t, []);
+    // Three long lessons all match "cancel"; the budget holds at most two of them.
+    const lessons = [];
+    for (const index of [1, 2, 3]) {
+      lessons.push(
+        await live(t, conversation.id, {
+          cue: `cancel ${"x".repeat(300)}`,
+          lesson: `lesson ${index} ${"y".repeat(500)}`,
+          component: index === 3 ? "tools" : "system",
+          confidence: 0.9 - index / 100,
+        }),
+      );
+    }
+    await enabled(t, "inject");
+
+    await h.post(t, conversation.id, "cancel");
+    await h.settled(t, conversation.id, 2);
+
+    const block = systems[0]?.slice("Be brief.\n\n".length) ?? "";
+    expect(systems[0]?.startsWith("Be brief.\n\n")).toBe(true);
+    expect(block.length).toBeLessThan(1_200);
+    // Every line is a complete lesson line: nothing was cut in the middle.
+    const byLine = new Map(lessons.map((lesson) => [formatLessonLine(lesson), lesson]));
+    const lines = block.split("\n");
+    expect(lines.length).toBeGreaterThan(0);
+    expect(lines.length).toBeLessThan(lessons.length);
+    const ordered = lines.map((line) => {
+      const found = byLine.get(line);
+      if (!found) throw new Error(`a line was not one of the lessons: ${line}`);
+      return found;
+    });
+    expect(block).toBe(formatLessonsBlock(ordered));
+  });
+
+  it("shadow logs the block by id and length and injects nothing", async () => {
+    const systems: string[] = [];
+    const logs = captureLogs();
+    const h = await harness({ runtime: capture(systems), echo: false });
+    const t = await h.tenant("acme");
+    const conversation = await h.conversation(t, []);
+    const lesson = await live(t, conversation.id);
+    await enabled(t, "shadow");
+
+    await h.post(t, conversation.id, "I want to cancel my plan");
+    await h.settled(t, conversation.id, 2);
+
+    // The shadow turn's messages are byte-identical to a turn with no lessons.
+    expect(systems[0]).toBe("Be brief.");
+    expect(await getLesson(t.ctx.db, lesson.id)).toMatchObject({ uses: 0, wins: 0 });
+    const shadow = logs.find(
+      (line) => line.msg === "experience shadow: the block was not injected",
+    );
+    expect(shadow).toMatchObject({
+      lessonIds: lesson.id,
+      characters: formatLessonLine(lesson).length,
+    });
+  });
+
+  it("leaves a turn without lessons byte-identical to before", async () => {
+    const systems: string[] = [];
+    const h = await harness({ runtime: capture(systems), echo: false });
+    const t = await h.tenant("acme");
+    const conversation = await h.conversation(t, []);
+    await enabled(t, "inject");
+
+    await h.post(t, conversation.id, "hello");
+    await h.settled(t, conversation.id, 2);
+
+    expect(systems[0]).toBe("Be brief.");
+  });
+
+  it("previews the exact block for a conversation's newest user message", async () => {
+    const h = await harness({ echo: false });
+    const t = await h.tenant("acme");
+    const conversation = await h.conversation(t, []);
+    const lesson = await live(t, conversation.id);
+    await enabled(t, "inject");
+    await h.post(t, conversation.id, "I want to cancel my plan");
+    await h.settled(t, conversation.id, 2);
+
+    const id = await h.spawn(t, "preview-experience", { conversationId: conversation.id });
+    const task = await eventually("the preview to finish", async () => {
+      const task = await readTask(t.ctx.db, "preview-experience", id);
+      return task && ["completed", "failed"].includes(task.state) ? task : false;
+    });
+    expect(task.state).toBe("completed");
+    expect(task.result).toEqual({
+      seq: 1,
+      enabled: true,
+      mode: "inject",
+      block: formatLessonLine(lesson),
+      lessons: [{ id: lesson.id, line: formatLessonLine(lesson) }],
+    });
   });
 });
 

@@ -19,6 +19,11 @@ export const TASKS = {
   /** A semantic search: the query is embedded where the tenant's key can be opened (ADR 0008, 0021). */
   "run-search": { queue: "search" },
   /**
+   * The experience block a conversation's next turn would receive (Plan 0008 E4): its user text is embedded where the
+   * tenant's key can be opened, so it shares the interactive `search` lane.
+   */
+  "preview-experience": { queue: "search" },
+  /**
    * Curate one finished turn into at most one lesson (ADR 0026): its own queue, so reflection never takes a turn's,
    * an index's or a search's slot.
    */
@@ -79,6 +84,8 @@ export type TaskParams = {
   "sync-tool-server": { serverId: string };
   /** Curate the turn named by its user message (`seq`) into at most one proposed lesson (ADR 0026). */
   "reflect-conversation": { conversationId: string; seq: number };
+  /** Build the block the conversation's next turn would receive; the newest user message is the query (Plan 0008 E4). */
+  "preview-experience": { conversationId: string };
 };
 
 /** What a task's handler returns: Absurd stores it as the task's result, readable with `readTask`. Small JSON. */
@@ -106,6 +113,14 @@ export type TaskResults = {
   "reflect-conversation": {
     outcome: "entry" | "no_entry";
     lessonId: string | null;
+  };
+  /** The formatted block, its lessons in order, and the settings in force when it was built (Plan 0008 E4). */
+  "preview-experience": {
+    seq: number;
+    enabled: boolean;
+    mode: "shadow" | "inject";
+    block: string;
+    lessons: { id: string; line: string }[];
   };
 };
 

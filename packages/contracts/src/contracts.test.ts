@@ -17,6 +17,9 @@ import {
   CreateConversationRequestSchema,
   CreateToolServerRequestSchema,
   EventEnvelopeSchema,
+  ExperiencePreviewQuerySchema,
+  ExperiencePreviewSchema,
+  ExperienceSettingsSchema,
   exposedToolName,
   GetConversationQuerySchema,
   GetConversationResponseSchema,
@@ -43,6 +46,7 @@ import {
   ToolHeaderNameSchema,
   type ToolResultSchema,
   ToolSelectionSchema,
+  UpdateExperienceSettingsRequestSchema,
   UpdateLessonRequestSchema,
   type UsageSchema,
 } from "./index.ts";
@@ -473,5 +477,46 @@ describe("experience library", () => {
       }).success,
     ).toBe(true);
     expect(ReflectRequestSchema.safeParse({ conversationId: "x", seq: 1 }).success).toBe(false);
+  });
+
+  it("parses injection settings and a preview, and refuses an unknown mode or a stray field", () => {
+    const settings = {
+      enabled: false,
+      mode: "shadow" as const,
+      curatorModel: null,
+      embeddingModel: null,
+      updatedAt: null,
+    };
+    expect(ExperienceSettingsSchema.parse(settings)).toEqual(settings);
+    expect(ExperienceSettingsSchema.safeParse({ ...settings, mode: "always" }).success).toBe(false);
+    expect(UpdateExperienceSettingsRequestSchema.safeParse({ enabled: true }).success).toBe(true);
+    expect(
+      UpdateExperienceSettingsRequestSchema.safeParse({ enabled: true, mode: "inject" }).success,
+    ).toBe(true);
+    expect(UpdateExperienceSettingsRequestSchema.safeParse({}).success).toBe(false);
+    expect(
+      UpdateExperienceSettingsRequestSchema.safeParse({ enabled: true, mode: "always" }).success,
+    ).toBe(false);
+    expect(
+      UpdateExperienceSettingsRequestSchema.safeParse({ enabled: true, curatorModel: "x" }).success,
+    ).toBe(false);
+
+    expect(
+      ExperiencePreviewQuerySchema.safeParse({
+        conversationId: "0b6c1f7e-2a4d-4e8b-9c3a-5d7e9f1a2b3c",
+      }).success,
+    ).toBe(true);
+    expect(ExperiencePreviewQuerySchema.safeParse({ conversationId: "nope" }).success).toBe(false);
+    const preview = {
+      conversationId: "0b6c1f7e-2a4d-4e8b-9c3a-5d7e9f1a2b3c",
+      seq: 1,
+      enabled: true,
+      mode: "inject" as const,
+      characters: 42,
+      block: "[procedure · system] cue → lesson",
+      lessons: [{ id: "6f1c1d0e-9d38-4d9e-8c8e-0d6a4d4f1b11", line: "a line" }],
+    };
+    expect(ExperiencePreviewSchema.parse(preview)).toEqual(preview);
+    expect(ExperiencePreviewSchema.safeParse({ ...preview, characters: -1 }).success).toBe(false);
   });
 });

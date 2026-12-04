@@ -11,6 +11,8 @@ export const MAX_CUE_TEXT = 500;
 export const EXPERIENCE_BUDGET_CHARS = 1_200;
 /** @public Cosine similarity threshold above which a cue is flagged as already known (Plan 0008 E3). */
 export const ALREADY_KNOWN_SIMILARITY = 0.92;
+/** @public Uses before the console shows a lesson's win rate; below it the sample says nothing (Plan 0008 E4). */
+export const MIN_EFFECT_USES = 10;
 
 /** @public Lesson kinds, shared with contracts and reflection in E2–E3 (ADR 0026). */
 export const LESSON_KINDS = ["fact", "procedure", "invariant", "preference"] as const;

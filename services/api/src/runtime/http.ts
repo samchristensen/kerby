@@ -5,6 +5,7 @@ import {
   CreatePromptRequestSchema,
   CreateSubscriptionRequestSchema,
   CreateToolServerRequestSchema,
+  ExperiencePreviewQuerySchema,
   expandEventTypes,
   FinishToolServerOAuthRequestSchema,
   GetConversationQuerySchema,
@@ -39,6 +40,7 @@ import {
   ToolGrantsSchema,
   ToolNameSchema,
   ToolServerSlugSchema,
+  UpdateExperienceSettingsRequestSchema,
   UpdateLessonRequestSchema,
   UpdateSubscriptionRequestSchema,
   UpdateToolRequestSchema,
@@ -109,8 +111,11 @@ import {
 import {
   acceptExperienceLesson,
   getExperienceLesson,
+  getExperienceSettings,
   getReflection,
   listExperienceLessons,
+  previewExperience,
+  putExperienceSettings,
   reflectOnTurn,
   rejectExperienceLesson,
   retireExperienceLesson,
@@ -171,6 +176,7 @@ import {
 } from "../service/tools.ts";
 import {
   type ApiDeps,
+  ExperiencePreviewUnavailableError,
   InvalidReflectionTargetError,
   LessonLintError,
   LookupRefusedError,
@@ -343,6 +349,8 @@ export function createApiApp(deps: ApiDeps): FetchHandler {
           } catch (error) {
             if (error instanceof NotFoundError || error instanceof PromptNotFoundError)
               throw new HttpError(404, "not_found", error.message);
+            if (error instanceof ExperiencePreviewUnavailableError)
+              throw new HttpError(503, "preview_unavailable", error.message);
             if (error instanceof ConversationFullError)
               throw new HttpError(413, "conversation_full", error.message);
             if (error instanceof StorageQuotaExceededError)
@@ -765,6 +773,48 @@ export function createApiApp(deps: ApiDeps): FetchHandler {
         return json(
           200,
           await inTenant(principal, (ctx) => getJudgment(ctx, principal.visibility, id.data)),
+        );
+      }),
+    ],
+    [
+      "GET",
+      "/v1/experience/settings",
+      // Injection is tenant-wide, beside judgments and model keys: scope `admin`.
+      authed("GET /v1/experience/settings", "admin", async (_request, _params, principal) =>
+        json(200, await inTenant(principal, (ctx) => getExperienceSettings(ctx))),
+      ),
+    ],
+    [
+      "PUT",
+      "/v1/experience/settings",
+      authed("PUT /v1/experience/settings", "admin", async (request, _params, principal) => {
+        const body = await readJson(request, UpdateExperienceSettingsRequestSchema, {
+          maxBytes: REFLECT_BODY_BYTES,
+        });
+        return json(
+          200,
+          await inTenant(principal, (ctx) => putExperienceSettings(deps, ctx, principal, body)),
+        );
+      }),
+    ],
+    [
+      "GET",
+      "/v1/experience/preview",
+      authed("GET /v1/experience/preview", "admin", async (request, _params, principal) => {
+        const query = ExperiencePreviewQuerySchema.safeParse(
+          Object.fromEntries(new URL(request.url).searchParams),
+        );
+        if (!query.success) {
+          const issue = query.error.issues[0];
+          throw new HttpError(
+            400,
+            "invalid_request",
+            `${String(issue?.path[0] ?? "query")}: ${issue?.message ?? "invalid"}`,
+          );
+        }
+        return json(
+          200,
+          await inTenant(principal, (ctx) => previewExperience(deps, ctx, principal, query.data)),
         );
       }),
     ],

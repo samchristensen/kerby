@@ -831,6 +831,55 @@ export async function updateLesson(
   });
 }
 
+/** The valid, distinct lesson ids of a counter update; an empty list changes nothing. */
+function counterIds(lessonIds: readonly string[]): string[] {
+  return [...new Set(lessonIds.filter((id) => isUuid(id)))];
+}
+
+/**
+ * @public Count one turn's use of each lesson: `uses + 1`, `last_used_at` now. Only a lesson actually injected into a
+ * turn is passed here (never a preview or a shadow block), so the count measures application (Plan 0008 E4).
+ */
+export async function recordLessonUses(
+  db: TenantQueryable,
+  lessonIds: readonly string[],
+): Promise<number> {
+  const ids = counterIds(lessonIds);
+  if (ids.length === 0) return 0;
+  const { rowCount } = await db.query(
+    `update lessons
+        set uses = uses + 1, last_used_at = now(), updated_at = now()
+      where id = any($1::uuid[])`,
+    [ids],
+  );
+  return rowCount ?? 0;
+}
+
+/** @public A turn's observed effect on an injected lesson: it completed, or it failed (Plan 0008 E4). */
+export type LessonEffect = "win" | "loss";
+
+/** @public Count one turn's outcome for each injected lesson: a completed turn wins, a failed one loses (Plan 0008 E4). */
+export async function recordLessonEffect(
+  db: TenantQueryable,
+  lessonIds: readonly string[],
+  effect: LessonEffect,
+): Promise<number> {
+  if (effect !== "win" && effect !== "loss") {
+    throw new RangeError(`lesson effect must be "win" or "loss", not ${String(effect)}`);
+  }
+  const ids = counterIds(lessonIds);
+  if (ids.length === 0) return 0;
+  const { rowCount } = await db.query(
+    `update lessons
+        set wins = wins + case when $2 = 'win' then 1 else 0 end,
+            losses = losses + case when $2 = 'loss' then 1 else 0 end,
+            updated_at = now()
+      where id = any($1::uuid[])`,
+    [ids, effect],
+  );
+  return rowCount ?? 0;
+}
+
 /**
  * @public The nearest other live lesson to this one's stored cue embedding, used by the accept-time `already_known`
  * check. Undefined when the lesson has no embedding (it is checked then only for its text) or no live neighbour

@@ -1,8 +1,14 @@
 // The experience library over HTTP (ADR 0026): the console's review loop (`GET|PATCH /v1/experience/lessons`, accept,
-// reject and retire) and reflection (`POST /v1/experience/reflect`, polled at `GET /v1/experience/reflections/:id`).
-// Nothing here reaches a live turn: only a person's accept makes a proposal live, and injection waits for E4 (Plan 0008).
+// reject and retire), reflection (`POST /v1/experience/reflect`, polled at `GET /v1/experience/reflections/:id`), and
+// injection's switch and preview (Plan 0008 E4). Only a person's accept makes a proposal live; the worker injects live
+// lessons alone, and a preview asks it for the exact block rather than guessing at it here.
 
+import { randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
+  type ExperiencePreview,
+  type ExperiencePreviewQuery,
+  type ExperienceSettings,
   type LessonCounts as LessonCountsView,
   type LessonEvidence as LessonEvidenceView,
   type LessonSummary as LessonSummaryView,
@@ -12,6 +18,7 @@ import {
   type ReflectRequest,
   ReflectRequestSchema,
   type RejectLessonRequest,
+  type UpdateExperienceSettingsRequest,
   type UpdateLessonRequest,
 } from "@kerby/contracts";
 import { audit, hintTenantWork } from "@kerby/control-plane";
@@ -19,6 +26,7 @@ import {
   ConversationBusyError,
   findConversation,
   isBusy,
+  latestUserSeq,
   listMessageRows,
 } from "@kerby/conversations";
 import type { TenantContext } from "@kerby/db";
@@ -36,14 +44,17 @@ import {
   type LintProblem,
   lintLesson,
   listLessonsPage,
+  readExperienceSettings,
   retireLesson,
   type UpdateLessonInput,
+  updateExperienceSettings,
   updateLesson,
 } from "@kerby/experience";
 import { errorFields, log } from "@kerby/observability";
 import { z } from "zod";
 import {
   type ApiDeps,
+  ExperiencePreviewUnavailableError,
   InvalidReflectionTargetError,
   LessonLintError,
   NotFoundError,
@@ -55,6 +66,18 @@ const ReflectionResultSchema = z.object({
   outcome: z.enum(["entry", "no_entry"]),
   lessonId: z.uuid().nullable(),
 });
+
+/** A worker's answer to `preview-experience`: the formatted block, its lines, and the settings it was built under. */
+const PreviewResultSchema = z.object({
+  seq: z.number().int().positive(),
+  enabled: z.boolean(),
+  mode: z.enum(["shadow", "inject"]),
+  block: z.string(),
+  lessons: z.array(z.object({ id: z.uuid(), line: z.string() })),
+});
+
+const FIRST_PREVIEW_POLL_MS = 25;
+const MAX_PREVIEW_POLL_MS = 200;
 
 type ReflectionIdentity = {
   id: string;
@@ -363,4 +386,105 @@ export async function getReflection(
         error: "the reflection failed after several attempts; ask for it again",
       };
   }
+}
+
+/** `GET /v1/experience/settings`: whether injection is on, and in which mode (Plan 0008 E4). */
+export async function getExperienceSettings(ctx: TenantContext): Promise<ExperienceSettings> {
+  return settingsView(await readExperienceSettings(ctx.db));
+}
+
+/**
+ * `PUT /v1/experience/settings`: turn injection on or off and choose shadow or inject. Audited: the switch changes
+ * what every later turn of the tenant sends to its model (Plan 0008 E4).
+ */
+export async function putExperienceSettings(
+  deps: ApiDeps,
+  ctx: TenantContext,
+  principal: Principal,
+  patch: UpdateExperienceSettingsRequest,
+): Promise<ExperienceSettings> {
+  const updated = await updateExperienceSettings(ctx.db, {
+    ...(patch.enabled === undefined ? {} : { enabled: patch.enabled }),
+    ...(patch.mode === undefined ? {} : { mode: patch.mode }),
+  });
+  await audit(deps.control, {
+    tenantId: principal.tenantId,
+    actor: principal.actor,
+    action: "experience.settings.put",
+    detail: { enabled: updated.enabled, mode: updated.mode },
+  });
+  return settingsView(updated);
+}
+
+/**
+ * `GET /v1/experience/preview?conversationId=...`: the exact block the conversation's next turn would receive, with
+ * its character count. Only a worker can embed the user text with the tenant's key, so the api asks a
+ * `preview-experience` task and waits briefly, as `POST /v1/search` does (Plan 0008 E4).
+ */
+export async function previewExperience(
+  deps: ApiDeps,
+  ctx: TenantContext,
+  principal: Principal,
+  query: ExperiencePreviewQuery,
+): Promise<ExperiencePreview> {
+  const conversation = await findConversation(ctx.db, query.conversationId, principal.visibility);
+  if (!conversation) throw new NotFoundError("conversation not found");
+  if ((await latestUserSeq(ctx.db, query.conversationId)) === undefined) {
+    throw new LessonValidationError("this conversation has no user message to preview");
+  }
+  // One attempt: the console asked for a preview now, not a background job that will be stale by its retry.
+  const { taskId } = await ctx.db.transaction((tx) =>
+    spawnInTx(
+      tx,
+      "preview-experience",
+      { conversationId: query.conversationId },
+      { idempotencyKey: `preview:${randomUUID()}`, maxAttempts: 1, retry: { kind: "none" } },
+    ),
+  );
+  await hintTenantWork(deps.control, ctx.tenantId).catch((error: unknown) => {
+    log("warn", "could not hint workers; the full sweep will find the preview", errorFields(error));
+  });
+
+  const deadline = Date.now() + deps.settings.searchWaitMs;
+  let pause = FIRST_PREVIEW_POLL_MS;
+  for (;;) {
+    const task = await readTask(ctx.db, "preview-experience", taskId);
+    if (task?.state === "completed") {
+      const result = PreviewResultSchema.safeParse(task.result);
+      if (!result.success) {
+        log("error", "a preview task completed with a malformed result", { taskId });
+        throw new ExperiencePreviewUnavailableError("the preview could not be built");
+      }
+      return {
+        conversationId: query.conversationId,
+        seq: result.data.seq,
+        enabled: result.data.enabled,
+        mode: result.data.mode,
+        characters: result.data.block.length,
+        block: result.data.block,
+        lessons: result.data.lessons,
+      };
+    }
+    if (task === undefined || task.state === "failed" || task.state === "cancelled") {
+      throw new ExperiencePreviewUnavailableError("the preview could not be built");
+    }
+    const left = deadline - Date.now();
+    if (left <= 0) {
+      throw new ExperiencePreviewUnavailableError("the preview timed out; try again in a moment");
+    }
+    await sleep(Math.min(pause, left));
+    pause = Math.min(pause * 2, MAX_PREVIEW_POLL_MS);
+  }
+}
+
+function settingsView(
+  settings: Awaited<ReturnType<typeof readExperienceSettings>>,
+): ExperienceSettings {
+  return {
+    enabled: settings.enabled,
+    mode: settings.mode,
+    curatorModel: settings.curatorModel,
+    embeddingModel: settings.embeddingModel,
+    updatedAt: settings.updatedAt?.toISOString() ?? null,
+  };
 }

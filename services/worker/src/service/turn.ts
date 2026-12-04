@@ -19,8 +19,10 @@ import {
 import type { TenantContext } from "@kerby/db";
 import { holdsRun, type RunContext, type TaskParams } from "@kerby/durable";
 import { notifyDispatchers } from "@kerby/events";
+import { recordLessonEffect, recordLessonUses } from "@kerby/experience";
 import { alert, errorFields, log } from "@kerby/observability";
 import type { WorkerDeps } from "../types/index.ts";
+import { experienceForTurn, userText } from "./experience.ts";
 import { checkUserMessage, guardToolCall } from "./guardrails.ts";
 import { enqueueIndexing } from "./indexing.ts";
 import { interruptedResult, turnTools } from "./tools.ts";
@@ -101,10 +103,25 @@ export async function runTurn(
   if (!conversation) throw new Error(`conversation ${conversationId} does not exist`);
   await recordTurnStarted(ctx, conversation, params.seq);
   await notifyDispatchers(deps.control, ctx.tenantId);
+  /** The lessons this turn actually injects; empty when injection is off, in shadow, or nothing matched. */
+  let injectedLessonIds: readonly string[] = [];
   /** The turn's one outcome; a run that lost its task records nothing (the fence is inside). */
   const finish = async (outcome: TurnOutcome): Promise<void> => {
-    await recordTurnOutcome(ctx, { conversation, seq: params.seq, run, outcome });
+    const recorded = await recordTurnOutcome(ctx, { conversation, seq: params.seq, run, outcome });
     await notifyDispatchers(deps.control, ctx.tenantId);
+    // A blocked turn never showed the model its block, so it says nothing about the lessons' effect. A step, so a
+    // retried turn counts its outcome once (Plan 0008 E4).
+    if (recorded && injectedLessonIds.length > 0 && outcome.type !== "blocked") {
+      const effect = outcome.type === "completed" ? "win" : "loss";
+      try {
+        await run.step("experience:effect", () =>
+          recordLessonEffect(ctx.db, injectedLessonIds, effect),
+        );
+      } catch (error) {
+        // Bookkeeping never fails an answer that was already recorded.
+        log("warn", "could not record a lesson's effect", errorFields(error));
+      }
+    }
   };
 
   // Rehydrate: the newest whole turns that fit the history budget, and the position of the next message.
@@ -176,33 +193,6 @@ export async function runTurn(
   const scrub = (text: string): string =>
     tools.scrub(apiKey ? text.replaceAll(apiKey, "[redacted]") : text);
 
-  const agentRun: AgentRun = {
-    system: conversation.system,
-    model: conversation.model,
-    ...(apiKey === undefined ? {} : { apiKey }),
-    history: history.messages.map((s) => s.message),
-    tools: tools.specs,
-    // The only way a tool runs: an Absurd step keyed by the call id, so a retried turn gets the stored result and
-    // does not repeat a side effect. `recordToolExecution` counts real runs inside the step: a second one means an
-    // earlier attempt began this call and never stored its result, so a write tool is reported, not run again.
-    executeTool: (call, signal): Promise<ToolResult> =>
-      run.step(`tool:${call.id}`, async () => {
-        // A guardrail that stops the call answers in the tool's place: the model reads why, and the tool never runs.
-        const stopped = await guardToolCall(deps, ctx.tenantId, conversation, call, signal);
-        if (stopped) return stopped;
-        await tools.prepare(call.name, signal);
-        const runs = await recordToolExecution(ctx.db, {
-          conversationId,
-          callId: call.id,
-          name: call.name,
-        });
-        if (runs > 1 && !tools.repeatable(call.name)) return interruptedResult(call.name);
-        return tools.execute(call, signal);
-      }),
-    readBlob: async (blobId) => (await deps.blobs.get(ctx, blobId)).body,
-    signal: run.signal,
-  };
-
   const trace = new TraceRecorder(ctx, deps.blobs, conversationId, run);
   try {
     // Guardrails on the user message come first: nothing is sent to the model, or paid for, until it has passed.
@@ -250,6 +240,72 @@ export async function runTurn(
       log("info", "message blocked by guardrails", { guardrails: verdict.by.length });
       return;
     }
+
+    // Experience injection (ADR 0026, Plan 0008 E4): after the message passed its guardrails, before the run is built.
+    // The turn's own user text is the query; scope comes from the conversation, and the block is bounded by its budget.
+    // A blocked or missing message never reaches an embedding provider. Retrieval failure leaves the turn untouched.
+    const userMessage = history.messages.find((stored) => stored.seq === params.seq)?.message;
+    const experience = userMessage
+      ? await experienceForTurn(
+          deps,
+          ctx,
+          conversation,
+          userText(userMessage),
+          run.signal,
+          `experience:${conversationId}:${params.seq}`,
+        )
+      : { enabled: false, mode: "shadow" as const, block: "", lessons: [] };
+    let system = conversation.system;
+    if (experience.enabled && experience.block !== "") {
+      if (experience.mode === "shadow") {
+        // What would have been injected, by id and size only: the shadow turn's messages stay identical to today's.
+        log("info", "experience shadow: the block was not injected", {
+          conversationId,
+          lessonIds: experience.lessons.map((lesson) => lesson.id).join(","),
+          characters: experience.block.length,
+        });
+      } else {
+        system =
+          conversation.system === ""
+            ? experience.block
+            : `${conversation.system}\n\n${experience.block}`;
+        injectedLessonIds = experience.lessons.map((lesson) => lesson.id);
+        try {
+          // A step, so a retried turn counts its uses once.
+          await run.step("experience:uses", () => recordLessonUses(ctx.db, injectedLessonIds));
+        } catch (error) {
+          log("warn", "could not count a lesson's use", errorFields(error));
+        }
+      }
+    }
+
+    const agentRun: AgentRun = {
+      system,
+      model: conversation.model,
+      ...(apiKey === undefined ? {} : { apiKey }),
+      history: history.messages.map((s) => s.message),
+      tools: tools.specs,
+      // The only way a tool runs: an Absurd step keyed by the call id, so a retried turn gets the stored result and
+      // does not repeat a side effect. `recordToolExecution` counts real runs inside the step: a second one means an
+      // earlier attempt began this call and never stored its result, so a write tool is reported, not run again.
+      executeTool: (call, signal): Promise<ToolResult> =>
+        run.step(`tool:${call.id}`, async () => {
+          // A guardrail that stops the call answers in the tool's place: the model reads why, and the tool never runs.
+          const stopped = await guardToolCall(deps, ctx.tenantId, conversation, call, signal);
+          if (stopped) return stopped;
+          await tools.prepare(call.name, signal);
+          const runs = await recordToolExecution(ctx.db, {
+            conversationId,
+            callId: call.id,
+            name: call.name,
+          });
+          if (runs > 1 && !tools.repeatable(call.name)) return interruptedResult(call.name);
+          return tools.execute(call, signal);
+        }),
+      readBlob: async (blobId) => (await deps.blobs.get(ctx, blobId)).body,
+      signal: run.signal,
+    };
+
     let refused = false;
     for await (const event of deps.runtime.run(agentRun)) {
       if (event.type !== "message_end") {

@@ -31,6 +31,11 @@ export const EvidenceKindSchema = z.enum(["adopted", "contrast", "application"])
 /** @public How one observation supports a lesson. */
 export type EvidenceKind = z.infer<typeof EvidenceKindSchema>;
 
+/** @public How a tenant applies the live lessons: `shadow` records what would be injected, `inject` appends them (Plan 0008 E4). */
+export const ExperienceModeSchema = z.enum(["shadow", "inject"]);
+/** @public Experience injection mode. */
+export type ExperienceMode = z.infer<typeof ExperienceModeSchema>;
+
 /** @public Why a person refused a proposal; the rejection keeps the reason beside the retired row. */
 export const RejectLessonReasonSchema = z.enum([
   "too_generic",
@@ -190,3 +195,54 @@ export const ReflectRequestSchema = z.strictObject({
   seq: z.number().int().positive(),
 });
 export type ReflectRequest = z.infer<typeof ReflectRequestSchema>;
+
+/**
+ * The tenant's experience settings: off until a person turns it on, and then either shadow (log what would be injected)
+ * or inject (Plan 0008 E4).
+ */
+export const ExperienceSettingsSchema = z.object({
+  enabled: z.boolean(),
+  mode: ExperienceModeSchema,
+  /** The curator model a reflection uses; null: the conversation's own model. */
+  curatorModel: z.string().nullable(),
+  /** The model lesson cues are embedded with; null: keyword-only matching. */
+  embeddingModel: z.string().nullable(),
+  updatedAt: Timestamp.nullable(),
+});
+export type ExperienceSettings = z.infer<typeof ExperienceSettingsSchema>;
+
+/** `PUT /v1/experience/settings`: a person turns injection on or off and chooses shadow or inject. */
+export const UpdateExperienceSettingsRequestSchema = z
+  .strictObject({
+    enabled: z.boolean(),
+    mode: ExperienceModeSchema,
+  })
+  .partial()
+  .refine((patch) => Object.keys(patch).length > 0, "name at least one field to change");
+export type UpdateExperienceSettingsRequest = z.infer<typeof UpdateExperienceSettingsRequestSchema>;
+
+/** `GET /v1/experience/preview?conversationId=...`: what the next turn of this conversation would see. */
+export const ExperiencePreviewQuerySchema = z.object({
+  conversationId: z.uuid(),
+});
+export type ExperiencePreviewQuery = z.infer<typeof ExperiencePreviewQuerySchema>;
+
+/** One lesson line in the preview block, with the id the console links to. */
+const ExperiencePreviewLessonSchema = z.object({
+  id: z.uuid(),
+  line: z.string(),
+});
+
+/** @public The exact block a turn would receive, whether or not injection is enabled now (Plan 0008 E4). */
+export const ExperiencePreviewSchema = z.object({
+  conversationId: z.uuid(),
+  /** The user message the preview is for: the conversation's newest, the one the next turn answers. */
+  seq: z.number().int().positive(),
+  enabled: z.boolean(),
+  mode: ExperienceModeSchema,
+  /** The block's character count: what the budget bounds. */
+  characters: z.number().int().nonnegative(),
+  block: z.string(),
+  lessons: z.array(ExperiencePreviewLessonSchema),
+});
+export type ExperiencePreview = z.infer<typeof ExperiencePreviewSchema>;

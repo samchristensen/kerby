@@ -83,17 +83,17 @@ setting. E5 measures it.
 
 ### E4 Injection (turns it on)
 
-- [ ] `experience_settings { enabled, mode }` (`shadow` or `inject`) behind `GET`/`PUT /v1/experience/settings`
+- [x] `experience_settings { enabled, mode }` (`shadow` or `inject`) behind `GET`/`PUT /v1/experience/settings`
   (scope `admin`, audited). Default `enabled` false.
-- [ ] `runTurn` (`services/worker/src/service/turn.ts`): before building the `AgentRun`, resolve the scope from the
+- [x] `runTurn` (`services/worker/src/service/turn.ts`): before building the `AgentRun`, resolve the scope from the
   conversation (`prompt_name`, `external_user_id`), embed the turn's user text, `matchLessons`, and append the block to
   `system` under a hard budget (`EXPERIENCE_BUDGET_CHARS`, default 1 200): one line per lesson,
   `[kind · component] cue → lesson`. In `shadow`, log the block's lesson ids and length and inject nothing.
-- [ ] `GET /v1/experience/preview` returns the exact block for the current lessons of a conversation, with its character
+- [x] `GET /v1/experience/preview` returns the exact block for the current lessons of a conversation, with its character
   count, for the console's "what the agent will see".
-- [ ] Effect counters: a lesson injected into a turn increments `uses`; the turn's outcome (or a chat's thumbs) increments
+- [x] Effect counters: a lesson injected into a turn increments `uses`; the turn's outcome (or a chat's thumbs) increments
   `wins` or `losses`. Do not show a rate below ten uses.
-- [ ] Tests: injection is the lesson block and nothing else; the budget drops whole lines, never half a line; a
+- [x] Tests: injection is the lesson block and nothing else; the budget drops whole lines, never half a line; a
   `proposed` lesson never appears; shadow writes no message difference; a turn with no lessons is byte-identical to
   before.
 
@@ -152,3 +152,16 @@ between installs or tenants, an ANN index (ADR 0021's trigger), and any change t
   without a request, accept moved one to the library and updated both badges, search and the reason-filtered reject
   moved the other to Retired, and the chat's reflect button polled the task the worker claimed (the dev fake model
   cannot answer the curator prompt, as in E2).
+- 2026-12-04 E4: injection is live behind `experience_settings` (`enabled` false, `mode` shadow/inject) at
+  `GET|PUT /v1/experience/settings` (admin, audited). `runTurn` resolves the conversation's scopes, embeds its user text
+  with the model a reflection remembered in `experience_settings` (keyword-only without one), matches live in-scope
+  lessons under the 1 200-character budget,
+  and appends only the formatted lines after the user-message guardrails, before the `AgentRun` is built; a retrieval
+  failure logs and leaves the turn untouched (`services/worker/src/service/experience.ts`). Shadow logs ids and length
+  and injects nothing. `uses` and the outcome's `wins`/`losses` are counted inside Absurd steps, so a retried turn
+  counts once; the case file shows a rate only from ten uses. `GET /v1/experience/preview` asks a worker
+  `preview-experience` task (the interactive `search` lane, since only a worker opens the embedding key) for the exact
+  block and its character count. `make check` and `make test` green (758 tests); on a fresh Compose project
+  (`kerby-e4`) preview returned the 129-character lesson line with injection off, inject counted one use and one win,
+  shadow logged the same line and counted nothing, a proposed lesson stayed out of the block, and the control audit
+  held both settings PUTs.

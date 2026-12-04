@@ -85,10 +85,7 @@ export default async function LessonPage({
                       ? "1 observation"
                       : `${lesson.evidence.length} observations`,
                 },
-                {
-                  term: "Effect",
-                  value: `${lesson.uses} uses · ${lesson.wins} wins · ${lesson.losses} losses`,
-                },
+                { term: "Effect", value: effectOf(lesson) },
                 { term: "Created", value: formatDateTime(lesson.createdAt) },
                 { term: "Updated", value: formatDateTime(lesson.updatedAt) },
                 {
@@ -157,6 +154,18 @@ export default async function LessonPage({
       </div>
     </MemoryShell>
   );
+}
+
+/** Uses before a win rate means anything (packages/experience `MIN_EFFECT_USES`, Plan 0008 E4). */
+const MIN_EFFECT_USES = 10;
+
+/** Counts always; a rate only once the sample can say something (Plan 0008 E4). */
+function effectOf(lesson: { uses: number; wins: number; losses: number }): string {
+  const counts = `${lesson.uses} uses · ${lesson.wins} wins · ${lesson.losses} losses`;
+  if (lesson.uses < MIN_EFFECT_USES) return `${counts} · too few uses to show a rate`;
+  const decided = lesson.wins + lesson.losses;
+  if (decided === 0) return `${counts} · no decided outcomes yet`;
+  return `${counts} · ${Math.round((lesson.wins / decided) * 100)}% helped`;
 }
 
 function SupersededLink({ id }: { id: string }) {

@@ -99,6 +99,11 @@ export class NotFoundError extends Error {
   override name = "NotFoundError";
 }
 
+/** A worker could not build the experience preview in time, or its result was malformed (Plan 0008 E4). */
+export class ExperiencePreviewUnavailableError extends Error {
+  override name = "ExperiencePreviewUnavailableError";
+}
+
 /** A reflection named a seq that is not a user message, or no such turn: nothing to reflect on (ADR 0026). */
 export class InvalidReflectionTargetError extends Error {
   override name = "InvalidReflectionTargetError";

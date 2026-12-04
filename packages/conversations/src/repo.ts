@@ -247,6 +247,18 @@ export async function listMessageRows(
   return rows.map(fromMessageRow);
 }
 
+/** The newest user message's seq, if the conversation has one: the turn `preview-experience` describes (Plan 0008 E4). */
+export async function latestUserSeq(
+  db: TenantQueryable,
+  conversationId: string,
+): Promise<number | undefined> {
+  const { rows } = await db.query<{ seq: number }>(
+    "select seq from messages where conversation_id = $1 and role = 'user' and blocked_by is null order by seq desc limit 1",
+    [conversationId],
+  );
+  return rows[0]?.seq;
+}
+
 /** Every index row of a conversation with its body's size, newest first: what a history budget is cut from. */
 export async function listMessageRowsNewestFirst(
   db: TenantQueryable,
