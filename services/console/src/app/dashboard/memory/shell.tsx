@@ -53,7 +53,19 @@ export async function MemoryShell({
             href="/dashboard/memory/effect"
             className="text-xs font-medium text-brand-text hover:underline"
           >
-            Effect →
+            Effect
+          </Link>
+          <Link
+            href="/dashboard/memory/tools"
+            className="text-xs font-medium text-brand-text hover:underline"
+          >
+            Tools proposed
+          </Link>
+          <Link
+            href="/dashboard/memory/settings"
+            className="text-xs font-medium text-brand-text hover:underline"
+          >
+            Settings
           </Link>
         </span>
       }

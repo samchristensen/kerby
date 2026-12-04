@@ -92,21 +92,21 @@ depend on it and can start at once.
 
 - [x] When a lesson learned from a failed eval case goes live (new or refined), spawn a one-case eval run against the same
   target and record a `measured` event with the outcome before and after.
-- [ ] The case file can start a full-suite run with the lesson live and links the run on the timeline.
+- [x] The case file can start a full-suite run with the lesson live and links the run on the timeline.
 - [x] Tests: a lesson that fixes its case records `failed → passed`; one that does not records `failed → failed`.
 
 ### R5 The console
 
-- [ ] Chat turn: the lessons it saw (linked, with revision), the reflection decision (class, rate, sampled), and a link to
+- [x] Chat turn: the lessons it saw (linked, with revision), the reflection decision (class, rate, sampled), and a link to
   the reflection conversation. The "reflected" marker comes from the read model, not client state.
-- [ ] Reflection conversation: each `propose_lesson` round with the curator's decision, direction, rationale, lint and
+- [x] Reflection conversation: each `propose_lesson` round with the curator's decision, direction, rationale, lint and
   firing facts inline.
-- [ ] Lesson case file: the event timeline (with before/after), evidence, `observations`, measured effect, and the
+- [x] Lesson case file: the event timeline (with before/after), evidence, `observations`, measured effect, and the
   reflections that observed it; a pending revision is accepted or rejected there.
-- [ ] Tool proposals list; Reflection settings (switch, rates, per-prompt overrides, approval, reflector and curator
+- [x] Tool proposals list; Reflection settings (switch, rates, per-prompt overrides, approval, reflector and curator
   model and reasoning, `min_similarity`); the effect view gains reflection cost per day and the decision counts per
   class.
-- [ ] Tests: console service against a stubbed api for each; the pages render a timeline and a reflection with two rounds.
+- [x] Tests: console service against a stubbed api for each; the pages render a timeline and a reflection with two rounds.
 
 ### R6 Proof on a real stack
 
@@ -170,3 +170,17 @@ retiring probe replay and ablation (they stay until evals have measured enough t
   lands with R5's case file. Accepting a pending revision measures too once R5 adds its route. Observed on the Compose stack: `POST .../measure` on a live
   lesson with evidence from the failed `echoes` case ran the suite with the lesson injected (mode `inject`, injection
   off), wrote one `measured` event with the totals, and sampled none of its cases.
+- 2026-12-04 R5 done. New api routes (scope `admin`): `GET /v1/experience/conversations/:id/turns` (each turn's lessons
+  with revision and cue, its decision, its reflection: the chat's markers come from here) and `.../:id/rounds`; `GET
+  /v1/experience/lessons/:id/reflections` and `.../runs`; `POST .../lessons/:id/revisions/:revision/accept|reject`
+  (accept embeds the new cue and measures it on its case); `GET /v1/experience/tool-proposals`; `GET|PUT|DELETE
+  /v1/experience/reflection-overrides[/:prompt]`; the effect view gains decisions per class and reflection cost per day
+  (usage rows keyed `curator:*` or by a reflection conversation, read from control, so `kerby_app` now reads `usage`:
+  `control/0011`, with a role test). The lesson view carries the pending revision's text. Console: a chat turn shows
+  its lessons, decision and reflection; a reflection shows its source and each round under its `propose_lesson` call;
+  eval and reflection conversations have no composer; the case file shows the pending refinement (accept or reject),
+  measured effect with "Run the suite with this lesson live" (R4's second box), the reflections that recorded it and
+  the timeline; Memory links Tools proposed and Settings (switch, rates in percent, approval, both agents' model and
+  reasoning, the floor, per-prompt rates). Observed in a browser on the Compose stack: the chat turn's markers, the
+  reflection page, a suite run started from the case file, a refinement accepted there (timeline diff, then the re-run's
+  `failed → failed`), settings saved, the effect view's cost and sampling.

@@ -2,6 +2,7 @@ import type {
   AvailableTool,
   ConversationKind,
   ConversationSummary,
+  CurationRound,
   DeliveryAttempt,
   EvalCaseInput,
   EvalRun,
@@ -11,12 +12,15 @@ import type {
   ExperienceAblation,
   ExperienceEffect,
   ExperienceProbe,
+  ExperienceSettings,
   GetConversationResponse,
   Judgment,
   Lesson,
   LessonComponent,
   LessonCounts,
+  LessonEvent,
   LessonKind,
+  LessonReflection,
   LessonStatus,
   LessonSummary,
   Limits,
@@ -29,13 +33,16 @@ import type {
   PromptVariable,
   PromptVersion,
   PromptVersionSummary,
+  ReflectionOverride,
   Scope,
   SearchHit,
   SearchResponse,
   SearchSettings,
   Subscription,
+  ToolProposal,
   ToolServer,
   ToolServerSummary,
+  TurnExperience,
   UpdateToolRequest,
 } from "@kerby/contracts";
 import type { ControlDb } from "@kerby/db";
@@ -186,6 +193,8 @@ export type ChatView = ChatStatus & {
   id: string;
   /** `chat`, or an eval case's or a reflection's conversation (ADR 0027, 0028). */
   kind: ConversationKind;
+  /** A reflection's source turn; null for any other kind. */
+  reflects: { conversationId: string; seq: number } | null;
   title: string | null;
   model: string;
   system: string;
@@ -466,6 +475,46 @@ export type ConsoleService = {
   ): Promise<{ ok: true; id: string } | FormFailure>;
   /** One ablation's state for the effect view's poll; undefined when the tenant has no such task. */
   ablation(access: ChatAccess, id: string): Promise<ExperienceAblation | undefined>;
+
+  // The reflection loop (ADR 0028), read from the api: what each turn saw and decided, each reflection's rounds with
+  // the curator, a lesson's history, tool proposals and the reflection settings.
+  /** Every turn of a conversation the loop touched: its lessons, its sampling decision and its reflection. */
+  turnExperience(access: ChatAccess, conversationId: string): Promise<TurnExperience[]>;
+  /** A reflection conversation's rounds with the curator, first to last. */
+  curationRounds(access: ChatAccess, conversationId: string): Promise<CurationRound[]>;
+  /** A lesson's timeline, the reflections that recorded it and the eval runs that measured it. */
+  lessonHistory(
+    access: ChatAccess,
+    id: string,
+  ): Promise<
+    { events: LessonEvent[]; reflections: LessonReflection[]; runs: EvalRun[] } | undefined
+  >;
+  /** Accept or reject the refinement waiting on a lesson, by the revision the person saw. */
+  decideRevision(
+    access: ChatAccess,
+    id: string,
+    revision: number,
+    accept: boolean,
+  ): Promise<{ ok: true; lesson: MemoryLessonView } | FormFailure>;
+  /** Run the whole suite of the eval case a live lesson came from, with the lesson live. */
+  measureLesson(access: ChatAccess, id: string): Promise<{ ok: true; runId: string } | FormFailure>;
+  /** Tools the reflector says would have helped, newest first. */
+  toolProposals(access: ChatAccess): Promise<ToolProposal[]>;
+  /** The reflection and injection settings, and the prompts with rates of their own. */
+  reflectionSettings(
+    access: ChatAccess,
+  ): Promise<{ settings: ExperienceSettings; overrides: ReflectionOverride[] }>;
+  /**
+   * Change the reflection settings from the form: `reflectionEnabled`, `approval`, the three rates in percent,
+   * `minSimilarity`, and the reflector's and curator's model (empty: the conversation's own) and reasoning.
+   */
+  saveReflectionSettings(
+    access: ChatAccess,
+    form: FormInput,
+  ): Promise<{ ok: true; settings: ExperienceSettings } | FormFailure>;
+  /** A chat prompt's own rates (form: `prompt`, the three rates in percent), or `clear` to drop them. */
+  setReflectionOverride(access: ChatAccess, form: FormInput): Promise<{ ok: true } | FormFailure>;
+  clearReflectionOverride(access: ChatAccess, prompt: string): Promise<{ ok: true } | FormFailure>;
 
   // The Studio (ADR 0017): prompts and decision models, through the api with the person's session token.
   /** Every prompt of the tenant, by name; of one kind when `kind` is given. */

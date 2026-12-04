@@ -97,7 +97,7 @@ export {
   readToolCredential,
   updateToolCredential,
 } from "./tool-credentials.ts";
-export { recordUsage } from "./usage.ts";
+export { readUsageByDay, recordUsage } from "./usage.ts";
 export {
   hintTenantWork,
   listDueTenants,

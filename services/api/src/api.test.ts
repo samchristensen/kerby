@@ -11,6 +11,7 @@ import type {
   Scope,
 } from "@kerby/contracts";
 import {
+  ConversationExperienceResponseSchema,
   EvalRunWithResultsSchema,
   EvalSuiteSchema,
   ExperienceEffectSchema,
@@ -18,6 +19,7 @@ import {
   ExperienceSettingsSchema,
   LessonSchema,
   ListAvailableToolsResponseSchema,
+  ListCurationRoundsResponseSchema,
   ListIntegrationsResponseSchema,
   ListLessonEventsResponseSchema,
   ListLessonsResponseSchema,
@@ -41,6 +43,7 @@ import {
   insertTenant,
   readModelKey,
   readToolCredential,
+  recordUsage,
   revokeApiKey,
   setTenantStatus,
 } from "@kerby/control-plane";
@@ -53,8 +56,12 @@ import { createEgressFetch } from "@kerby/egress";
 import { recordResult } from "@kerby/evals";
 import {
   formatLessonLine,
+  recordCurationRound,
   recordReflection,
+  recordReflectionDecision,
+  recordToolProposal,
   recordTurnExperience,
+  refineLesson,
   retireLesson,
   setLessonEmbedding,
   type UpsertLessonInput,
@@ -2709,6 +2716,232 @@ describe("experience effect and evaluation over http", () => {
     await completeTurnWith(t.ctx, h.blobs, conversation.id, [assistant("done")]);
     return { id: conversation.id, seq: 1 };
   }
+
+  it("shows a turn's lessons, decision and reflection, its rounds, and decides a waiting refinement", async () => {
+    const h = await harness();
+    const t = await h.tenant("acme");
+    const turn = await finished(h, t);
+    const { lesson } = await upsertLesson(t.ctx.db, lessonBody(turn.id));
+    await recordTurnExperience(t.ctx.db, {
+      conversationId: turn.id,
+      seq: 1,
+      mode: "inject",
+      lessons: [{ id: lesson.id, revision: 1 }],
+      block: "block",
+    });
+    await recordReflectionDecision(t.ctx.db, {
+      conversationId: turn.id,
+      seq: 1,
+      class: "signal",
+      rate: 1,
+      draw: 0.25,
+      sampled: true,
+      promptName: null,
+    });
+    const reflection = await insertConversation(t.ctx.db, {
+      integrationId: null,
+      kind: "reflection",
+      reflects: { conversationId: turn.id, seq: 1 },
+      model: "faux/faux-1",
+      system: "reflect",
+    });
+    await recordReflection(t.ctx.db, {
+      conversationId: turn.id,
+      seq: 1,
+      outcome: "recorded",
+      lessonId: lesson.id,
+      reflectionConversationId: reflection.id,
+    });
+    const round = {
+      reflectionConversationId: reflection.id,
+      proposal: { cue: "a customer cancels", lesson: "check the plan" },
+      lint: [{ code: "too_specific", field: "cue", message: "names a date" }],
+      nearest: [],
+      firing: { sampled: 10, matched: 1, examples: [] },
+      direction: null,
+      question: null,
+      action: null,
+      lessonId: null,
+      accepted: null,
+      rationale: null,
+    };
+    await recordCurationRound(t.ctx.db, {
+      ...round,
+      round: 1,
+      callId: "c1",
+      decision: "ask",
+      direction: "narrow",
+      question: "Without the date?",
+    });
+    await recordCurationRound(t.ctx.db, {
+      ...round,
+      round: 2,
+      callId: "c2",
+      decision: "accept",
+      action: "new",
+      lessonId: lesson.id,
+      rationale: "fires on cancellations",
+    });
+    await recordToolProposal(t.ctx.db, {
+      reflectionConversationId: reflection.id,
+      callId: "c3",
+      name: "lookup_plan",
+      purpose: "Read a plan.",
+      inputs: {},
+      evidence: "it guessed",
+    });
+
+    const turns = await h.call(t.secret, "GET", `/v1/experience/conversations/${turn.id}/turns`);
+    expect(ConversationExperienceResponseSchema.parse(await turns.json()).turns).toEqual([
+      {
+        seq: 1,
+        injection: { mode: "inject", lessons: [{ id: lesson.id, revision: 1, cue: lesson.cue }] },
+        decision: {
+          class: "signal",
+          rate: 1,
+          draw: 0.25,
+          sampled: true,
+          createdAt: expect.any(String),
+        },
+        reflection: expect.objectContaining({
+          outcome: "recorded",
+          reflectionConversationId: reflection.id,
+        }),
+      },
+    ]);
+    const rounds = await h.call(
+      t.secret,
+      "GET",
+      `/v1/experience/conversations/${reflection.id}/rounds`,
+    );
+    expect(
+      ListCurationRoundsResponseSchema.parse(await rounds.json()).rounds.map((r) => [
+        r.round,
+        r.decision,
+        r.direction,
+      ]),
+    ).toEqual([
+      [1, "ask", "narrow"],
+      [2, "accept", null],
+    ]);
+    const observed = await h.call(
+      t.secret,
+      "GET",
+      `/v1/experience/lessons/${lesson.id}/reflections`,
+    );
+    expect(((await observed.json()) as { reflections: unknown[] }).reflections).toEqual([
+      expect.objectContaining({
+        conversationId: turn.id,
+        seq: 1,
+        reflectionConversationId: reflection.id,
+      }),
+    ]);
+    expect(
+      await (await h.call(t.secret, "GET", `/v1/experience/lessons/${lesson.id}/runs`)).json(),
+    ).toEqual({
+      runs: [],
+    });
+    const proposals = await h.call(t.secret, "GET", "/v1/experience/tool-proposals");
+    expect(await proposals.json()).toMatchObject({ proposals: [{ name: "lookup_plan" }] });
+
+    // A refinement waits with its text; a reject drops it, an accept of the next makes it the text.
+    const refine = (text: string) =>
+      refineLesson(
+        t.ctx.db,
+        lesson.id,
+        { ...lessonBody(turn.id), lesson: text },
+        {
+          approval: "human",
+          actor: "system",
+          evidence: { conversationId: turn.id, seq: 1, kind: "contrast" },
+        },
+      );
+    await refine("Check the plan first; only a monthly plan is refunded.");
+    const waiting = LessonSchema.parse(
+      await (await h.call(t.secret, "GET", `/v1/experience/lessons/${lesson.id}`)).json(),
+    );
+    expect(waiting).toMatchObject({
+      pendingRevision: 2,
+      lesson: lesson.lesson,
+      pending: { lesson: "Check the plan first; only a monthly plan is refunded." },
+    });
+    const decide = (revision: number, verdict: string) =>
+      h.call(
+        t.secret,
+        "POST",
+        `/v1/experience/lessons/${lesson.id}/revisions/${revision}/${verdict}`,
+      );
+    expect(await decide(2, "reject").then((r) => r.json())).toMatchObject({
+      pendingRevision: null,
+      pending: null,
+    });
+    await refine("Check the plan first; annual plans are not refunded.");
+    expect((await decide(3, "accept")).status).toBe(409);
+    expect(await decide(2, "accept").then((r) => r.json())).toMatchObject({
+      revision: 2,
+      lesson: "Check the plan first; annual plans are not refunded.",
+      pendingRevision: null,
+    });
+
+    // Reflection's spend and the decisions per class, in the effect view.
+    await recordUsage(h.control.db, {
+      tenantId: t.id,
+      dedupeKey: `${reflection.id}:2`,
+      model: "faux/faux-1",
+      inputTokens: 100,
+      outputTokens: 10,
+      costUsd: 0.5,
+    });
+    await recordUsage(h.control.db, {
+      tenantId: t.id,
+      dedupeKey: `curator:${reflection.id}:c2:1:1`,
+      model: "faux/faux-1",
+      inputTokens: 50,
+      outputTokens: 5,
+      costUsd: 0.25,
+    });
+    await recordUsage(h.control.db, {
+      tenantId: t.id,
+      dedupeKey: `${turn.id}:2`,
+      model: "faux/faux-1",
+      inputTokens: 1000,
+      outputTokens: 100,
+      costUsd: 9,
+    });
+    const effect = ExperienceEffectSchema.parse(
+      await (await h.call(t.secret, "GET", "/v1/experience/effect")).json(),
+    );
+    expect(effect.reflection.decisions).toEqual([{ class: "signal", decided: 1, sampled: 1 }]);
+    expect(effect.reflection.cost).toEqual([
+      { day: expect.any(String), inputTokens: 150, outputTokens: 15, costUsd: 0.75 },
+    ]);
+  });
+
+  it("sets, lists and clears a chat prompt's own reflection rates", async () => {
+    const h = await harness();
+    const t = await h.tenant("acme");
+    const rates = { failedCheckRate: 1, signalRate: 0.5, passedRate: 0.1 };
+    const put = (name: string) =>
+      h.call(t.secret, "PUT", `/v1/experience/reflection-overrides/${name}`, rates);
+    expect((await put("support")).status).toBe(404);
+    await h.call(t.secret, "POST", "/v1/prompts", { name: "support", kind: "chat" });
+    expect(await (await put("support")).json()).toEqual({ promptName: "support", ...rates });
+    expect(
+      (
+        await h.call(t.secret, "PUT", "/v1/experience/reflection-overrides/support", {
+          signalRate: 2,
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      await (await h.call(t.secret, "GET", "/v1/experience/reflection-overrides")).json(),
+    ).toEqual({
+      overrides: [{ promptName: "support", ...rates }],
+    });
+    const clear = () => h.call(t.secret, "DELETE", "/v1/experience/reflection-overrides/support");
+    expect((await clear()).status).toBe(204);
+    expect((await clear()).status).toBe(404);
+  });
 
   it("reports how reflections ended, injection, stale lessons and refinements waiting", async () => {
     const h = await harness();

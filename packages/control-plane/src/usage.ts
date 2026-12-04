@@ -31,3 +31,45 @@ export async function recordUsage(db: ControlQueryable, entry: UsageEntry): Prom
   );
   return rowCount === 1;
 }
+
+/** One day's usage, as the effect view charts it. */
+export type UsageDay = {
+  /** `YYYY-MM-DD`, UTC. */
+  day: string;
+  inputTokens: number;
+  outputTokens: number;
+  /** Null when no row of the day carried a cost. */
+  costUsd: number | null;
+};
+
+/**
+ * A tenant's usage per day since `since`, of the rows whose dedupe key begins `<head>:` for one of `heads` (a key's
+ * first segment names what spent it: `curator`, a conversation id, ...).
+ */
+export async function readUsageByDay(
+  db: ControlQueryable,
+  tenantId: string,
+  filter: { since: Date; heads: readonly string[] },
+): Promise<UsageDay[]> {
+  if (filter.heads.length === 0) return [];
+  const { rows } = await db.query<{
+    day: string;
+    input_tokens: string;
+    output_tokens: string;
+    cost_usd: string | null;
+  }>(
+    `select to_char(date_trunc('day', at at time zone 'UTC'), 'YYYY-MM-DD') as day,
+            sum(input_tokens) as input_tokens, sum(output_tokens) as output_tokens, sum(cost_usd) as cost_usd
+       from usage
+      where tenant_id = $1 and at >= $2 and split_part(dedupe_key, ':', 1) = any($3::text[])
+      group by 1
+      order by 1`,
+    [tenantId, filter.since, filter.heads],
+  );
+  return rows.map((row) => ({
+    day: row.day,
+    inputTokens: Number(row.input_tokens),
+    outputTokens: Number(row.output_tokens),
+    costUsd: row.cost_usd === null ? null : Number(row.cost_usd),
+  }));
+}

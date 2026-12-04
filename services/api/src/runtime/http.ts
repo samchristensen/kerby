@@ -27,6 +27,7 @@ import {
   PromptVersionParamSchema,
   PublishPromptRequestSchema,
   PutModelKeyRequestSchema,
+  PutReflectionOverrideRequestSchema,
   PutSearchSettingsRequestSchema,
   PutToolCredentialRequestSchema,
   RedeliverRequestSchema,
@@ -144,17 +145,26 @@ import {
 import {
   ablateExperienceLesson,
   acceptExperienceLesson,
+  decideExperienceRevision,
+  deleteExperienceOverride,
+  getConversationExperience,
   getExperienceAblation,
   getExperienceEffect,
   getExperienceLesson,
   getExperienceProbe,
   getExperienceSettings,
   getReflection,
+  listConversationRounds,
   listExperienceLessonEvents,
+  listExperienceLessonReflections,
+  listExperienceLessonRuns,
   listExperienceLessons,
+  listExperienceOverrides,
+  listExperienceToolProposals,
   measureExperienceLesson,
   previewExperience,
   probeExperienceLesson,
+  putExperienceOverride,
   putExperienceSettings,
   reflectOnTurn,
   rejectExperienceLesson,
@@ -858,6 +868,152 @@ export function createApiApp(deps: ApiDeps): FetchHandler {
     ],
     [
       "GET",
+      "/v1/experience/conversations/:id/turns",
+      authed(
+        "GET /v1/experience/conversations/:id/turns",
+        "admin",
+        async (_request, params, principal) => {
+          const id = z.uuid().safeParse(params.id);
+          if (!id.success) throw new HttpError(404, "not_found", "conversation not found");
+          return json(
+            200,
+            await inTenant(principal, (ctx) => getConversationExperience(ctx, principal, id.data)),
+          );
+        },
+      ),
+    ],
+    [
+      "GET",
+      "/v1/experience/conversations/:id/rounds",
+      authed(
+        "GET /v1/experience/conversations/:id/rounds",
+        "admin",
+        async (_request, params, principal) => {
+          const id = z.uuid().safeParse(params.id);
+          if (!id.success) throw new HttpError(404, "not_found", "conversation not found");
+          return json(
+            200,
+            await inTenant(principal, (ctx) => listConversationRounds(ctx, principal, id.data)),
+          );
+        },
+      ),
+    ],
+    [
+      "GET",
+      "/v1/experience/lessons/:id/reflections",
+      authed(
+        "GET /v1/experience/lessons/:id/reflections",
+        "admin",
+        async (_request, params, principal) => {
+          const id = z.uuid().safeParse(params.id);
+          if (!id.success) throw new HttpError(404, "not_found", "lesson not found");
+          return json(
+            200,
+            await inTenant(principal, (ctx) => listExperienceLessonReflections(ctx, id.data)),
+          );
+        },
+      ),
+    ],
+    [
+      "GET",
+      "/v1/experience/lessons/:id/runs",
+      authed(
+        "GET /v1/experience/lessons/:id/runs",
+        "admin",
+        async (_request, params, principal) => {
+          const id = z.uuid().safeParse(params.id);
+          if (!id.success) throw new HttpError(404, "not_found", "lesson not found");
+          return json(
+            200,
+            await inTenant(principal, (ctx) => listExperienceLessonRuns(ctx, id.data)),
+          );
+        },
+      ),
+    ],
+    ...(["accept", "reject"] as const).map(
+      (verdict) =>
+        [
+          "POST",
+          `/v1/experience/lessons/:id/revisions/:revision/${verdict}`,
+          authed(
+            `POST /v1/experience/lessons/:id/revisions/:revision/${verdict}`,
+            "admin",
+            async (_request, params, principal) => {
+              const id = z.uuid().safeParse(params.id);
+              if (!id.success) throw new HttpError(404, "not_found", "lesson not found");
+              const revision = z.coerce.number().int().positive().safeParse(params.revision);
+              if (!revision.success) throw new HttpError(404, "not_found", "revision not found");
+              return json(
+                200,
+                await inTenant(principal, (ctx) =>
+                  decideExperienceRevision(
+                    deps,
+                    ctx,
+                    principal,
+                    id.data,
+                    revision.data,
+                    verdict === "accept",
+                  ),
+                ),
+              );
+            },
+          ),
+        ] as const,
+    ),
+    [
+      "GET",
+      "/v1/experience/tool-proposals",
+      authed("GET /v1/experience/tool-proposals", "admin", async (_request, _params, principal) =>
+        json(200, await inTenant(principal, (ctx) => listExperienceToolProposals(ctx))),
+      ),
+    ],
+    [
+      "GET",
+      "/v1/experience/reflection-overrides",
+      authed(
+        "GET /v1/experience/reflection-overrides",
+        "admin",
+        async (_request, _params, principal) =>
+          json(200, await inTenant(principal, (ctx) => listExperienceOverrides(ctx))),
+      ),
+    ],
+    [
+      "PUT",
+      "/v1/experience/reflection-overrides/:prompt",
+      authed(
+        "PUT /v1/experience/reflection-overrides/:prompt",
+        "admin",
+        async (request, params, principal) => {
+          const body = await readJson(request, PutReflectionOverrideRequestSchema, {
+            maxBytes: REFLECT_BODY_BYTES,
+          });
+          const prompt = params.prompt ?? "";
+          return json(
+            200,
+            await inTenant(principal, (ctx) =>
+              putExperienceOverride(deps, ctx, principal, prompt, body),
+            ),
+          );
+        },
+      ),
+    ],
+    [
+      "DELETE",
+      "/v1/experience/reflection-overrides/:prompt",
+      authed(
+        "DELETE /v1/experience/reflection-overrides/:prompt",
+        "admin",
+        async (_request, params, principal) => {
+          const prompt = params.prompt ?? "";
+          await inTenant(principal, (ctx) =>
+            deleteExperienceOverride(deps, ctx, principal, prompt),
+          );
+          return new Response(null, { status: 204 });
+        },
+      ),
+    ],
+    [
+      "GET",
       "/v1/experience/preview",
       authed("GET /v1/experience/preview", "admin", async (request, _params, principal) => {
         const query = ExperiencePreviewQuerySchema.safeParse(
@@ -882,7 +1038,7 @@ export function createApiApp(deps: ApiDeps): FetchHandler {
       "/v1/experience/effect",
       // The effect view is tenant-wide, like the library itself: scope `admin`.
       authed("GET /v1/experience/effect", "admin", async (_request, _params, principal) =>
-        json(200, await inTenant(principal, (ctx) => getExperienceEffect(ctx))),
+        json(200, await inTenant(principal, (ctx) => getExperienceEffect(deps, ctx))),
       ),
     ],
     [

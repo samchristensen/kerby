@@ -50,6 +50,7 @@ import {
   readConsoleSession,
   readModelKey,
   readTenantDbPassword,
+  readUsageByDay,
   readWakeupVersion,
   recordDeliveryFailure,
   recordDeliverySuccess,
@@ -360,6 +361,10 @@ describe("the limited app role (what api and worker connect as)", () => {
           outputTokens: 1,
         }),
       ).toBe(true);
+      // api: the effect view sums reflection's usage by day (ADR 0028)
+      expect(
+        await readUsageByDay(app, tenant.id, { since: new Date(0), heads: ["k"] }),
+      ).toMatchObject([{ inputTokens: 1, outputTokens: 1, costUsd: null }]);
       // api: hint a tenant's work and ring the doorbell; worker: list due tenants, read and settle the hint
       await hintTenantWork(app, tenant.id);
       expect((await listDueTenants(app)).map((t) => t.name)).toEqual(["acme"]);

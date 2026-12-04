@@ -439,7 +439,11 @@ describe("experience library", () => {
       pendingRevisions: [],
       staleDays: 30,
     };
-    expect(ExperienceEffectSchema.parse(effect)).toEqual(effect);
+    // An answer without reflection's numbers (an api before ADR 0028's console) reads as none.
+    expect(ExperienceEffectSchema.parse(effect)).toEqual({
+      ...effect,
+      reflection: { decisions: [], cost: [] },
+    });
     expect(
       ExperienceEffectSchema.safeParse({
         ...effect,
@@ -473,7 +477,7 @@ describe("experience library", () => {
   });
 
   it("round-trips a lesson with its evidence and refuses a bad scope or status", () => {
-    expect(LessonSchema.parse(lesson)).toEqual(lesson);
+    expect(LessonSchema.parse(lesson)).toEqual({ ...lesson, pending: null });
     expect(LessonSchema.safeParse({ ...lesson, scope: "team:support" }).success).toBe(false);
     expect(LessonSchema.safeParse({ ...lesson, status: "accepted" }).success).toBe(false);
     expect(LessonScopeSchema.safeParse("global").success).toBe(true);

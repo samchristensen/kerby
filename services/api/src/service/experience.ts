@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   type AblationRequest,
+  type ConversationExperienceResponse,
   type EvalRun,
   type ExperienceAblation,
   type ExperienceEffect,
@@ -17,31 +18,39 @@ import {
   type LessonCounts as LessonCountsView,
   type LessonEvent,
   type LessonEvidence as LessonEvidenceView,
+  type LessonReflection,
   type LessonSummary as LessonSummaryView,
   type Lesson as LessonView,
+  ListCurationRoundsResponseSchema,
   type ListLessonsQuery,
   type ListLessonsResponse,
   type ProbeLessonRequest,
+  type PutReflectionOverrideRequest,
+  type ReflectionOverride as ReflectionOverrideView,
   type ReflectRequest,
   ReflectRequestSchema,
   type RejectLessonRequest,
+  type ToolProposal,
   type UpdateExperienceSettingsRequest,
   type UpdateLessonRequest,
 } from "@kerby/contracts";
-import { audit, hintTenantWork } from "@kerby/control-plane";
+import { audit, hintTenantWork, readUsageByDay } from "@kerby/control-plane";
 import {
   ConversationBusyError,
   findConversation,
   isBusy,
   latestUserSeq,
   listMessageRows,
+  listReflectionConversationIds,
 } from "@kerby/conversations";
 import type { TenantContext } from "@kerby/db";
 import { readTask, spawnInTx } from "@kerby/durable";
-import { findCaseToMeasure, insertRunInTx } from "@kerby/evals";
+import { findCaseToMeasure, insertRunInTx, listLessonRuns } from "@kerby/evals";
 import {
   acceptLesson,
+  acceptRevision,
   countLessons,
+  deleteReflectionOverride,
   findNearestLiveLessonTo,
   formatLessonLine,
   getLesson,
@@ -53,13 +62,22 @@ import {
   type LessonWithEvidence,
   type LintProblem,
   lintLesson,
+  listCurationRounds,
   listEvidence,
   listLessonEvents,
+  listLessonReflections,
   listLessonsPage,
+  listReflectionOverrides,
+  listToolProposals,
+  type ReflectionRecord,
+  readConversationExperience,
   readExperienceEffect,
   readExperienceSettings,
+  readLessonRevisions,
   rejectLesson,
+  rejectRevision,
   retireLesson,
+  setReflectionOverride,
   type UpdateExperienceSettingsInput,
   type UpdateLessonInput,
   updateExperienceSettings,
@@ -168,7 +186,7 @@ function evidenceView(evidence: LessonEvidenceRecord): LessonEvidenceView {
   };
 }
 
-function lessonView(lesson: LessonWithEvidence): LessonView {
+function lessonView(lesson: LessonWithEvidence, pending: LessonView["pending"] = null): LessonView {
   return {
     id: lesson.id,
     kind: lesson.kind,
@@ -186,12 +204,14 @@ function lessonView(lesson: LessonWithEvidence): LessonView {
     createdAt: lesson.createdAt.toISOString(),
     updatedAt: lesson.updatedAt.toISOString(),
     evidence: lesson.evidence.map(evidenceView),
+    pending,
   };
 }
 
 function summaryView(lesson: LessonRecord): LessonSummaryView {
-  const { evidence, ...rest } = lessonView({ ...lesson, evidence: [] });
+  const { evidence, pending, ...rest } = lessonView({ ...lesson, evidence: [] });
   void evidence;
+  void pending;
   return rest;
 }
 
@@ -227,22 +247,237 @@ export async function listExperienceLessons(
  * `GET /v1/experience/effect`: admission, confounding, injection characters, stale lessons and undecided
  * contradictions — the view that ships before enablement (Plan 0008 E5).
  */
-export async function getExperienceEffect(ctx: TenantContext): Promise<ExperienceEffect> {
+export async function getExperienceEffect(
+  deps: ApiDeps,
+  ctx: TenantContext,
+): Promise<ExperienceEffect> {
   const effect = await readExperienceEffect(ctx.db);
+  // Reflection's spend is billed under the curator's keys and each reflection conversation's: one query per day.
+  const since = new Date(Date.now() - effect.injection.days * 24 * 60 * 60 * 1000);
+  const reflections = await listReflectionConversationIds(ctx.db, since);
+  const cost = await readUsageByDay(deps.control, ctx.tenantId, {
+    since,
+    heads: ["curator", ...reflections],
+  });
   return {
     admission: effect.admission,
     injection: effect.injection,
     stale: effect.stale.map(summaryView),
     pendingRevisions: effect.pendingRevisions.map(summaryView),
     staleDays: effect.staleDays,
+    reflection: { decisions: effect.decisions, cost },
   };
+}
+
+const reflectionRecordView = (record: Omit<ReflectionRecord, "conversationId" | "seq">) => ({
+  outcome: record.outcome,
+  lessonId: record.lessonId,
+  reflectionConversationId: record.reflectionConversationId,
+  error: record.error,
+  createdAt: record.createdAt.toISOString(),
+});
+
+/**
+ * `GET /v1/experience/conversations/:id/turns`: every turn of a conversation the caller sees, as the reflection loop
+ * saw it (ADR 0028): its lessons, its sampling decision, and its reflection.
+ */
+export async function getConversationExperience(
+  ctx: TenantContext,
+  principal: Principal,
+  conversationId: string,
+): Promise<ConversationExperienceResponse> {
+  if (!(await findConversation(ctx.db, conversationId, principal.visibility))) {
+    throw new NotFoundError("conversation not found");
+  }
+  const turns = await readConversationExperience(ctx.db, conversationId);
+  return {
+    turns: turns.map((turn) => ({
+      seq: turn.seq,
+      injection: turn.injection,
+      decision: turn.decision && {
+        ...turn.decision,
+        createdAt: turn.decision.createdAt.toISOString(),
+      },
+      reflection: turn.reflection && reflectionRecordView(turn.reflection),
+    })),
+  };
+}
+
+/** `GET /v1/experience/conversations/:id/rounds`: a reflection conversation's rounds with the curator (ADR 0028). */
+export async function listConversationRounds(
+  ctx: TenantContext,
+  principal: Principal,
+  conversationId: string,
+): Promise<z.infer<typeof ListCurationRoundsResponseSchema>> {
+  if (!(await findConversation(ctx.db, conversationId, principal.visibility))) {
+    throw new NotFoundError("conversation not found");
+  }
+  const rounds = await listCurationRounds(ctx.db, conversationId);
+  return ListCurationRoundsResponseSchema.parse({
+    rounds: rounds.map((round) => ({
+      round: round.round,
+      callId: round.callId,
+      proposal: round.proposal,
+      lint: round.lint,
+      nearest: round.nearest,
+      firing: round.firing,
+      decision: round.decision,
+      direction: round.direction,
+      question: round.question,
+      action: round.action,
+      lessonId: round.lessonId,
+      accepted: round.accepted,
+      rationale: round.rationale,
+      createdAt: round.createdAt.toISOString(),
+    })),
+  });
+}
+
+/** `GET /v1/experience/lessons/:id/reflections`: the reflections that recorded this lesson, newest first. */
+export async function listExperienceLessonReflections(
+  ctx: TenantContext,
+  id: string,
+): Promise<{ reflections: LessonReflection[] }> {
+  if (!(await getLesson(ctx.db, id))) throw new NotFoundError("lesson not found");
+  const reflections = await listLessonReflections(ctx.db, id);
+  return {
+    reflections: reflections.map((record) => ({
+      conversationId: record.conversationId,
+      seq: record.seq,
+      ...reflectionRecordView(record),
+    })),
+  };
+}
+
+/** `GET /v1/experience/lessons/:id/runs`: the eval runs that measured this lesson, newest first (ADR 0028). */
+export async function listExperienceLessonRuns(
+  ctx: TenantContext,
+  id: string,
+): Promise<{ runs: EvalRun[] }> {
+  if (!(await getLesson(ctx.db, id))) throw new NotFoundError("lesson not found");
+  return { runs: await listLessonRuns(ctx.db, id) };
+}
+
+/**
+ * `POST /v1/experience/lessons/:id/revisions/:revision/accept`: the waiting refinement becomes the text (and is
+ * embedded, and measured on the eval case it came from); `.../reject` drops it and the text stays.
+ * Only the revision shown is decided: any other is a 409 (ADR 0028).
+ */
+export async function decideExperienceRevision(
+  deps: ApiDeps,
+  ctx: TenantContext,
+  principal: Principal,
+  id: string,
+  revision: number,
+  accept: boolean,
+): Promise<LessonView> {
+  if (accept) {
+    const lesson = await acceptRevision(ctx.db, id, revision, principal.actor);
+    if (lesson.embeddingModel === null) {
+      // The retrieval and "already known" checks need the new cue's vector; a slow worker leaves it to the next edit.
+      await embedLesson(deps, ctx, lesson).catch((error: unknown) => {
+        log("warn", "could not embed an accepted refinement", {
+          lessonId: id,
+          ...errorFields(error),
+        });
+      });
+    }
+    await measureLesson(deps, ctx, principal, id, "case").catch((error: unknown) => {
+      log("warn", "could not start measuring an accepted refinement", {
+        lessonId: id,
+        ...errorFields(error),
+      });
+    });
+  } else {
+    await rejectRevision(ctx.db, id, revision, principal.actor);
+  }
+  await audit(deps.control, {
+    tenantId: principal.tenantId,
+    actor: principal.actor,
+    action: accept ? "experience.revision.accept" : "experience.revision.reject",
+    detail: { lessonId: id, revision },
+  });
+  return getExperienceLesson(ctx, id);
+}
+
+/** `GET /v1/experience/tool-proposals`: what the reflector says would have helped, newest first. */
+export async function listExperienceToolProposals(
+  ctx: TenantContext,
+): Promise<{ proposals: ToolProposal[] }> {
+  const proposals = await listToolProposals(ctx.db);
+  return {
+    proposals: proposals.map((proposal) => ({
+      ...proposal,
+      createdAt: proposal.createdAt.toISOString(),
+    })),
+  };
+}
+
+/** `GET /v1/experience/reflection-overrides`: the chat prompts with rates of their own. */
+export async function listExperienceOverrides(
+  ctx: TenantContext,
+): Promise<{ overrides: ReflectionOverrideView[] }> {
+  return { overrides: await listReflectionOverrides(ctx.db) };
+}
+
+/** `PUT /v1/experience/reflection-overrides/:prompt`: a chat prompt's own rates (404 for no such chat prompt). */
+export async function putExperienceOverride(
+  deps: ApiDeps,
+  ctx: TenantContext,
+  principal: Principal,
+  promptName: string,
+  rates: PutReflectionOverrideRequest,
+): Promise<ReflectionOverrideView> {
+  const prompt = await getPrompt(ctx.db, promptName);
+  if (prompt?.prompt.kind !== "chat") throw new NotFoundError("chat prompt not found");
+  await setReflectionOverride(ctx.db, promptName, rates);
+  await audit(deps.control, {
+    tenantId: principal.tenantId,
+    actor: principal.actor,
+    action: "experience.override.set",
+    detail: { prompt: promptName },
+  });
+  return { promptName, ...rates };
+}
+
+/** `DELETE /v1/experience/reflection-overrides/:prompt`: the tenant's rates apply again. */
+export async function deleteExperienceOverride(
+  deps: ApiDeps,
+  ctx: TenantContext,
+  principal: Principal,
+  promptName: string,
+): Promise<void> {
+  if (!(await deleteReflectionOverride(ctx.db, promptName))) {
+    throw new NotFoundError("this prompt has no rates of its own");
+  }
+  await audit(deps.control, {
+    tenantId: principal.tenantId,
+    actor: principal.actor,
+    action: "experience.override.delete",
+    detail: { prompt: promptName },
+  });
 }
 
 /** `GET /v1/experience/lessons/:id`: the case file, with every observation that supports it (Plan 0008 E3). */
 export async function getExperienceLesson(ctx: TenantContext, id: string): Promise<LessonView> {
   const lesson = await getLesson(ctx.db, id);
   if (!lesson) throw new NotFoundError("lesson not found");
-  return lessonView(lesson);
+  const [waiting] =
+    lesson.pendingRevision === null
+      ? []
+      : await readLessonRevisions(ctx.db, [{ id, revision: lesson.pendingRevision }]);
+  return lessonView(
+    lesson,
+    waiting
+      ? {
+          kind: waiting.kind,
+          component: waiting.component,
+          cue: waiting.cue,
+          lesson: waiting.lesson,
+          scope: waiting.scope,
+        }
+      : null,
+  );
 }
 
 /**

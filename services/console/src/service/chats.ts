@@ -190,6 +190,7 @@ export function createChats(deps: ConsoleDeps) {
       return {
         id: conversation.id,
         kind: conversation.kind,
+        reflects: conversation.reflects,
         title: conversation.title,
         model: conversation.model,
         system: conversation.system,

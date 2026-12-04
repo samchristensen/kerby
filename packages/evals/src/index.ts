@@ -30,6 +30,7 @@ export {
   importSuite,
   insertEvalConversationInTx,
   insertRunInTx,
+  listLessonRuns,
   listRuns,
   listSuites,
   readEvalConversation,

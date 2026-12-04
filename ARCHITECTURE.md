@@ -344,7 +344,10 @@ flowchart LR
   `curation_rounds` row, at most five per reflection; an accept writes the lesson, the round and the `reflections` row
   in one transaction. A lesson that goes live with new text and was learned from a failed eval case re-runs that case
   (`eval_runs.lesson_id`, `baseline`); the run sees live lessons whatever the injection switch, is not reflected on, and
-  when it completes writes a `measured` event with the case's outcome before and after.
+  when it completes writes a `measured` event with the case's outcome before and after. The console reads all of it from the api
+  (`/v1/experience/conversations/:id/turns` and `.../rounds`, a lesson's events, reflections and runs, tool proposals,
+  per-prompt rates), never from its own state; the effect view's reflection cost is the control `usage` rows keyed
+  `curator:*` or by a reflection conversation.
 
 Source of truth for a conversation is the tenant's index plus S3, never Absurd checkpoints: Absurd's retention
 cleanup may delete those. Checkpoint values stay small JSON (references, not bodies).

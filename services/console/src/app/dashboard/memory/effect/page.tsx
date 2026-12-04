@@ -65,6 +65,56 @@ function Share({ label, value, detail }: { label: string; value: number | null; 
   );
 }
 
+const CLASS_LABEL = {
+  failed_check: "Failed eval checks",
+  signal: "Signals (failed, refused, a tool error)",
+  passed: "Passed turns",
+} as const;
+
+/** What the reflector and the curator spent per day: tokens always, dollars when the provider priced them. */
+function ReflectionCost({
+  days,
+  window,
+}: {
+  days: { day: string; inputTokens: number; outputTokens: number; costUsd: number | null }[];
+  window: number;
+}) {
+  if (days.length === 0) {
+    return <p className="text-sm text-muted">No reflection ran in the last {window} days.</p>;
+  }
+  const total = days.reduce((sum, day) => sum + (day.costUsd ?? 0), 0);
+  return (
+    <div>
+      <div className="flex items-baseline justify-between gap-3">
+        <span className="text-sm text-muted">Last {window} days</span>
+        <span className="text-lg font-semibold tabular-nums text-fg">${total.toFixed(2)}</span>
+      </div>
+      <table className="mt-3 w-full text-xs">
+        <thead className="text-left text-muted">
+          <tr>
+            <th className="font-medium">Day</th>
+            <th className="text-right font-medium">Tokens in</th>
+            <th className="text-right font-medium">Tokens out</th>
+            <th className="text-right font-medium">Cost</th>
+          </tr>
+        </thead>
+        <tbody className="tabular-nums text-fg">
+          {days.map((day) => (
+            <tr key={day.day}>
+              <td>{day.day}</td>
+              <td className="text-right">{day.inputTokens}</td>
+              <td className="text-right">{day.outputTokens}</td>
+              <td className="text-right">
+                {day.costUsd === null ? "—" : `$${day.costUsd.toFixed(4)}`}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 export default async function EffectPage() {
   const access = await requireChatAccess();
   const service = consoleService();
@@ -106,6 +156,30 @@ export default async function EffectPage() {
               injectedTurns={effect.injection.injectedTurns}
               days={effect.injection.days}
             />
+          </Card>
+        </div>
+
+        <div className="mt-6 grid gap-6 lg:grid-cols-2">
+          <Card title="Reflection sampling">
+            {effect.reflection.decisions.length === 0 ? (
+              <p className="text-sm text-muted">
+                No finished turn has been decided on in the last {effect.injection.days} days.
+              </p>
+            ) : (
+              <div className="space-y-4">
+                {effect.reflection.decisions.map((row) => (
+                  <Share
+                    key={row.class}
+                    label={CLASS_LABEL[row.class]}
+                    value={row.decided === 0 ? null : row.sampled / row.decided}
+                    detail={`${row.sampled} of ${row.decided} turns sampled for reflection`}
+                  />
+                ))}
+              </div>
+            )}
+          </Card>
+          <Card title="Reflection cost">
+            <ReflectionCost days={effect.reflection.cost} window={effect.injection.days} />
           </Card>
         </div>
 

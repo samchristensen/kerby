@@ -57,6 +57,7 @@ export {
   latestUserSeq,
   listConversations,
   listMessageRows,
+  listReflectionConversationIds,
   recordToolExecution,
 } from "./repo.ts";
 export { appendTrace, readTrace, readTraceBetween } from "./trace.ts";

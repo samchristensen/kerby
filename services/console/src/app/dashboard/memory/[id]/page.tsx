@@ -5,7 +5,14 @@ import { formatDateTime } from "../../../_components/format.ts";
 import { Badge, Card, DetailList, PageHeader } from "../../../_components/ui.tsx";
 import { consoleService } from "../../../_lib/console.ts";
 import { requireChatAccess } from "../../../_lib/session.ts";
-import { LessonActions, LessonEditor, ProbeControl } from "../_components/case-file.tsx";
+import {
+  LessonActions,
+  LessonEditor,
+  MeasureButton,
+  ProbeControl,
+  RevisionDecision,
+} from "../_components/case-file.tsx";
+import { MeasuringRuns, Reflections, Timeline } from "../_components/history.tsx";
 import { parseMemorySearch } from "../query.ts";
 import { MemoryShell } from "../shell.tsx";
 
@@ -23,7 +30,11 @@ export default async function LessonPage({
   const access = await requireChatAccess();
   const { id } = await params;
   const search = parseMemorySearch(await searchParams);
-  const lesson = await consoleService().lesson(access, id);
+  const service = consoleService();
+  const [lesson, history] = await Promise.all([
+    service.lesson(access, id),
+    service.lessonHistory(access, id),
+  ]);
   if (!lesson) notFound();
 
   return (
@@ -51,6 +62,27 @@ export default async function LessonPage({
           <Card title="Operation">
             <p className="text-sm break-words whitespace-pre-wrap text-fg">{lesson.lesson}</p>
           </Card>
+          {lesson.pending && lesson.pendingRevision !== null ? (
+            <Card title={`Refinement waiting (revision ${lesson.pendingRevision})`}>
+              <p className="mb-3 text-sm text-muted">
+                A reflection proposed a better statement of this lesson. The text above stays live
+                until you accept it.
+              </p>
+              <DetailList
+                items={[
+                  { term: "Cue", value: lesson.pending.cue },
+                  { term: "Operation", value: lesson.pending.lesson },
+                  {
+                    term: "Kind",
+                    value: `${lesson.pending.kind} · ${lesson.pending.component} · ${lesson.pending.scope}`,
+                  },
+                ]}
+              />
+              <div className="mt-4">
+                <RevisionDecision id={lesson.id} revision={lesson.pendingRevision} />
+              </div>
+            </Card>
+          ) : null}
           <Card title="The record">
             <DetailList
               items={[
@@ -127,6 +159,24 @@ export default async function LessonPage({
                 ))}
               </ul>
             )}
+          </Card>
+          <Card title="Measured effect">
+            <p className="mb-3 text-sm text-muted">
+              A lesson learned from a failed eval case is re-run on that case when it goes live; the
+              outcome before and after lands on the timeline.
+            </p>
+            <MeasuringRuns runs={history?.runs ?? []} />
+            {lesson.status === "live" ? (
+              <div className="mt-4 border-t border-line pt-4">
+                <MeasureButton id={lesson.id} />
+              </div>
+            ) : null}
+          </Card>
+          <Card title="Reflections that recorded it">
+            <Reflections reflections={history?.reflections ?? []} />
+          </Card>
+          <Card title="Timeline">
+            <Timeline events={history?.events ?? []} />
           </Card>
           {lesson.status === "retired" ? null : (
             <Card title="Review">

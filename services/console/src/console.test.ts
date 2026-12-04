@@ -1941,6 +1941,202 @@ describe("memory", () => {
     expect(await h.service.probe(h.access, "probe-1")).toBeUndefined();
     expect(await h.service.ablation(h.access, "ablate-1")).toBeUndefined();
   });
+
+  const AT = "2026-12-04T10:00:00.000Z";
+  const round = (n: number, decision: "ask" | "accept") => ({
+    round: n,
+    callId: `call-${n}`,
+    proposal: { cue: "a customer cancels" },
+    lint: [],
+    nearest: [],
+    firing: { sampled: 20, matched: 2, examples: [] },
+    decision,
+    direction: decision === "ask" ? "why" : null,
+    question: decision === "ask" ? "Why?" : null,
+    action: decision === "accept" ? "new" : null,
+    lessonId: decision === "accept" ? LESSON_ID : null,
+    accepted: null,
+    rationale: "because",
+    createdAt: AT,
+  });
+
+  it("reads a turn's record, a reflection's rounds, a lesson's history and the tool proposals", async () => {
+    const h = await memoryHarness((request) => {
+      if (request.path.endsWith("/turns")) {
+        return json(200, {
+          turns: [
+            {
+              seq: 1,
+              injection: {
+                mode: "inject",
+                lessons: [{ id: LESSON_ID, revision: 2, cue: "a cue" }],
+              },
+              decision: { class: "signal", rate: 1, draw: 0.4, sampled: true, createdAt: AT },
+              reflection: {
+                outcome: "recorded",
+                lessonId: LESSON_ID,
+                reflectionConversationId: REFLECTION_ID,
+                error: null,
+                createdAt: AT,
+              },
+            },
+          ],
+        });
+      }
+      if (request.path.endsWith("/rounds"))
+        return json(200, { rounds: [round(1, "ask"), round(2, "accept")] });
+      if (request.path.endsWith("/events")) {
+        return json(200, {
+          events: [
+            {
+              id: 1,
+              type: "created",
+              actor: `reflection:${REFLECTION_ID}`,
+              conversationId: CONVERSATION_ID,
+              seq: 1,
+              revision: 1,
+              before: null,
+              after: { cue: "a cue" },
+              createdAt: AT,
+            },
+          ],
+        });
+      }
+      if (request.path.endsWith("/reflections")) return json(200, { reflections: [] });
+      if (request.path.endsWith("/runs")) return json(200, { runs: [] });
+      if (request.path === "/v1/experience/tool-proposals") {
+        return json(200, {
+          proposals: [
+            {
+              id: LESSON_ID,
+              reflectionConversationId: REFLECTION_ID,
+              name: "lookup_plan",
+              purpose: "Read a plan.",
+              inputs: {},
+              evidence: "it guessed",
+              createdAt: AT,
+            },
+          ],
+        });
+      }
+      return error(404, "not_found");
+    });
+    expect(await h.service.turnExperience(h.access, CONVERSATION_ID)).toMatchObject([
+      {
+        seq: 1,
+        decision: { class: "signal", sampled: true },
+        reflection: { reflectionConversationId: REFLECTION_ID },
+      },
+    ]);
+    expect(
+      (await h.service.curationRounds(h.access, REFLECTION_ID)).map((r) => r.decision),
+    ).toEqual(["ask", "accept"]);
+    expect(await h.service.lessonHistory(h.access, LESSON_ID)).toMatchObject({
+      events: [{ type: "created" }],
+      reflections: [],
+      runs: [],
+    });
+    expect(await h.service.toolProposals(h.access)).toMatchObject([{ name: "lookup_plan" }]);
+    expect(h.calls.map((call) => `${call.method} ${call.path}`)).toContain(
+      `GET /v1/experience/conversations/${CONVERSATION_ID}/turns`,
+    );
+  });
+
+  it("reads nothing where the person lacks the scope, rather than failing the chat", async () => {
+    const h = await memoryHarness(() => error(403, "forbidden"));
+    expect(await h.service.turnExperience(h.access, CONVERSATION_ID)).toEqual([]);
+    expect(await h.service.curationRounds(h.access, REFLECTION_ID)).toEqual([]);
+  });
+
+  it("decides a waiting refinement, starts a measuring run, and saves the reflection settings", async () => {
+    let reply = (_request: Parameters<ApiClient>[0]): Response => json(200, lesson);
+    const h = await memoryHarness((request) => reply(request));
+    expect(await h.service.decideRevision(h.access, LESSON_ID, 2, true)).toMatchObject({
+      ok: true,
+    });
+    expect(h.calls.at(-1)).toMatchObject({
+      method: "POST",
+      path: `/v1/experience/lessons/${LESSON_ID}/revisions/2/accept`,
+    });
+    reply = () =>
+      error(409, "lesson_state", "the waiting refinement is revision 3, not 2; read it again");
+    expect(await h.service.decideRevision(h.access, LESSON_ID, 2, false)).toEqual({
+      ok: false,
+      error: "the waiting refinement is revision 3, not 2; read it again",
+    });
+
+    reply = () => json(202, { id: REFLECTION_ID });
+    expect(await h.service.measureLesson(h.access, LESSON_ID)).toEqual({
+      ok: true,
+      runId: REFLECTION_ID,
+    });
+
+    const settings = {
+      reflectionEnabled: true,
+      injectionEnabled: false,
+      mode: "shadow",
+      approval: "human",
+      reflectorModel: null,
+      reflectorReasoning: null,
+      curatorModel: null,
+      curatorReasoning: null,
+      embeddingModel: null,
+      minSimilarity: 0.35,
+      failedCheckRate: 1,
+      signalRate: 1,
+      passedRate: 0,
+      updatedAt: null,
+    };
+    reply = () => json(200, settings);
+    // Percent in, a share out; an empty model is the conversation's own; an unchecked box is off.
+    expect(
+      await h.service.saveReflectionSettings(h.access, {
+        approval: "auto",
+        failedCheckRate: "100",
+        signalRate: "50",
+        passedRate: "2.5",
+        minSimilarity: "0.4",
+        reflectorModel: "",
+        reflectorReasoning: "low",
+        curatorModel: "anthropic/claude-x",
+        curatorReasoning: "",
+      }),
+    ).toMatchObject({ ok: true });
+    expect(h.calls.at(-1)).toMatchObject({
+      method: "PUT",
+      path: "/v1/experience/settings",
+      body: {
+        reflectionEnabled: false,
+        approval: "auto",
+        failedCheckRate: 1,
+        signalRate: 0.5,
+        passedRate: 0.025,
+        minSimilarity: 0.4,
+        reflectorModel: null,
+        reflectorReasoning: "low",
+        curatorModel: "anthropic/claude-x",
+        curatorReasoning: null,
+      },
+    });
+    expect(
+      await h.service.saveReflectionSettings(h.access, {
+        approval: "auto",
+        failedCheckRate: "200",
+      }),
+    ).toMatchObject({ ok: false, fields: { failedCheckRate: "At most 100" } });
+
+    reply = () => error(404, "not_found", "chat prompt not found");
+    expect(
+      await h.service.setReflectionOverride(h.access, {
+        prompt: "nope",
+        failedCheckRate: "100",
+        signalRate: "100",
+        passedRate: "0",
+      }),
+    ).toEqual({ ok: false, fields: { prompt: "No chat prompt by that name." } });
+    reply = () => new Response(null, { status: 204 });
+    expect(await h.service.clearReflectionOverride(h.access, "support")).toEqual({ ok: true });
+  });
 });
 
 describe("evals", () => {

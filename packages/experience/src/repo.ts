@@ -139,6 +139,8 @@ export type ExperienceEffect = {
   /** Lessons with a refinement waiting for a person. */
   pendingRevisions: LessonRecord[];
   staleDays: number;
+  /** Turns decided on per class over the injection window, and how many were sampled (ADR 0028). */
+  decisions: { class: ReflectionClass; decided: number; sampled: number }[];
 };
 
 /** @public The fields a person may correct on a lesson; status changes go through accept, reject or retire (Plan 0008 E3). */
@@ -1260,6 +1262,7 @@ export type LessonAtRevision = {
   component: LessonComponent;
   cue: string;
   lesson: string;
+  scope: LessonScope;
 };
 
 /**
@@ -1279,8 +1282,9 @@ export async function readLessonRevisions(
     component: LessonComponent;
     cue: string;
     lesson: string;
+    scope: LessonScope;
   }>(
-    `select r.lesson_id, r.revision, r.kind, r.component, r.cue, r.lesson
+    `select r.lesson_id, r.revision, r.kind, r.component, r.cue, r.lesson, r.scope
        from unnest($1::uuid[], $2::int[]) as wanted (lesson_id, revision)
        join lesson_revisions r using (lesson_id, revision)`,
     [valid.map((ref) => ref.id), valid.map((ref) => ref.revision)],
@@ -1297,6 +1301,7 @@ export async function readLessonRevisions(
             component: row.component,
             cue: row.cue,
             lesson: row.lesson,
+            scope: row.scope,
           },
         ]
       : [];
@@ -1444,6 +1449,14 @@ export async function readExperienceEffect(db: TenantQueryable): Promise<Experie
       order by updated_at desc, id desc
       limit 100`,
   );
+  const decisionRows = await db.query<{ class: ReflectionClass; decided: number; sampled: number }>(
+    `select class, count(*)::int as decided, count(*) filter (where sampled)::int as sampled
+       from reflection_decisions
+      where created_at >= now() - make_interval(days => $1)
+      group by class
+      order by class`,
+    [INJECTION_WINDOW_DAYS],
+  );
 
   return {
     admission: {
@@ -1466,6 +1479,7 @@ export async function readExperienceEffect(db: TenantQueryable): Promise<Experie
     stale: staleRows.rows.map(lessonFromRow),
     pendingRevisions: pendingRows.rows.map(lessonFromRow),
     staleDays: STALE_LESSON_DAYS,
+    decisions: decisionRows.rows,
   };
 }
 
@@ -2018,4 +2032,116 @@ export async function recordLessonMeasured(
     });
     return true;
   });
+}
+
+/** @public Forget a prompt's own reflection rates: the tenant's apply again. True when it had some. */
+export async function deleteReflectionOverride(
+  db: TenantQueryable,
+  promptName: string,
+): Promise<boolean> {
+  const { rowCount } = await db.query("delete from reflection_overrides where prompt_name = $1", [
+    promptName,
+  ]);
+  return (rowCount ?? 0) > 0;
+}
+
+/** @public One turn of a conversation as the reflection loop saw it (ADR 0028): what it was shown, decided, learned. */
+export type TurnExperienceView = {
+  seq: number;
+  injection: {
+    mode: ExperienceMode;
+    /** The lessons the block held, at the revision it held, with that revision's cue. */
+    lessons: { id: string; revision: number; cue: string }[];
+  } | null;
+  decision: {
+    class: ReflectionClass;
+    rate: number;
+    draw: number;
+    sampled: boolean;
+    createdAt: Date;
+  } | null;
+  reflection: Omit<ReflectionRecord, "conversationId" | "seq"> | null;
+};
+
+/**
+ * @public Every turn of `conversationId` that experience touched, by the seq of its user message: the lessons it saw,
+ * its reflection decision, and the reflection's record. The console's chat view reads this, never its own state.
+ */
+export async function readConversationExperience(
+  db: TenantQueryable,
+  conversationId: string,
+): Promise<TurnExperienceView[]> {
+  if (!isUuid(conversationId)) return [];
+  const turns = new Map<number, TurnExperienceView>();
+  const at = (seq: number): TurnExperienceView => {
+    let turn = turns.get(seq);
+    if (!turn) {
+      turn = { seq, injection: null, decision: null, reflection: null };
+      turns.set(seq, turn);
+    }
+    return turn;
+  };
+  const injected = await db.query<{
+    seq: number;
+    mode: ExperienceMode;
+    lessons: { id: string; revision: number; cue: string }[];
+  }>(
+    `select t.seq, t.mode,
+            coalesce((
+              select json_agg(json_build_object(
+                       'id', (l.value ->> 'id')::uuid,
+                       'revision', (l.value ->> 'revision')::int,
+                       'cue', coalesce(r.cue, '')
+                     ) order by l.ord)
+                from jsonb_array_elements(t.lessons) with ordinality as l(value, ord)
+                left join lesson_revisions r
+                  on r.lesson_id = (l.value ->> 'id')::uuid and r.revision = (l.value ->> 'revision')::int
+            ), '[]'::json) as lessons
+       from experience_turns t
+      where t.conversation_id = $1`,
+    [conversationId],
+  );
+  for (const row of injected.rows) at(row.seq).injection = { mode: row.mode, lessons: row.lessons };
+  const decided = await db.query<{
+    seq: number;
+    class: ReflectionClass;
+    rate: number;
+    draw: number;
+    sampled: boolean;
+    created_at: Date;
+  }>(
+    "select seq, class, rate, draw, sampled, created_at from reflection_decisions where conversation_id = $1",
+    [conversationId],
+  );
+  for (const row of decided.rows) {
+    at(row.seq).decision = {
+      class: row.class,
+      rate: row.rate,
+      draw: row.draw,
+      sampled: row.sampled,
+      createdAt: row.created_at,
+    };
+  }
+  const reflected = await db.query<ReflectionRow>(
+    `select ${REFLECTION_COLUMNS} from reflections where conversation_id = $1`,
+    [conversationId],
+  );
+  for (const row of reflected.rows) {
+    const { conversationId: _c, seq: _s, ...rest } = reflectionFromRow(row);
+    at(row.seq).reflection = rest;
+  }
+  return [...turns.values()].sort((a, b) => a.seq - b.seq);
+}
+
+/** @public The reflections that recorded `lessonId` (it was learned or observed again there), newest first. */
+export async function listLessonReflections(
+  db: TenantQueryable,
+  lessonId: string,
+): Promise<ReflectionRecord[]> {
+  if (!isUuid(lessonId)) return [];
+  const { rows } = await db.query<ReflectionRow>(
+    `select ${REFLECTION_COLUMNS} from reflections where lesson_id = $1 order by created_at desc limit 200`,
+    [lessonId],
+  );
+  return rows.map(reflectionFromRow);
 }

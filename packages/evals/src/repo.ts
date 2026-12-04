@@ -919,3 +919,13 @@ export async function findCaseToMeasure(
     baseline: { runId: row.run_id, caseName: row.case_name, outcome: row.outcome },
   };
 }
+
+/** @public The runs that measured `lessonId` (ADR 0028), newest first. */
+export async function listLessonRuns(db: TenantQueryable, lessonId: string): Promise<EvalRun[]> {
+  if (!isUuid(lessonId)) return [];
+  const { rows } = await db.query<RunRow>(
+    `select ${RUN_COLUMNS} from eval_runs where lesson_id = $1 order by created_at desc, id desc limit 50`,
+    [lessonId],
+  );
+  return rows.map(runFromRow);
+}

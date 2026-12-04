@@ -369,3 +369,15 @@ export async function findReflectionConversation(
   );
   return rows[0] ? fromRow(rows[0]) : undefined;
 }
+
+/** The ids of the reflection conversations made since `since` (ADR 0028): what reflection spent is billed under them. */
+export async function listReflectionConversationIds(
+  db: TenantQueryable,
+  since: Date,
+): Promise<string[]> {
+  const { rows } = await db.query<{ id: string }>(
+    "select id from conversations where kind = 'reflection' and created_at >= $1",
+    [since],
+  );
+  return rows.map((row) => row.id);
+}

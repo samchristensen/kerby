@@ -11,8 +11,10 @@ import { Field } from "../../../_components/field.tsx";
 import { Alert, buttonStyles } from "../../../_components/ui.tsx";
 import {
   acceptLessonAction,
+  decideRevisionAction,
   editLessonAction,
   type MemoryFormState,
+  measureLessonAction,
   probeAction,
   probeLessonAction,
   rejectLessonAction,
@@ -358,5 +360,66 @@ export function LessonActions({ lesson }: { lesson: Lesson }) {
     <p className="text-sm text-muted">
       Retired{lesson.retiredReason ? `: ${lesson.retiredReason.replaceAll("_", " ")}` : "."}
     </p>
+  );
+}
+
+/** The refinement waiting on a lesson: accept makes it the text from the next turn; reject leaves the lesson as it is. */
+export function RevisionDecision({ id, revision }: { id: string; revision: number }) {
+  const router = useRouter();
+  const [accepted, accept] = useActionState<ActionState, FormData>(
+    () => decideRevisionAction(id, revision, true),
+    undefined,
+  );
+  const [rejected, reject] = useActionState<ActionState, FormData>(
+    () => decideRevisionAction(id, revision, false),
+    undefined,
+  );
+  const done = accepted?.ok === true || rejected?.ok === true;
+  useEffect(() => {
+    if (done) router.refresh();
+  }, [done, router]);
+  const failure = [accepted, rejected].find((state) => state !== undefined && !state.ok);
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap gap-2">
+        <form action={accept}>
+          <SubmitButton pending="Accepting…">Accept refinement</SubmitButton>
+        </form>
+        <form action={reject}>
+          <SubmitButton variant="danger" pending="Rejecting…">
+            Reject refinement
+          </SubmitButton>
+        </form>
+      </div>
+      {failure && !failure.ok && failure.error ? <Alert tone="error">{failure.error}</Alert> : null}
+    </div>
+  );
+}
+
+/** Start a run of the whole suite the lesson was learned from, with it live; the run appears below when it completes. */
+export function MeasureButton({ id }: { id: string }) {
+  const router = useRouter();
+  const [state, action] = useActionState<
+    { ok: true; runId: string } | FormFailure | undefined,
+    FormData
+  >(() => measureLessonAction(id), undefined);
+  useEffect(() => {
+    if (state?.ok) router.refresh();
+  }, [state, router]);
+  return (
+    <div className="space-y-2">
+      <form action={action}>
+        <SubmitButton variant="secondary" pending="Starting…">
+          Run the suite with this lesson live
+        </SubmitButton>
+      </form>
+      {state?.ok ? (
+        <Alert tone="success">
+          Started. The run is listed here, and measured when it completes.
+        </Alert>
+      ) : state && !state.ok && state.error ? (
+        <Alert tone="error">{state.error}</Alert>
+      ) : null}
+    </div>
   );
 }

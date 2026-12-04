@@ -137,11 +137,22 @@ export const LessonSchema = z.object({
   createdAt: Timestamp,
   updatedAt: Timestamp,
   evidence: z.array(LessonEvidenceSchema),
+  /** The refinement waiting for a person (`pendingRevision`): its text; null when none waits. */
+  pending: z
+    .object({
+      kind: LessonKindSchema,
+      component: LessonComponentSchema,
+      cue: z.string(),
+      lesson: z.string(),
+      scope: LessonScopeSchema,
+    })
+    .nullable()
+    .default(null),
 });
 export type Lesson = z.infer<typeof LessonSchema>;
 
 /** @public A row in the review inbox or library: everything but the evidence, which the case file loads. */
-export const LessonSummarySchema = LessonSchema.omit({ evidence: true });
+export const LessonSummarySchema = LessonSchema.omit({ evidence: true, pending: true });
 export type LessonSummary = z.infer<typeof LessonSummarySchema>;
 
 /** @public The badge counts: proposals waiting, live lessons, and retired ones. */
@@ -202,6 +213,9 @@ export const ReflectRequestSchema = z.strictObject({
 export type ReflectRequest = z.infer<typeof ReflectRequestSchema>;
 
 const RateValue = z.number().min(0).max(1);
+
+/** @public A finished turn's class for reflection sampling (ADR 0028). */
+export const ReflectionClassSchema = z.enum(["failed_check", "signal", "passed"]);
 const ModelId = z.string().min(1).max(200);
 
 /**
@@ -312,6 +326,28 @@ export const ExperienceEffectSchema = z.object({
   /** Lessons with a refinement waiting for a person. */
   pendingRevisions: z.array(LessonSummarySchema),
   staleDays: z.number().int().positive(),
+  /** What reflection did and cost over the injection window (ADR 0028). */
+  reflection: z
+    .object({
+      /** Finished turns decided on per class, and how many were sampled. */
+      decisions: z.array(
+        z.object({
+          class: ReflectionClassSchema,
+          decided: z.number().int().nonnegative(),
+          sampled: z.number().int().nonnegative(),
+        }),
+      ),
+      /** The reflector's and the curator's spend per day (UTC). */
+      cost: z.array(
+        z.object({
+          day: z.string(),
+          inputTokens: z.number().int().nonnegative(),
+          outputTokens: z.number().int().nonnegative(),
+          costUsd: z.number().nullable(),
+        }),
+      ),
+    })
+    .default({ decisions: [], cost: [] }),
 });
 export type ExperienceEffect = z.infer<typeof ExperienceEffectSchema>;
 
@@ -425,3 +461,132 @@ export type LessonEvent = z.infer<typeof LessonEventSchema>;
 
 /** @public `GET /v1/experience/lessons/:id/events`: a lesson's timeline, oldest first. */
 export const ListLessonEventsResponseSchema = z.object({ events: z.array(LessonEventSchema) });
+
+/** @public A reflection's record, as a turn or a lesson shows it (ADR 0028). */
+const ReflectionRecordSchema = z.object({
+  outcome: z.enum(["recorded", "declined", "nothing_proposed", "failed", "error"]),
+  lessonId: z.uuid().nullable(),
+  /** The reflector's own conversation, to read. */
+  reflectionConversationId: z.uuid().nullable(),
+  error: z.string().nullable(),
+  createdAt: Timestamp,
+});
+
+/** @public One turn of a conversation as the reflection loop saw it, by the seq of its user message (ADR 0028). */
+export const TurnExperienceSchema = z.object({
+  seq: z.number().int().positive(),
+  /** The lessons its block held, at the revision it held; null when injection was off for it. */
+  injection: z
+    .object({
+      mode: ExperienceModeSchema,
+      lessons: z.array(
+        z.object({ id: z.uuid(), revision: z.number().int().positive(), cue: z.string() }),
+      ),
+    })
+    .nullable(),
+  /** Whether it was sampled for reflection, and why. */
+  decision: z
+    .object({
+      class: ReflectionClassSchema,
+      rate: z.number(),
+      draw: z.number(),
+      sampled: z.boolean(),
+      createdAt: Timestamp,
+    })
+    .nullable(),
+  reflection: ReflectionRecordSchema.nullable(),
+});
+export type TurnExperience = z.infer<typeof TurnExperienceSchema>;
+
+/** @public `GET /v1/experience/conversations/:id/turns`. */
+export const ConversationExperienceResponseSchema = z.object({
+  turns: z.array(TurnExperienceSchema),
+});
+export type ConversationExperienceResponse = z.infer<typeof ConversationExperienceResponseSchema>;
+
+/** @public One round of a reflection with the curator (ADR 0028): the proposal, the facts, the decision. */
+export const CurationRoundSchema = z.object({
+  round: z.number().int().positive(),
+  callId: z.string(),
+  proposal: z.record(z.string(), z.unknown()),
+  lint: z.array(z.object({ code: z.string(), field: z.string(), message: z.string() }).loose()),
+  nearest: z.array(
+    z
+      .object({
+        id: z.uuid(),
+        status: z.string(),
+        cue: z.string(),
+        lesson: z.string(),
+        observations: z.number(),
+        similarity: z.number().nullable(),
+      })
+      .loose(),
+  ),
+  firing: z
+    .object({
+      sampled: z.number(),
+      matched: z.number(),
+      wordsOnly: z.boolean().optional(),
+      examples: z.array(z.object({ conversationId: z.uuid(), seq: z.number(), text: z.string() })),
+    })
+    .nullable(),
+  decision: z.enum(["ask", "accept", "decline"]),
+  direction: z.enum(["why", "narrow"]).nullable(),
+  question: z.string().nullable(),
+  action: z.enum(["new", "corroborate", "refine"]).nullable(),
+  lessonId: z.uuid().nullable(),
+  accepted: z.record(z.string(), z.unknown()).nullable(),
+  rationale: z.string().nullable(),
+  createdAt: Timestamp,
+});
+export type CurationRound = z.infer<typeof CurationRoundSchema>;
+
+/** @public `GET /v1/experience/conversations/:id/rounds`: a reflection conversation's rounds, first to last. */
+export const ListCurationRoundsResponseSchema = z.object({ rounds: z.array(CurationRoundSchema) });
+
+/** @public A reflection that recorded a lesson: the turn it read and its own conversation. */
+export const LessonReflectionSchema = ReflectionRecordSchema.extend({
+  conversationId: z.uuid(),
+  seq: z.number().int().positive(),
+});
+export type LessonReflection = z.infer<typeof LessonReflectionSchema>;
+
+/** @public `GET /v1/experience/lessons/:id/reflections`, newest first. */
+export const ListLessonReflectionsResponseSchema = z.object({
+  reflections: z.array(LessonReflectionSchema),
+});
+
+/** @public A tool the reflector says would have helped; a person reads it (ADR 0028). */
+export const ToolProposalSchema = z.object({
+  id: z.uuid(),
+  reflectionConversationId: z.uuid(),
+  name: z.string(),
+  purpose: z.string(),
+  inputs: z.record(z.string(), z.unknown()),
+  evidence: z.string(),
+  createdAt: Timestamp,
+});
+export type ToolProposal = z.infer<typeof ToolProposalSchema>;
+
+/** @public `GET /v1/experience/tool-proposals`, newest first. */
+export const ListToolProposalsResponseSchema = z.object({ proposals: z.array(ToolProposalSchema) });
+
+/** @public A chat prompt's own reflection rates, in place of the tenant's (ADR 0028). */
+export const ReflectionOverrideSchema = z.object({
+  promptName: z.string(),
+  failedCheckRate: RateValue,
+  signalRate: RateValue,
+  passedRate: RateValue,
+});
+export type ReflectionOverride = z.infer<typeof ReflectionOverrideSchema>;
+
+/** @public `PUT /v1/experience/reflection-overrides/:prompt`. */
+export const PutReflectionOverrideRequestSchema = ReflectionOverrideSchema.omit({
+  promptName: true,
+});
+export type PutReflectionOverrideRequest = z.infer<typeof PutReflectionOverrideRequestSchema>;
+
+/** @public `GET /v1/experience/reflection-overrides`. */
+export const ListReflectionOverridesResponseSchema = z.object({
+  overrides: z.array(ReflectionOverrideSchema),
+});

@@ -104,3 +104,69 @@ export async function ablateLessonAction(
 export async function ablationAction(id: string): Promise<ExperienceAblation | undefined> {
   return consoleService().ablation(await requireChatAccess(), id);
 }
+
+/** Accept or reject the refinement waiting on a lesson, by the revision the person read (ADR 0028). */
+export async function decideRevisionAction(
+  id: string,
+  revision: number,
+  accept: boolean,
+): Promise<ActionState> {
+  const access = await requireChatAccess();
+  const result = await consoleService().decideRevision(access, id, revision, accept);
+  if (!result.ok) return result;
+  refresh(id);
+  return { ok: true };
+}
+
+/** Run the whole suite of the eval case a live lesson came from, with the lesson live; the timeline links the run. */
+export async function measureLessonAction(
+  id: string,
+): Promise<{ ok: true; runId: string } | FormFailure> {
+  const result = await consoleService().measureLesson(await requireChatAccess(), id);
+  if (result.ok) refresh(id);
+  return result;
+}
+
+/** The reflection settings form (ADR 0028). A refused form returns what was typed. */
+export type SettingsFormState =
+  | (FormFailure & { values: Record<string, string> })
+  | { ok: true }
+  | undefined;
+
+export async function saveReflectionSettingsAction(
+  _previous: SettingsFormState,
+  formData: FormData,
+): Promise<SettingsFormState> {
+  const form = Object.fromEntries(formData);
+  const result = await consoleService().saveReflectionSettings(await requireChatAccess(), form);
+  if (!result.ok) {
+    return {
+      ...result,
+      values: Object.fromEntries(Object.entries(form).map(([k, v]) => [k, String(v)])),
+    };
+  }
+  revalidatePath("/dashboard/memory/settings");
+  return { ok: true };
+}
+
+export async function setReflectionOverrideAction(
+  _previous: SettingsFormState,
+  formData: FormData,
+): Promise<SettingsFormState> {
+  const form = Object.fromEntries(formData);
+  const result = await consoleService().setReflectionOverride(await requireChatAccess(), form);
+  if (!result.ok) {
+    return {
+      ...result,
+      values: Object.fromEntries(Object.entries(form).map(([k, v]) => [k, String(v)])),
+    };
+  }
+  revalidatePath("/dashboard/memory/settings");
+  return { ok: true };
+}
+
+export async function clearReflectionOverrideAction(prompt: string): Promise<ActionState> {
+  const result = await consoleService().clearReflectionOverride(await requireChatAccess(), prompt);
+  if (result.ok) revalidatePath("/dashboard/memory/settings");
+  return result;
+}

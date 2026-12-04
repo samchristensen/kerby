@@ -2,7 +2,7 @@
 // One conversation: its messages, the answer as it is written, and the box to talk back. The page's data is the
 // conversation as the server read it; from there the event stream keeps it current, so a message posted by the tenant's
 // own code through the API shows up here too. The persisted messages are the record: live text is only a preview.
-import type { EventEnvelope, PublicMessage } from "@kerby/contracts";
+import type { CurationRound, EventEnvelope, PublicMessage, TurnExperience } from "@kerby/contracts";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChatView, ReflectionView } from "../../../../types/index.ts";
@@ -10,6 +10,7 @@ import { formatDateTime } from "../../../_components/format.ts";
 import { Alert, Badge, Mascot } from "../../../_components/ui.tsx";
 import { reflectAction, reflectionAction } from "../../memory/actions.ts";
 import { chatStatusAction, sendMessageAction } from "../actions.ts";
+import { RoundView, TurnInsight } from "./experience.tsx";
 
 /** A turn's reflect control: a click, the queued task, then what the reflection wrote. */
 type ReflectState =
@@ -66,10 +67,13 @@ function ToolCall({
   call,
   result,
   running,
+  round,
 }: {
   call: { id: string; name: string; input: unknown };
   result: ToolResult | undefined;
   running: boolean;
+  /** In a reflection: the curator's round this `propose_lesson` call started. */
+  round: CurationRound | undefined;
 }) {
   const status = result ? (result.isError ? "failed" : "done") : running ? "running…" : "no result";
   return (
@@ -89,6 +93,7 @@ function ToolCall({
             {resultText(result)}
           </pre>
         ) : null}
+        {round ? <RoundView round={round} /> : null}
       </div>
     </details>
   );
@@ -164,6 +169,9 @@ function MessageView({
   reflection,
   onReflect,
   saveCaseHref,
+  turn,
+  rounds,
+  reflectable,
 }: {
   entry: Entry;
   results: Map<string, ToolResult>;
@@ -172,6 +180,12 @@ function MessageView({
   onReflect: (seq: number) => void;
   /** Where this turn is saved as an eval case of the chat's prompt; none for a chat without a prompt. */
   saveCaseHref: string | undefined;
+  /** What the reflection loop did with the turn this message starts, as the api records it. */
+  turn: TurnExperience | undefined;
+  /** In a reflection: its rounds with the curator, by the `propose_lesson` call that started each. */
+  rounds: Map<string, CurationRound>;
+  /** A chat's turn may be reflected on by hand; an eval case's or a reflection's is not. */
+  reflectable: boolean;
 }) {
   const { message } = entry;
   // A tool's result is shown inside the call that asked for it.
@@ -188,13 +202,17 @@ function MessageView({
               Save as test case
             </Link>
           ) : null}
-          <ReflectControl
-            seq={entry.seq}
-            reflection={reflection}
-            disabled={busy}
-            onReflect={onReflect}
-          />
+          {/* The recorded reflection (below) is the marker; the button is for a turn with none yet. */}
+          {reflectable && (turn?.reflection == null || reflection !== undefined) ? (
+            <ReflectControl
+              seq={entry.seq}
+              reflection={reflection}
+              disabled={busy}
+              onReflect={onReflect}
+            />
+          ) : null}
         </span>
+        <TurnInsight turn={turn} />
       </div>
     );
   }
@@ -203,7 +221,13 @@ function MessageView({
       <div className="max-w-[85%] space-y-2 rounded-2xl rounded-bl-md border border-line bg-panel px-4 py-2.5 text-sm text-fg shadow-sm">
         {message.content.map((part, index) =>
           part.type === "tool_call" ? (
-            <ToolCall key={index} call={part} result={results.get(part.id)} running={busy} />
+            <ToolCall
+              key={index}
+              call={part}
+              result={results.get(part.id)}
+              running={busy}
+              round={rounds.get(part.id)}
+            />
           ) : (
             <Parts key={index} content={[part]} />
           ),
@@ -213,7 +237,19 @@ function MessageView({
   );
 }
 
-export function ChatThread({ chat }: { chat: ChatView }) {
+export function ChatThread({
+  chat,
+  experience,
+  rounds,
+}: {
+  chat: ChatView;
+  /** Each turn's lessons, decision and reflection, by the seq of its user message (ADR 0028). */
+  experience: TurnExperience[];
+  /** A reflection's rounds with the curator; empty for any other conversation. */
+  rounds: CurationRound[];
+}) {
+  const turns = new Map(experience.map((turn) => [turn.seq, turn]));
+  const roundsByCall = new Map(rounds.map((round) => [round.callId, round]));
   const [messages, setMessages] = useState(chat.messages);
   const [live, setLive] = useState<string | null>(null);
   const [busy, setBusy] = useState(chat.busy);
@@ -418,6 +454,18 @@ export function ChatThread({ chat }: { chat: ChatView }) {
               </p>
             </details>
           ) : null}
+          {chat.reflects ? (
+            <p className="text-xs text-muted">
+              This reflection read{" "}
+              <Link
+                href={`/dashboard/chats/${chat.reflects.conversationId}#seq-${chat.reflects.seq}`}
+                className="font-medium text-brand-text hover:underline"
+              >
+                turn {chat.reflects.seq} of conversation {chat.reflects.conversationId.slice(0, 8)}
+              </Link>
+              . Each lesson it proposed shows the curator&apos;s round under the call.
+            </p>
+          ) : null}
           <p className="flex flex-wrap items-center gap-1.5 text-xs text-muted">
             <span className="font-medium">Tools:</span>
             {chat.tools.length === 0
@@ -443,6 +491,9 @@ export function ChatThread({ chat }: { chat: ChatView }) {
                   busy={busy}
                   reflection={reflections[entry.seq]}
                   onReflect={(seq) => void reflect(seq)}
+                  turn={turns.get(entry.seq)}
+                  rounds={roundsByCall}
+                  reflectable={chat.kind === "chat"}
                   saveCaseHref={
                     chat.prompt && chat.kind === "chat"
                       ? `/dashboard/studio/prompts/${chat.prompt.name}?view=evals&from=${chat.id}&seq=${entry.seq}`
@@ -469,45 +520,54 @@ export function ChatThread({ chat }: { chat: ChatView }) {
         </div>
       </div>
 
-      <footer className="shrink-0 border-t border-line bg-panel px-6 py-4">
-        <div className="mx-auto max-w-3xl">
-          {sendError ? <p className="mb-2 text-sm text-danger">{sendError}</p> : null}
-          <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              void send();
-            }}
-            className="flex items-end gap-3"
-          >
-            <textarea
-              value={draft}
-              onChange={(event) => setDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                  event.preventDefault();
-                  void send();
-                }
+      {chat.kind !== "chat" ? (
+        <footer className="shrink-0 border-t border-line bg-panel px-6 py-3">
+          <p className="mx-auto max-w-3xl text-xs text-muted">
+            {chat.kind === "eval" ? "An eval case's" : "A reflection's"} conversation is a record of
+            a run: it takes no messages.
+          </p>
+        </footer>
+      ) : (
+        <footer className="shrink-0 border-t border-line bg-panel px-6 py-4">
+          <div className="mx-auto max-w-3xl">
+            {sendError ? <p className="mb-2 text-sm text-danger">{sendError}</p> : null}
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                void send();
               }}
-              rows={2}
-              maxLength={1_000_000}
-              aria-label="Message"
-              placeholder={
-                busy
-                  ? "Waiting for the reply…"
-                  : "Write a message. Enter sends, Shift+Enter adds a line."
-              }
-              className="block max-h-48 min-h-11 w-full resize-y rounded-lg border border-line bg-page px-3 py-2 text-sm text-fg shadow-sm placeholder:text-muted/60 focus:outline-2 focus:outline-brand"
-            />
-            <button
-              type="submit"
-              disabled={busy || sending || draft.trim() === ""}
-              className="inline-flex h-11 shrink-0 items-center justify-center rounded-lg bg-brand px-4 text-sm font-medium text-on-brand shadow-sm hover:bg-brand/85 disabled:cursor-not-allowed disabled:opacity-60"
+              className="flex items-end gap-3"
             >
-              {sending ? "Sending…" : "Send"}
-            </button>
-          </form>
-        </div>
-      </footer>
+              <textarea
+                value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                    event.preventDefault();
+                    void send();
+                  }
+                }}
+                rows={2}
+                maxLength={1_000_000}
+                aria-label="Message"
+                placeholder={
+                  busy
+                    ? "Waiting for the reply…"
+                    : "Write a message. Enter sends, Shift+Enter adds a line."
+                }
+                className="block max-h-48 min-h-11 w-full resize-y rounded-lg border border-line bg-page px-3 py-2 text-sm text-fg shadow-sm placeholder:text-muted/60 focus:outline-2 focus:outline-brand"
+              />
+              <button
+                type="submit"
+                disabled={busy || sending || draft.trim() === ""}
+                className="inline-flex h-11 shrink-0 items-center justify-center rounded-lg bg-brand px-4 text-sm font-medium text-on-brand shadow-sm hover:bg-brand/85 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {sending ? "Sending…" : "Send"}
+              </button>
+            </form>
+          </div>
+        </footer>
+      )}
     </div>
   );
 }

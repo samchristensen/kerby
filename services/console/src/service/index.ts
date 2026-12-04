@@ -4,6 +4,7 @@ import { createChats } from "./chats.ts";
 import { createEvals } from "./evals.ts";
 import { createIntegrations } from "./integrations.ts";
 import { createMemory } from "./memory.ts";
+import { createReflection } from "./reflection.ts";
 import { createSearch } from "./search.ts";
 import { createStudio } from "./studio.ts";
 import { createSubscriptions } from "./subscriptions.ts";
@@ -20,6 +21,7 @@ export function createConsoleService(deps: ConsoleDeps): ConsoleService {
     ...createChats(deps),
     ...createSearch(deps),
     ...createMemory(deps),
+    ...createReflection(deps),
     ...createStudio(deps),
     ...createEvals(deps),
     ...createTools(deps),
