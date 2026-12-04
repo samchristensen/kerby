@@ -2262,6 +2262,15 @@ describe("experience lessons over http", () => {
     });
     // A new cue is embedded at once, by a worker, so the next accept and retrieval compare the cue as it reads now.
     expect(embeds).toEqual([good.lesson.id]);
+    // The server lints an edit as it lints an accept: a cue tied to one order never reaches the lesson.
+    const tooSpecific = await h.call(
+      t.secret,
+      "PATCH",
+      `/v1/experience/lessons/${good.lesson.id}`,
+      { cue: "When order ORD-123456 for ada@example.com was refused" },
+    );
+    expect(tooSpecific.status).toBe(400);
+    expect((await codeOf(tooSpecific)).code).toBe("lesson_lint");
 
     // The server runs the same lint as the console; a proposal that fails it never goes live.
     const linted = await h.call(
@@ -2290,7 +2299,7 @@ describe("experience lessons over http", () => {
       ).counts,
     ).toEqual({ pending: 1, live: 1, retired: 0 });
 
-    // A live lesson is not a proposal, so it cannot be rejected.
+    // A live lesson is not a proposal, so it cannot be rejected; a proposal is rejected, never retired.
     const notProposal = await h.call(
       t.secret,
       "POST",
@@ -2299,8 +2308,15 @@ describe("experience lessons over http", () => {
         reason: "not_true",
       },
     );
-    expect(notProposal.status).toBe(400);
-    expect((await codeOf(notProposal)).code).toBe("invalid_request");
+    expect(notProposal.status).toBe(409);
+    expect((await codeOf(notProposal)).code).toBe("lesson_state");
+    const notLive = await h.call(
+      t.secret,
+      "POST",
+      `/v1/experience/lessons/${vague.lesson.id}/retire`,
+    );
+    expect(notLive.status).toBe(409);
+    expect((await codeOf(notLive)).code).toBe("lesson_state");
 
     const rejected = await h.call(
       t.secret,
@@ -2328,9 +2344,12 @@ describe("experience lessons over http", () => {
       cue: "When something else happens",
     });
     expect(after.status).toBe(409);
-    expect((await codeOf(after)).code).toBe("lesson_retired");
+    expect((await codeOf(after)).code).toBe("lesson_state");
     expect(
       (await h.call(t.secret, "POST", `/v1/experience/lessons/${good.lesson.id}/accept`)).status,
+    ).toBe(409);
+    expect(
+      (await h.call(t.secret, "POST", `/v1/experience/lessons/${good.lesson.id}/retire`)).status,
     ).toBe(409);
 
     // Filters and a bad cursor.

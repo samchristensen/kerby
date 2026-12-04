@@ -18,7 +18,7 @@ import {
   getLesson,
   LessonLimitError,
   LessonNotFoundError,
-  LessonRetiredError,
+  LessonStateError,
   LessonValidationError,
   listEvidence,
   listLessons,
@@ -32,6 +32,7 @@ import {
   recordLessonUses,
   recordReflection,
   recordTurnExperience,
+  rejectLesson,
   retireLesson,
   supersedeLesson,
   type UpsertLessonInput,
@@ -186,7 +187,7 @@ describe("upsertLesson and evidence", () => {
     // Retiring one frees a slot.
     const { rows } = await tenant.db.query<{ id: string }>("select id from lessons limit 1");
     const firstId = rows[0]?.id ?? expect.fail("no row");
-    await retireLesson(tenant.db, firstId, "not_worth_it");
+    await rejectLesson(tenant.db, firstId, "not_worth_it");
     const added = await upsertLesson(tenant.db, sampleInput(conv));
     expect(added.created).toBe(true);
   });
@@ -241,7 +242,7 @@ describe("supersede and retire", () => {
     await expect(supersedeLesson(tenant.db, first.lesson.id, sampleInput(conv2))).rejects.toThrow(
       LessonValidationError,
     );
-    await expect(acceptLesson(tenant.db, first.lesson.id)).rejects.toThrow(LessonValidationError);
+    await expect(acceptLesson(tenant.db, first.lesson.id)).rejects.toThrow(LessonStateError);
   });
 
   it("retires a lesson so it is not retrievable, frees its cue slot, and refuses re-activation", async () => {
@@ -273,15 +274,67 @@ describe("supersede and retire", () => {
         limit: 5,
       }),
     ).toEqual([]);
-    await expect(acceptLesson(tenant.db, retired.id)).rejects.toThrow(LessonRetiredError);
+    await expect(acceptLesson(tenant.db, retired.id)).rejects.toThrow(LessonStateError);
     await expect(supersedeLesson(tenant.db, retired.id, sampleInput(conv))).rejects.toThrow(
-      LessonRetiredError,
+      LessonStateError,
     );
 
     // Because the retired row left the partial unique index, a fresh lesson with the same cue succeeds.
     const fresh = await upsertLesson(tenant.db, sampleInput(conv));
     expect(fresh.created).toBe(true);
     expect(fresh.lesson.id).not.toBe(retired.id);
+  });
+});
+
+describe("state changes", () => {
+  it("accepts and rejects only a proposal, retires only a live lesson, and accepts only the revision checked", async () => {
+    await using tenant = await createTestTenant();
+    const conv = await conversation(tenant);
+    const a = (await upsertLesson(tenant.db, sampleInput(conv))).lesson;
+    const b = (
+      await upsertLesson(tenant.db, sampleInput(conv, { cue: "When the invoice tool times out" }))
+    ).lesson;
+
+    await expect(retireLesson(tenant.db, a.id)).rejects.toThrow(
+      "only a live lesson can be retired; this one is proposed",
+    );
+    // Edited after it was read: the old revision is not the one that goes live.
+    await updateLesson(tenant.db, a.id, { lesson: "Explain the rate limit; do not retry." });
+    await expect(acceptLesson(tenant.db, a.id, a.revision)).rejects.toThrow(
+      /changed since it was read/,
+    );
+    const live = await acceptLesson(tenant.db, a.id, a.revision + 1);
+    expect(live.status).toBe("live");
+    await expect(acceptLesson(tenant.db, a.id)).rejects.toThrow(LessonStateError);
+    await expect(rejectLesson(tenant.db, a.id, "not_true")).rejects.toThrow(LessonStateError);
+
+    await rejectLesson(tenant.db, b.id, "too_generic");
+    await expect(rejectLesson(tenant.db, b.id, "too_generic")).rejects.toThrow(LessonStateError);
+    await expect(retireLesson(tenant.db, b.id)).rejects.toThrow(LessonStateError);
+    await expect(retireLesson(tenant.db, crypto.randomUUID())).rejects.toThrow(LessonNotFoundError);
+  });
+
+  it("counts uses without moving updated_at, and pages by creation", async () => {
+    await using tenant = await createTestTenant();
+    const conv = await conversation(tenant);
+    const older = (await upsertLesson(tenant.db, sampleInput(conv, { status: "live" }))).lesson;
+    const newer = (
+      await upsertLesson(
+        tenant.db,
+        sampleInput(conv, { status: "live", cue: "When the invoice tool times out" }),
+      )
+    ).lesson;
+    await recordLessonUses(tenant.db, [older.id]);
+    await recordLessonEffect(tenant.db, [older.id], "win");
+    const counted = await getLesson(tenant.db, older.id);
+    expect(counted?.uses).toBe(1);
+    expect(counted?.updatedAt).toEqual(older.updatedAt);
+    // An edit of the older one does not move it ahead of the newer one.
+    await updateLesson(tenant.db, older.id, { lesson: "Explain the rate limit; do not retry." });
+    const page = await listLessonsPage(tenant.db, { limit: 1 });
+    expect(page.lessons.map((l) => l.id)).toEqual([newer.id]);
+    const rest = await listLessonsPage(tenant.db, { limit: 1, cursor: page.nextCursor ?? "" });
+    expect(rest.lessons.map((l) => l.id)).toEqual([older.id]);
   });
 });
 
@@ -300,7 +353,7 @@ describe("lesson revisions", () => {
     expect(edited.revision).toBe(2);
     // The same values again change nothing a turn would see.
     expect((await updateLesson(tenant.db, lesson.id, { kind: "procedure" })).revision).toBe(2);
-    await retireLesson(tenant.db, lesson.id);
+    await rejectLesson(tenant.db, lesson.id, "not_true");
 
     const read = await readLessonRevisions(tenant.db, [
       { id: lesson.id, revision: 2 },
@@ -638,7 +691,7 @@ describe("the review loop's reads and edits", () => {
         scope: "prompt:support",
       }),
     );
-    await retireLesson(tenant.db, retired.lesson.id);
+    await rejectLesson(tenant.db, retired.lesson.id, "too_specific");
     expect(await countLessons(tenant.db)).toEqual({ pending: 1, live: 1, retired: 1 });
 
     const all = await listLessonsPage(tenant.db, { limit: 2 });
@@ -712,10 +765,10 @@ describe("the review loop's reads and edits", () => {
       }),
     ).rejects.toThrow(LessonValidationError);
 
-    await retireLesson(tenant.db, first.lesson.id);
+    await rejectLesson(tenant.db, first.lesson.id, "not_true");
     await expect(
       updateLesson(tenant.db, first.lesson.id, { cue: "Anything else" }),
-    ).rejects.toThrow(LessonRetiredError);
+    ).rejects.toThrow(LessonStateError);
     await expect(updateLesson(tenant.db, crypto.randomUUID(), { cue: "Anything" })).rejects.toThrow(
       LessonNotFoundError,
     );
@@ -869,6 +922,7 @@ describe("reflections, settings, and migrations", () => {
         "experience/0002_effect.sql",
         "experience/0003_min_similarity.sql",
         "experience/0004_revisions.sql",
+        "experience/0005_created_order.sql",
       ]);
       expect((await readExperienceSettings(db)).enabled).toBe(false);
     } finally {

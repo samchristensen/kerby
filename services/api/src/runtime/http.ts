@@ -60,7 +60,7 @@ import { pollEvents } from "@kerby/events";
 import {
   LessonLimitError,
   LessonNotFoundError,
-  LessonRetiredError,
+  LessonStateError,
   LessonValidationError,
 } from "@kerby/experience";
 import { log, withTenant } from "@kerby/observability";
@@ -376,8 +376,8 @@ export function createApiApp(deps: ApiDeps): FetchHandler {
               throw new HttpError(400, "invalid_request", error.message);
             if (error instanceof LessonNotFoundError)
               throw new HttpError(404, "not_found", error.message);
-            if (error instanceof LessonRetiredError)
-              throw new HttpError(409, "lesson_retired", error.message);
+            if (error instanceof LessonStateError)
+              throw new HttpError(409, "lesson_state", error.message);
             if (error instanceof LessonLintError)
               throw new HttpError(400, "lesson_lint", error.message);
             if (error instanceof LessonValidationError)

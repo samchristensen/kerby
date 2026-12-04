@@ -9,7 +9,7 @@ export {
   EvidenceRequiredError,
   LessonLimitError,
   LessonNotFoundError,
-  LessonRetiredError,
+  LessonStateError,
   LessonValidationError,
 } from "./errors.ts";
 /** @public Specificity lint for console edit form and server-side accept (Plan 0008 E3). */
@@ -68,6 +68,7 @@ export {
   recordLessonUses,
   recordReflection,
   recordTurnExperience,
+  rejectLesson,
   retireLesson,
   setLessonEmbedding,
   supersedeLesson,

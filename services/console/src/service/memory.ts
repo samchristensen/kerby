@@ -122,8 +122,8 @@ async function refusal(response: Response): Promise<FormFailure> {
     }
     case "invalid_request":
       return refuse(message ?? "The request was refused.");
-    case "lesson_retired":
-      return refuse("This lesson is retired and can no longer be changed.");
+    case "lesson_state":
+      return refuse(message ?? "This lesson changed since the page loaded. Reload it.");
     case "lesson_limit":
       return refuse(message ?? "The library is full.");
     case "not_found":

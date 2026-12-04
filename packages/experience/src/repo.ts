@@ -8,7 +8,7 @@ import {
   EvidenceRequiredError,
   LessonLimitError,
   LessonNotFoundError,
-  LessonRetiredError,
+  LessonStateError,
   LessonValidationError,
 } from "./errors.ts";
 import {
@@ -520,7 +520,7 @@ export async function supersedeLesson(
     const current = locked[0];
     if (!current) throw new LessonNotFoundError("lesson not found");
     if (current.status === "retired") {
-      throw new LessonRetiredError("cannot supersede a retired lesson");
+      throw new LessonStateError("cannot supersede a retired lesson");
     }
     if (current.superseded_by !== null) {
       throw new LessonValidationError("lesson is already superseded");
@@ -580,29 +580,73 @@ export async function supersedeLesson(
   });
 }
 
-/** @public Promote a proposed (non-retired, non-superseded) lesson to `live` so retrieval can return it (ADR 0026). */
-export async function acceptLesson(db: TenantQueryable, lessonId: string): Promise<LessonRecord> {
-  if (!isUuid(lessonId)) throw new LessonNotFoundError("lesson not found");
-  const { rows } = await db.query<LessonRow>(
-    `update lessons set status = 'live', updated_at = now()
-      where id = $1 and status <> 'retired' and superseded_by is null
-     returning ${LESSON_COLUMNS}`,
-    [lessonId],
-  );
-  if (rows[0]) return lessonFromRow(rows[0]);
-  const { rows: existing } = await db.query<{ status: LessonStatus; superseded_by: string | null }>(
-    "select status, superseded_by from lessons where id = $1",
-    [lessonId],
-  );
-  const row = existing[0];
+/** Why a conditional status change matched no row: not found, or the state it needed. */
+async function stateConflict(
+  db: TenantQueryable,
+  lessonId: string,
+  action: "accept" | "reject" | "retire",
+  revision: number | undefined,
+): Promise<never> {
+  const { rows } = await db.query<{
+    status: LessonStatus;
+    superseded_by: string | null;
+    revision: number;
+  }>("select status, superseded_by, revision from lessons where id = $1", [lessonId]);
+  const row = rows[0];
   if (!row) throw new LessonNotFoundError("lesson not found");
-  if (row.status === "retired") throw new LessonRetiredError("cannot accept a retired lesson");
-  throw new LessonValidationError("cannot accept a superseded lesson");
+  if (row.superseded_by !== null)
+    throw new LessonStateError(`cannot ${action} a superseded lesson`);
+  if (revision !== undefined && row.revision !== revision) {
+    throw new LessonStateError(
+      `the lesson changed since it was read (revision ${row.revision}, not ${revision}); read it again`,
+    );
+  }
+  const needed = action === "retire" ? "live" : "proposed";
+  const done = { accept: "accepted", reject: "rejected", retire: "retired" }[action];
+  throw new LessonStateError(`only a ${needed} lesson can be ${done}; this one is ${row.status}`);
 }
 
 /**
- * @public Retire a lesson (also used when rejecting a proposal). Retired lessons leave the active partial index
- * and are never returned by `matchLessons` (ADR 0026).
+ * @public Make a proposal `live` so retrieval can return it (ADR 0026). One conditional update, so two reviewers never
+ * both act: it must still be proposed and, when `revision` is given, still the text that was checked (ADR 0028).
+ */
+export async function acceptLesson(
+  db: TenantQueryable,
+  lessonId: string,
+  revision?: number,
+): Promise<LessonRecord> {
+  if (!isUuid(lessonId)) throw new LessonNotFoundError("lesson not found");
+  const { rows } = await db.query<LessonRow>(
+    `update lessons set status = 'live', updated_at = now()
+      where id = $1 and status = 'proposed' and superseded_by is null
+        and ($2::int is null or revision = $2)
+     returning ${LESSON_COLUMNS}`,
+    [lessonId, revision ?? null],
+  );
+  if (rows[0]) return lessonFromRow(rows[0]);
+  return stateConflict(db, lessonId, "accept", revision);
+}
+
+/** @public Turn a proposal down: it is retired with the reason, in one conditional update (ADR 0028). */
+export async function rejectLesson(
+  db: TenantQueryable,
+  lessonId: string,
+  reason: string,
+): Promise<LessonRecord> {
+  if (!isUuid(lessonId)) throw new LessonNotFoundError("lesson not found");
+  const { rows } = await db.query<LessonRow>(
+    `update lessons set status = 'retired', retired_reason = $2, updated_at = now()
+      where id = $1 and status = 'proposed' and superseded_by is null
+     returning ${LESSON_COLUMNS}`,
+    [lessonId, reason],
+  );
+  if (rows[0]) return lessonFromRow(rows[0]);
+  return stateConflict(db, lessonId, "reject", undefined);
+}
+
+/**
+ * @public Retire a live lesson: it leaves the active partial index and is never returned by `matchLessons`, while the row
+ * and its evidence stay (ADR 0026). A proposal is rejected instead; a retired lesson is already retired (ADR 0028).
  */
 export async function retireLesson(
   db: TenantQueryable,
@@ -615,13 +659,12 @@ export async function retireLesson(
         set status = 'retired',
             retired_reason = coalesce($2, retired_reason),
             updated_at = now()
-      where id = $1
+      where id = $1 and status = 'live'
      returning ${LESSON_COLUMNS}`,
     [lessonId, reason ?? null],
   );
-  const row = rows[0];
-  if (!row) throw new LessonNotFoundError("lesson not found");
-  return lessonFromRow(row);
+  if (rows[0]) return lessonFromRow(rows[0]);
+  return stateConflict(db, lessonId, "retire", undefined);
 }
 
 /**
@@ -702,7 +745,7 @@ export async function listEvidence(
   return rows.map(evidenceFromRow);
 }
 
-/** @public List lessons matching optional status, kind, component, and scope filters, most recently updated first. */
+/** @public List lessons matching optional status, kind, component, and scope filters, newest first. */
 export async function listLessons(
   db: TenantQueryable,
   filter: ListLessonsFilter = {},
@@ -724,7 +767,7 @@ export async function listLessons(
         and ($3::text is null or component = $3)
         and ($4::text is null or scope = $4)
         and ($5::boolean or superseded_by is null)
-      order by updated_at desc, id desc
+      order by created_at desc, id desc
       limit $6`,
     [
       filter.status ?? null,
@@ -738,12 +781,15 @@ export async function listLessons(
   return rows.map(lessonFromRow);
 }
 
-/** A page cursor: the last row's `updated_at` to the microsecond and its id (as `GET /v1/conversations`). */
+/**
+ * A page cursor: the last row's `created_at` to the microsecond and its id. Creation order never moves, so a review or a
+ * counter while a person pages never makes a lesson jump past the cursor (ADR 0028).
+ */
 const CURSOR =
   /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z)_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 
 /**
- * @public One page of lessons for the console, most recently updated first, with an optional word filter over the cue
+ * @public One page of lessons for the console, newest first, with an optional word filter over the cue
  * and the lesson. A page's `nextCursor` goes back in as `cursor`; invalid input is a validation error (Plan 0008 E3).
  */
 export async function listLessonsPage(
@@ -769,7 +815,7 @@ export async function listLessonsPage(
   const search = q?.trim() ? q.trim() : null;
   const { rows } = await db.query<LessonRow & { cursor_at: string }>(
     `select ${LESSON_COLUMNS},
-            to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as cursor_at
+            to_char(created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as cursor_at
        from lessons
       where ($1::text is null or status = $1)
         and ($2::text is null or kind = $2)
@@ -779,8 +825,8 @@ export async function listLessonsPage(
         and ($6::text is null
              or cue_tsv @@ websearch_to_tsquery('english', $6)
              or to_tsvector('english', lesson) @@ websearch_to_tsquery('english', $6))
-        and ($7::timestamptz is null or (updated_at, id) < ($7::timestamptz, $8::uuid))
-      order by updated_at desc, id desc
+        and ($7::timestamptz is null or (created_at, id) < ($7::timestamptz, $8::uuid))
+      order by created_at desc, id desc
       limit $9`,
     [
       rest.status ?? null,
@@ -863,7 +909,7 @@ export async function updateLesson(
     const row = current[0];
     if (!row) throw new LessonNotFoundError("lesson not found");
     if (row.status === "retired") {
-      throw new LessonRetiredError("a retired lesson cannot be edited");
+      throw new LessonStateError("a retired lesson cannot be edited");
     }
     const nextCue = cue ?? row.cue;
     const keyChanged = cueKey(nextCue) !== row.cue_key;
@@ -1015,7 +1061,7 @@ export async function recordLessonUses(
   if (ids.length === 0) return 0;
   const { rowCount } = await db.query(
     `update lessons
-        set uses = uses + 1, last_used_at = now(), updated_at = now()
+        set uses = uses + 1, last_used_at = now()
       where id = any($1::uuid[])`,
     [ids],
   );
@@ -1039,8 +1085,7 @@ export async function recordLessonEffect(
   const { rowCount } = await db.query(
     `update lessons
         set wins = wins + case when $2 = 'win' then 1 else 0 end,
-            losses = losses + case when $2 = 'loss' then 1 else 0 end,
-            updated_at = now()
+            losses = losses + case when $2 = 'loss' then 1 else 0 end
       where id = any($1::uuid[])`,
     [ids, effect],
   );

@@ -52,6 +52,7 @@ import {
   listLessonsPage,
   readExperienceEffect,
   readExperienceSettings,
+  rejectLesson,
   retireLesson,
   type UpdateLessonInput,
   updateExperienceSettings,
@@ -322,6 +323,15 @@ export async function updateExperienceLesson(
   };
   const before = await getLesson(ctx.db, id);
   if (!before) throw new NotFoundError("lesson not found");
+  // The same lint the console's form runs, on the lesson as it would read after the edit: the server never trusts the
+  // form. The duplicate check waits for the accept, which has the new cue's vector.
+  const problems = lintLesson({
+    cue: update.cue ?? before.cue,
+    lesson: update.lesson ?? before.lesson,
+    component: update.component ?? before.component,
+    scope: update.scope ?? before.scope,
+  });
+  if (problems.length > 0) throw new LessonLintError(problems);
   const updated = await updateLesson(ctx.db, id, update);
   if (updated.cueKey !== before.cueKey) {
     // The edit cleared the old cue's vector; embed the new one now. The edit stands either way: an accept embeds again.
@@ -410,7 +420,8 @@ export async function acceptExperienceLesson(
     nearestLive: nearest ?? null,
   });
   if (problems.length > 0) throw new LessonLintError(problems);
-  await acceptLesson(ctx.db, id);
+  // Only the revision that was checked goes live: an edit in between is a 409, and so is a second reviewer.
+  await acceptLesson(ctx.db, id, current.revision);
   await audit(deps.control, {
     tenantId: principal.tenantId,
     actor: principal.actor,
@@ -422,8 +433,8 @@ export async function acceptExperienceLesson(
 }
 
 /**
- * `POST /v1/experience/lessons/:id/reject`: only a proposal can be rejected; the reason is kept beside the retired
- * row so the review's outcome is measurable later (Plan 0008 E3).
+ * `POST /v1/experience/lessons/:id/reject`: only a proposal can be rejected (else 409); the reason is kept beside the
+ * retired row so the review's outcome is measurable later (Plan 0008 E3, ADR 0028).
  */
 export async function rejectExperienceLesson(
   deps: ApiDeps,
@@ -432,12 +443,7 @@ export async function rejectExperienceLesson(
   id: string,
   body: RejectLessonRequest,
 ): Promise<LessonView> {
-  const current = await getLesson(ctx.db, id);
-  if (!current) throw new NotFoundError("lesson not found");
-  if (current.status !== "proposed") {
-    throw new LessonValidationError("only a proposed lesson can be rejected");
-  }
-  await retireLesson(ctx.db, id, body.reason);
+  await rejectLesson(ctx.db, id, body.reason);
   await audit(deps.control, {
     tenantId: principal.tenantId,
     actor: principal.actor,
@@ -447,24 +453,23 @@ export async function rejectExperienceLesson(
   return getExperienceLesson(ctx, id);
 }
 
-/** `POST /v1/experience/lessons/:id/retire`: a live lesson leaves retrieval but the row and its evidence stay. */
+/**
+ * `POST /v1/experience/lessons/:id/retire`: a live lesson leaves retrieval but the row and its evidence stay. Anything
+ * else is a 409: a proposal is rejected, a retired lesson already is (ADR 0028).
+ */
 export async function retireExperienceLesson(
   deps: ApiDeps,
   ctx: TenantContext,
   principal: Principal,
   id: string,
 ): Promise<LessonView> {
-  const current = await getLesson(ctx.db, id);
-  if (!current) throw new NotFoundError("lesson not found");
-  if (current.status !== "retired") {
-    await retireLesson(ctx.db, id);
-    await audit(deps.control, {
-      tenantId: principal.tenantId,
-      actor: principal.actor,
-      action: "experience.lesson.retire",
-      detail: { lessonId: id },
-    });
-  }
+  await retireLesson(ctx.db, id);
+  await audit(deps.control, {
+    tenantId: principal.tenantId,
+    actor: principal.actor,
+    action: "experience.lesson.retire",
+    detail: { lessonId: id },
+  });
   return getExperienceLesson(ctx, id);
 }
 

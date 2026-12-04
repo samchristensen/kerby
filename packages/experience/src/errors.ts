@@ -15,9 +15,12 @@ export class LessonLimitError extends Error {
   override name = "LessonLimitError";
 }
 
-/** @public A retired lesson is read-only and cannot be accepted, edited, or superseded (Plan 0008 E3). */
-export class LessonRetiredError extends Error {
-  override name = "LessonRetiredError";
+/**
+ * @public The lesson is not in the state the change needs: only a proposal is accepted or rejected, only a live lesson
+ * retired, a retired lesson is read-only, and an accept of a revision that changed since it was read is refused (ADR 0028).
+ */
+export class LessonStateError extends Error {
+  override name = "LessonStateError";
 }
 
 /** @public A lesson field failed boundary validation (length cap, scope format, confidence range, or conflict). */

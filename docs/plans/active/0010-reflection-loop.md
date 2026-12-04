@@ -31,7 +31,7 @@ depend on it and can start at once.
   `lessons.revision`); a retried turn rebuilds the same block from it; `uses` and the effect step use those ids. The block
   gets a fixed header and footer inside the budget; no lessons means no block. Tests: a retried turn sees the same block
   after a lesson is retired between attempts; a turn with no lessons is byte-identical.
-- [ ] api: state conflicts are 409 (`LessonStateError`): reject a non-proposed lesson, retire a non-live one, edit a
+- [x] api: state conflicts are 409 (`LessonStateError`): reject a non-proposed lesson, retire a non-live one, edit a
   retired one; accept and reject update with a status/revision condition (no check-then-act); `PATCH` runs the lint
   server-side; the list cursor orders by `created_at`, and counters no longer touch `updated_at`.
 - [ ] `MAX_LESSONS` counted under a tenant-wide advisory lock; a full library is a recorded outcome, not a retry.
@@ -129,3 +129,4 @@ retiring probe replay and ablation (they stay until evals have measured enough t
 - 2026-12-04 R0: `experience_settings.min_similarity` (0.35, `experience/0003`), settable by `PUT /v1/experience/settings`; keyword match is an OR of `plainto_tsquery` terms; with an embedding, lessons the model has not embedded match by word in the same query, ranked after semantic ones. The floor's measurement on a real model waits for a key (plan 0002 Blocked).
 - 2026-12-04 R0: `embed-lesson { lessonId, cueKey }` on the `search` lane; the api spawns it after a cue edit and before accepting a lesson with no vector, and waits `searchWaitMs`; no answer in time is a 503 `embedding_unavailable` on accept (the edit stands). No model or a refusal leaves the check to the text. A task for an older cue writes nothing. Also fixed the contracts test the floor commit broke.
 - 2026-12-04 R0: `lessons.revision` plus `lesson_revisions` (every text a lesson had; `experience/0004`), so a retry rebuilds the block from `(id, revision)` even after an edit or a retire; R1's pending revision will be a row past `lessons.revision`. The block is `<lessons>`, one line of guidance, the lines, `</lessons>`, all inside the 1 200-character budget; probe replay injects the same frame.
+- 2026-12-04 R0: `LessonStateError` replaces `LessonRetiredError` (409 `lesson_state`, the console shows the api's message); `acceptLesson(id, revision)`, `rejectLesson` and `retireLesson` are single conditional updates; the server lints a PATCH (without the duplicate check, which waits for the accept's vector); shelves page by `created_at` (`experience/0005` swaps the index); `uses` and the effect counters leave `updated_at` alone.
