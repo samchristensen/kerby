@@ -3909,6 +3909,36 @@ describe("experience evaluation (Plan 0008 E5)", () => {
     expect(rows[0]?.count).toBe(1);
   });
 
+  it("indexes only a chat, and never reflects on a reflection", async () => {
+    const h = await harness({ modelKeys: async () => "key-0123456789", echo: false });
+    const t = await h.tenant("acme");
+    await updateExperienceSettings(t.ctx.db, { enabled: true, mode: "shadow" });
+    const followUps: Record<string, string[]> = {};
+    for (const kind of ["chat", "eval", "reflection"] as const) {
+      const conversation = await insertConversation(t.ctx.db, {
+        integrationId: t.integrationId,
+        model: "fake/fake-1",
+        system: "Be brief.",
+        kind,
+      });
+      await h.post(t, conversation.id, "hello");
+      await h.settled(t, conversation.id, 2);
+      const { rows } = await t.ctx.db.query<{ task_name: string }>(
+        `select task_name from absurd.t_index where params->>'conversationId' = $1
+         union all
+         select task_name from absurd.t_reflect where params->>'conversationId' = $1
+         order by task_name`,
+        [conversation.id],
+      );
+      followUps[kind] = rows.map((row) => row.task_name);
+    }
+    expect(followUps).toEqual({
+      chat: ["index-conversation", "reflect-conversation"],
+      eval: ["reflect-conversation"],
+      reflection: [],
+    });
+  });
+
   it("spawns no reflection when experience is off", async () => {
     const h = await harness({ runtime: curating(entry), modelKeys: async () => "key-0123456789" });
     const t = await h.tenant("acme");

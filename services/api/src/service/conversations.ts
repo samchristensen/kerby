@@ -43,6 +43,7 @@ function conversationResource(
     id: string;
     externalUserId: string | null;
     integrationId: string | null;
+    kind: Conversation["kind"];
     model: string;
     reasoning: Conversation["reasoning"];
     system: string;
@@ -58,6 +59,7 @@ function conversationResource(
     id: record.id,
     externalUserId: record.externalUserId,
     integrationId: record.integrationId,
+    kind: record.kind,
     model: record.model,
     reasoning: record.reasoning,
     system: record.system,
@@ -82,6 +84,7 @@ export async function listTenantConversations(
       id: record.id,
       externalUserId: record.externalUserId,
       integrationId: record.integrationId,
+      kind: record.kind,
       model: record.model,
       title: record.title,
       createdAt: record.createdAt.toISOString(),

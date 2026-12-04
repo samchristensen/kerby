@@ -30,7 +30,7 @@ clearest trigger and an eval re-run is how it measures a lesson.
 
 ### E2 The store
 
-- [ ] `conversations.kind` (`chat`, `eval`, `reflection`; default `chat`), respected by: Chats listing (filter, badge),
+- [x] `conversations.kind` (`chat`, `eval`, `reflection`; default `chat`), respected by: Chats listing (filter, badge),
   search indexing (only `chat`), and `enqueueAfterTurn` (no reflection of a `reflection`; plan 0010 uses the rest).
 - [ ] `packages/evals`: `evalsMigrationsDir` (`0001_evals.sql`: `eval_suites`, `eval_cases`, `eval_runs`,
   `eval_results`, `eval_settings` with `grader_model`), added to `tenantMigrationDirs` after `prompts`; ARCHITECTURE.md's
@@ -117,3 +117,7 @@ intermediate messages, and anything that reflects (plan 0010).
 - 2026-12-04 E1: `conversations.reasoning` (`conversations/0008`), `CreateConversationRequest.reasoning` (refused beside
   `prompt`), a chat body's optional `reasoning` (no body migration: absent already means the default), `RenderedPrompt`
   and the conversation resource carry it, Studio's Model card has a Reasoning select, and `runTurn` passes it.
+- 2026-12-04 E2: `conversations.kind` (`conversations/0009`, indexed with `updated_at`); `GET /v1/conversations?kind=`
+  (`chat` default, `eval`, `reflection`, `all`) and `kind` on the resource; only `chat` is indexed (follow-up skips the
+  spawn, and `search_progress` is made only for a chat, which also covers a backfill); a `reflection` is never reflected
+  on. The console's badge and filter land with E6's Chats change.

@@ -2,6 +2,7 @@
 // on — a background reflection of the turn. Both are spawned in one tenant transaction, each idempotent per turn, so a
 // retried turn or a person's own reflection is the same task. Neither can fail the turn: they are logged and dropped.
 import { hintTenantWork } from "@kerby/control-plane";
+import type { ConversationRecord } from "@kerby/conversations";
 import type { TenantContext } from "@kerby/db";
 import { spawnInTx } from "@kerby/durable";
 import { MAX_REFLECTIONS_PER_TURN, readExperienceSettings } from "@kerby/experience";
@@ -19,25 +20,31 @@ async function experienceEnabled(ctx: TenantContext): Promise<boolean> {
 }
 
 /**
- * Queue what follows a turn: `index-conversation` through `lastSeq`, and when experience is enabled one
- * `reflect-conversation` for the turn that started at `turnSeq`. The task idempotency keys make repeats free.
+ * Queue what follows a turn: `index-conversation` through `lastSeq` for a chat (an eval case or a reflection is not
+ * something to search, ADR 0027), and when experience is enabled one `reflect-conversation` for the turn that started at
+ * `turnSeq`, never of a reflection. The task idempotency keys make repeats free.
  */
 export async function enqueueAfterTurn(
   deps: WorkerDeps,
   ctx: TenantContext,
-  conversationId: string,
+  conversation: Pick<ConversationRecord, "id" | "kind">,
   lastSeq: number,
   turnSeq: number,
 ): Promise<void> {
+  const conversationId = conversation.id;
   try {
-    const reflect = await experienceEnabled(ctx);
+    const reflect = conversation.kind !== "reflection" && (await experienceEnabled(ctx));
+    const index = conversation.kind === "chat";
+    if (!reflect && !index) return;
     await ctx.db.transaction(async (tx) => {
-      await spawnInTx(
-        tx,
-        "index-conversation",
-        { conversationId },
-        { idempotencyKey: `index:${conversationId}:${lastSeq}` },
-      );
+      if (index) {
+        await spawnInTx(
+          tx,
+          "index-conversation",
+          { conversationId },
+          { idempotencyKey: `index:${conversationId}:${lastSeq}` },
+        );
+      }
       // At most one reflection per turn: the cap the plan sets, and the turn's one idempotency key.
       if (reflect && MAX_REFLECTIONS_PER_TURN > 0) {
         await spawnInTx(

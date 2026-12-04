@@ -1,4 +1,10 @@
-import type { Guardrail, PinnedPrompt, ReasoningLevel, Visibility } from "@kerby/contracts";
+import type {
+  ConversationKind,
+  Guardrail,
+  PinnedPrompt,
+  ReasoningLevel,
+  Visibility,
+} from "@kerby/contracts";
 import { isUuid, type TenantDb, type TenantQueryable, type TenantTx } from "@kerby/db";
 import { announceEvents, recordEvent } from "@kerby/events";
 import { InvalidCursorError } from "./errors.ts";
@@ -8,6 +14,8 @@ export type ConversationRecord = {
   externalUserId: string | null;
   /** The integration that started it (ADR 0020); null for a person in the console. */
   integrationId: string | null;
+  /** What it is for (ADR 0027): `chat`, `eval` or `reflection`. */
+  kind: ConversationKind;
   model: string;
   /** The reasoning level its turns run at (ADR 0027); null for the provider's default. */
   reasoning: ReasoningLevel | null;
@@ -25,6 +33,7 @@ type ConversationRow = {
   id: string;
   external_user_id: string | null;
   integration_id: string | null;
+  kind: ConversationKind;
   model: string;
   reasoning: ReasoningLevel | null;
   system: string;
@@ -38,7 +47,7 @@ type ConversationRow = {
 };
 
 const COLUMNS =
-  "id, external_user_id, integration_id, model, reasoning, system, title, last_error, created_at, updated_at, guardrails, prompt_name, prompt_version";
+  "id, external_user_id, integration_id, kind, model, reasoning, system, title, last_error, created_at, updated_at, guardrails, prompt_name, prompt_version";
 
 /** The `$n` filter of a visibility: null sees the tenant, an id sees that integration's rows only. */
 const visibleTo = (visibility: Visibility): string | null =>
@@ -53,6 +62,7 @@ const fromRow = (row: ConversationRow): ConversationRecord => ({
   id: row.id,
   externalUserId: row.external_user_id,
   integrationId: row.integration_id,
+  kind: row.kind,
   model: row.model,
   reasoning: row.reasoning,
   system: row.system,
@@ -96,7 +106,13 @@ const CURSOR =
  */
 export async function listConversations(
   db: TenantQueryable,
-  page: { limit: number; cursor?: string | undefined; externalUserId?: string | undefined },
+  page: {
+    limit: number;
+    cursor?: string | undefined;
+    externalUserId?: string | undefined;
+    /** One kind, or every kind; default `chat` (ADR 0027). */
+    kind?: ConversationKind | "all" | undefined;
+  },
   visibility: Visibility,
 ): Promise<{ conversations: ConversationSummaryRecord[]; nextCursor: string | null }> {
   let after: RegExpExecArray | null = null;
@@ -110,7 +126,7 @@ export async function listConversations(
       message_count: number;
     }
   >(
-    `select c.id, c.external_user_id, c.integration_id, c.model, c.title, c.created_at, c.updated_at, c.prompt_name,
+    `select c.id, c.external_user_id, c.integration_id, c.kind, c.model, c.title, c.created_at, c.updated_at, c.prompt_name,
             c.prompt_version,
             to_char(c.updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as cursor_at,
             (select count(*)::int from messages m where m.conversation_id = c.id) as message_count
@@ -118,6 +134,7 @@ export async function listConversations(
       where ($1::text is null or c.external_user_id = $1)
         and ($2::timestamptz is null or (c.updated_at, c.id) < ($2::timestamptz, $3::uuid))
         and ($5::uuid is null or c.integration_id = $5)
+        and ($6::text is null or c.kind = $6)
       order by c.updated_at desc, c.id desc
       limit $4`,
     [
@@ -126,6 +143,7 @@ export async function listConversations(
       after?.[2] ?? null,
       page.limit + 1,
       visibleTo(visibility),
+      page.kind === "all" ? null : (page.kind ?? "chat"),
     ],
   );
   const rowsOfPage = rows.slice(0, page.limit);
@@ -135,6 +153,7 @@ export async function listConversations(
       id: row.id,
       externalUserId: row.external_user_id,
       integrationId: row.integration_id,
+      kind: row.kind,
       model: row.model,
       title: row.title,
       createdAt: row.created_at,
@@ -150,6 +169,8 @@ type NewConversation = {
   /** Who starts it (ADR 0020): an integration, or null for a person in the console. */
   integrationId: string | null;
   externalUserId?: string | undefined;
+  /** Default `chat`. */
+  kind?: ConversationKind | undefined;
   model: string;
   reasoning?: ReasoningLevel | null | undefined;
   system: string;
@@ -178,8 +199,8 @@ export async function insertConversationInTx(
 ): Promise<ConversationRecord> {
   const { rows } = await tx.query<ConversationRow>(
     `insert into conversations (integration_id, external_user_id, model, system, guardrails, prompt_name, prompt_version,
-                                reasoning)
-     values ($1, $2, $3, $4, $5::jsonb, $6, $7, $8) returning ${COLUMNS}`,
+                                reasoning, kind)
+     values ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9) returning ${COLUMNS}`,
     [
       input.integrationId,
       input.externalUserId ?? null,
@@ -189,6 +210,7 @@ export async function insertConversationInTx(
       input.prompt?.name ?? null,
       input.prompt?.version ?? null,
       input.reasoning ?? null,
+      input.kind ?? "chat",
     ],
   );
   const row = rows[0];

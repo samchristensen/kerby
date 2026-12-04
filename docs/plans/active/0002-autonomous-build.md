@@ -98,3 +98,7 @@ Tick M2 to M6 in plan 0001, move nothing, and stop. M7 onward needs product deci
 - 2026-12-04 Plan 0010 R0, the similarity floor's measurement: no embedding key in this environment, so 0.35 (ADR 0028's
   starting point) ships unmeasured. To finish: embed a handful of related and unrelated messages against a few cues with
   the tenant's search model, pick the floor between the two groups, and set the migration's default.
+- 2026-12-04 Flaky, not mine to fix blind: `packages/conversations/src/events.test.ts` "records conversation.created and
+  message.created ... once each" failed 2 of 8 full `make test` runs with the assistant's `message.created` ordered before
+  `conversation.created` (order is `(tx xid8, position)`, which should make that impossible). Four heavy reruns of the
+  file did not reproduce it. Next step: log each row's `tx` when it fails.

@@ -53,7 +53,7 @@ export async function writeChunks(
     // The progress row is the lock: made on the first batch (unless the conversation was deleted), then held.
     await tx.query(
       `insert into search_progress (conversation_id, indexed_seq)
-       select $1, 0 where exists (select 1 from conversations where id = $1)
+       select $1, 0 where exists (select 1 from conversations where id = $1 and kind = 'chat')
        on conflict (conversation_id) do nothing`,
       [conversationId],
     );
@@ -125,14 +125,14 @@ export async function writeEmbeddings(
   );
 }
 
-/** Up to `limit` conversation ids after `after` (null: from the first), in id order: a backfill's page. */
+/** Up to `limit` chat ids after `after` (null: from the first), in id order: a backfill's page (ADR 0027). */
 export async function conversationIdsAfter(
   db: TenantQueryable,
   after: string | null,
   limit: number,
 ): Promise<string[]> {
   const { rows } = await db.query<{ id: string }>(
-    "select id from conversations where $1::uuid is null or id > $1::uuid order by id limit $2",
+    "select id from conversations where ($1::uuid is null or id > $1::uuid) and kind = 'chat' order by id limit $2",
     [after, limit],
   );
   return rows.map((row) => row.id);

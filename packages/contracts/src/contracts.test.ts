@@ -16,6 +16,7 @@ import {
   type AgentMessageSchema,
   type AnswerSchema,
   type ContentPartSchema,
+  ConversationKindSchema,
   CreateConversationRequestSchema,
   CreateToolServerRequestSchema,
   EventEnvelopeSchema,
@@ -33,6 +34,7 @@ import {
   LATEST_LABEL,
   LessonSchema,
   LessonScopeSchema,
+  ListConversationsQuerySchema,
   ListLessonsQuerySchema,
   MAX_ABLATION_CONVERSATIONS,
   MAX_QUESTIONS,
@@ -581,5 +583,16 @@ describe("experience library", () => {
     };
     expect(ExperiencePreviewSchema.parse(preview)).toEqual(preview);
     expect(ExperiencePreviewSchema.safeParse({ ...preview, characters: -1 }).success).toBe(false);
+  });
+});
+
+describe("conversation kinds", () => {
+  it("lists chats unless asked for a kind or for all, and refuses another word", () => {
+    expect(ListConversationsQuerySchema.parse({}).kind).toBe("chat");
+    expect(ListConversationsQuerySchema.parse({ kind: "eval" }).kind).toBe("eval");
+    expect(ListConversationsQuerySchema.parse({ kind: "all" }).kind).toBe("all");
+    expect(ListConversationsQuerySchema.safeParse({ kind: "draft" }).success).toBe(false);
+    // A conversation read from an older api has no kind: it is a chat.
+    expect(ConversationKindSchema.options).toEqual(["chat", "eval", "reflection"]);
   });
 });

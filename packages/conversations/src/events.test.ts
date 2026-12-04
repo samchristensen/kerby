@@ -147,6 +147,29 @@ describe("visibility", () => {
     expect(await ids(crm)).toEqual([mine.id]);
     expect(await ids("tenant")).toEqual([mine.id, theirs.id, consoles.id].sort());
   });
+
+  it("lists chats by default, one kind on request, or every kind", async () => {
+    await using tenant = await createTestTenant();
+    const make = (kind: "chat" | "eval" | "reflection") =>
+      insertConversation(tenant.db, { integrationId: null, model: "m", system: "", kind });
+    const chat = await make("chat");
+    const evalCase = await make("eval");
+    const reflection = await make("reflection");
+    const ids = async (kind?: "chat" | "eval" | "reflection" | "all") =>
+      (await listConversations(tenant.db, { limit: 10, kind }, "tenant")).conversations
+        .map((c) => [c.id, c.kind])
+        .sort();
+    expect(await ids()).toEqual([[chat.id, "chat"]]);
+    expect(await ids("eval")).toEqual([[evalCase.id, "eval"]]);
+    expect(await ids("all")).toEqual(
+      [
+        [chat.id, "chat"],
+        [evalCase.id, "eval"],
+        [reflection.id, "reflection"],
+      ].sort(),
+    );
+    expect((await findConversation(tenant.db, reflection.id, "tenant"))?.kind).toBe("reflection");
+  });
 });
 
 describe("turn outcomes", () => {

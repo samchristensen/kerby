@@ -385,7 +385,7 @@ export async function runTurn(
     });
     // The search index and (when experience is on) a background reflection follow on their own queues; the turn is
     // done whatever happens there (ADR 0021, Plan 0008 E5).
-    await enqueueAfterTurn(deps, ctx, conversationId, nextSeq - 1, params.seq);
+    await enqueueAfterTurn(deps, ctx, conversation, nextSeq - 1, params.seq);
   } catch (caught) {
     const error =
       caught instanceof Error && scrub(caught.message) !== caught.message

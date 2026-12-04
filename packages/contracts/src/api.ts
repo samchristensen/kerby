@@ -8,6 +8,13 @@ import { ToolPatternSchema, ToolSelectionSchema } from "./tools.ts";
 
 const Id = z.string().min(1).max(128);
 
+/**
+ * What a conversation is for (ADR 0027): `chat`, a test case of an eval run (`eval`), or the reflector's conversation
+ * about a turn (`reflection`, ADR 0028). Only `chat` is search-indexed, and Chats lists it by default.
+ */
+export const ConversationKindSchema = z.enum(["chat", "eval", "reflection"]);
+export type ConversationKind = z.infer<typeof ConversationKindSchema>;
+
 export const CreateConversationRequestSchema = z
   .object({
     /** The tenant's own name for the end user. Kerby does not authenticate end users. */
@@ -50,6 +57,7 @@ export const ConversationSchema = z.object({
   externalUserId: z.string().nullable(),
   /** The integration that started it (ADR 0020); null when a person started it in the console. */
   integrationId: z.uuid().nullable(),
+  kind: ConversationKindSchema.default("chat"),
   model: z.string(),
   /** The reasoning level its turns run at (ADR 0027); null for the provider's default. */
   reasoning: ReasoningLevelSchema.nullable().default(null),
@@ -87,6 +95,8 @@ export const ListConversationsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(30),
   cursor: z.string().min(1).max(100).optional(),
   externalUserId: Id.optional(),
+  /** Which kind to list (ADR 0027); `all` lists every kind. Default `chat`. */
+  kind: z.enum([...ConversationKindSchema.options, "all"]).default("chat"),
 });
 export type ListConversationsQuery = z.infer<typeof ListConversationsQuerySchema>;
 
