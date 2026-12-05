@@ -11,6 +11,7 @@ import { completeTurnWith, createTestTenant } from "@kerby/conversations/testing
 import { type TenantContext, TenantPools } from "@kerby/db";
 import { readTask, spawnInTx, type TaskParams } from "@kerby/durable";
 import { createFakeEmbeddings } from "@kerby/embeddings/fake";
+import { catalogInForce, createModelAccess } from "@kerby/providers";
 import { indexCounts, readSearchSettings, setEmbeddingModel } from "@kerby/search";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -42,8 +43,10 @@ async function eventually<T>(
   }
 }
 
+type ModelKeys = (tenantId: string, provider: string) => Promise<string | undefined>;
+
 /** A worker over one tenant. Its scheduler starts when the test says, so a test can lay out data no turn touches. */
-async function harness(options: { modelKeys?: WorkerDeps["modelKeys"] } = {}) {
+async function harness(options: { modelKeys?: ModelKeys } = {}) {
   const control = await createTestControlDb();
   cleanups.push(() => control[Symbol.asyncDispose]());
   const blobs = await createTestBlobs();
@@ -61,10 +64,15 @@ async function harness(options: { modelKeys?: WorkerDeps["modelKeys"] } = {}) {
     pools,
     blobs,
     runtime: createDevelopmentRuntime(),
-    modelKeys: options.modelKeys,
-    judgments: [],
-    // The fake, and the fake again standing in for a real provider whose key a tenant may lack.
-    embeddings: [createFakeEmbeddings(), { ...createFakeEmbeddings(), id: "openai" }],
+    // The built-ins and the keyless fake; a real provider's key opens only where `modelKeys` gives one.
+    models: createModelAccess({
+      catalog: catalogInForce({ fake: true }),
+      hasKey: async (tenantId, provider) =>
+        (await options.modelKeys?.(tenantId, provider)) !== undefined,
+      ...(options.modelKeys ? { openKey: options.modelKeys } : {}),
+    }),
+    judgments: { judge: () => Promise.reject(new Error("no judgments in these tests")) },
+    embeddings: createFakeEmbeddings(),
     toolCredentials: undefined,
     ...toolFetches({ toolCallTimeoutMs: 60_000, allowedHosts: [] }),
     settings: {

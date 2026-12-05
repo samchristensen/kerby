@@ -2,6 +2,7 @@
 
 - Status: proposed
 - Date: 2026-11-23
+- Amended by: [ADR 0029](0029-provider-catalog.md) (provider lists, base URLs and keyless providers)
 
 ## Context
 

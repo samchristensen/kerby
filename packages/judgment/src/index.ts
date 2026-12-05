@@ -1,8 +1,9 @@
 // The port between Kerby and any judgment provider (ADR 0015). Types only: nothing here names a provider or its
 // SDK, and nothing may. A judgment is a typed answer to a narrow question about some state: which of these options,
 // how likely is this statement, how far along this scale. Code owns the workflow; the provider supplies the
-// semantic understanding and a probability for every answer. An adapter (`packages/judgment-<provider>`) maps one
+// semantic understanding and a probability for every answer. An adapter (`packages/judgment-<wire protocol>`) maps one
 // provider onto this contract; everything else in Kerby sees only these types.
+import type { ModelEndpoint } from "@kerby/providers";
 
 /** JSON: what `state`, `instructions` and `criteria` are made of. Never a function, `undefined` or a class. */
 export type JsonValue =
@@ -68,10 +69,10 @@ export type JudgmentRequest = {
  */
 export type JudgmentRun = JudgmentRequest & {
   /**
-   * The caller's own API key for the model's provider (bring your own key), opened for this run only. An adapter hands
-   * it to the provider and nowhere else: not to a log, an error, or an answer.
+   * Where the model's provider is reached and with what credential (ADR 0029), for this run only. An adapter hands the
+   * credential to the provider and nowhere else: not to a log, an error, or an answer.
    */
-  apiKey?: string;
+  endpoint: ModelEndpoint;
   signal: AbortSignal;
 };
 
@@ -96,7 +97,5 @@ export type JudgmentOutcome =
  * the task retries; a request the provider rejected on its merits returns `refused`.
  */
 export interface JudgmentProvider {
-  /** The provider id in Kerby model ids: `typesafe` in `typesafe/jev-latest`. */
-  readonly id: string;
   judge(run: JudgmentRun): Promise<JudgmentOutcome>;
 }

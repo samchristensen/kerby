@@ -1,6 +1,7 @@
 // The port between Kerby and any agent harness (ADR 0003). Types only: nothing here names a model
 // provider or an agent library, and nothing may. An adapter (`packages/runtime-<harness>`) maps one
 // harness onto this contract; everything else in Kerby sees only these types.
+import type { ModelEndpoint } from "@kerby/providers";
 
 /** A piece of message content. Bytes never travel inline: a blob is a reference into object storage. */
 export type ContentPart =
@@ -69,11 +70,12 @@ export type AgentRun = {
    */
   reasoning?: ReasoningLevel;
   /**
-   * The caller's own API key for the model's provider (bring your own key), opened for this run only. Absent for a
-   * model that needs none. An adapter hands it to the provider client and nowhere else: not to a log, an event, a
-   * message, or an error.
+   * Where the model's provider is reached and with what credential (ADR 0029), for this run only: the base URL of each
+   * protocol it may use, and the tenant's key or none. Absent for a harness whose models need neither (a test's). An
+   * adapter hands the credential to the provider client and nowhere else: not to a log, an event, a message, or an
+   * error.
    */
-  apiKey?: string;
+  endpoint?: ModelEndpoint;
   /**
    * Everything before this run, in order. Empty for a new conversation. A new process given only this
    * continues the conversation: a runtime keeps no state Kerby cannot rebuild from `history`.

@@ -1,8 +1,7 @@
 // The chat search index (ADR 0021): built after turns on the `index` queue, queried on the `search` queue. Both need the
-// tenant's model key for the embedding provider, which only a worker can open (ADR 0008). Indexing is derived data: it
+// embedding model's endpoint and credential (ADR 0029), which only a worker can open (ADR 0008). Indexing is derived data: it
 // may lag a turn, it never holds a database connection while a provider answers, and a duplicate or concurrent task does
 // no harm (`writeChunks` advances a conversation's watermark only from where the task read it).
-import { parseModelId } from "@kerby/contracts";
 import { hintTenantWork, recordUsage } from "@kerby/control-plane";
 import { readMessages } from "@kerby/conversations";
 import type { TenantContext } from "@kerby/db";
@@ -36,8 +35,8 @@ type Embed = (inputs: string[], signal: AbortSignal, usageKey: string) => Promis
 type Embedder = { type: "ready"; embed: Embed } | { type: "refused"; error: string };
 
 /**
- * The tenant's embedding model, ready to call with its key, or why it cannot be: a malformed model id, a provider this
- * worker does not have, or no key. Those are refusals, not failures: the same task gets the same answer until the tenant
+ * The tenant's embedding model, ready to call, or why it cannot be: a malformed model id, a provider that does not embed
+ * or is not offered here, or no key. Those are refusals, not failures: the same task gets the same answer until the tenant
  * changes something. Usage is recorded once per `usageKey`.
  */
 export async function openEmbedder(
@@ -45,40 +44,16 @@ export async function openEmbedder(
   tenantId: string,
   model: string,
 ): Promise<Embedder> {
-  const providerId = parseModelId(model)?.provider;
-  if (!providerId)
-    return {
-      type: "refused",
-      error: `embedding model "${model}" must look like <provider>/<modelId>`,
-    };
-  const provider = deps.embeddings.find((candidate) => candidate.id === providerId);
-  if (!provider) {
-    const known = deps.embeddings.map((candidate) => candidate.id).join(", ");
-    return { type: "refused", error: `no embedding provider "${providerId}"; supported: ${known}` };
-  }
-  // Bring your own key. Only the development fake model runs without one (`modelKeys` is undefined there).
-  let apiKey: string | undefined;
-  if (deps.modelKeys) {
-    apiKey = await deps.modelKeys(tenantId, providerId);
-    if (!apiKey)
-      return {
-        type: "refused",
-        error: `no model key for provider "${providerId}": PUT /v1/model-keys/${providerId}`,
-      };
-  }
+  const grant = await deps.models.open(tenantId, model, "embeddings");
+  if (!grant.ok) return { type: "refused", error: grant.message };
   /** A provider's error can quote the key it rejected; nothing that leaves this function may. */
-  const scrub = (text: string): string => (apiKey ? text.replaceAll(apiKey, "[redacted]") : text);
+  const { scrub } = grant;
   const embed: Embed = async (inputs, signal, usageKey) => {
     let outcome: EmbeddingOutcome;
     try {
-      outcome = await provider.embed({
-        model,
-        inputs,
-        ...(apiKey === undefined ? {} : { apiKey }),
-        signal,
-      });
+      outcome = await deps.embeddings.embed({ model, inputs, endpoint: grant.endpoint, signal });
     } catch (caught) {
-      if (apiKey && caught instanceof Error && caught.message.includes(apiKey))
+      if (caught instanceof Error && scrub(caught.message) !== caught.message)
         throw new Error(scrub(caught.message));
       throw caught;
     }

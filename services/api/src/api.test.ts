@@ -38,6 +38,7 @@ import {
   createIntegration,
   deleteIntegration,
   ensureDefaultIntegration,
+  hasModelKey,
   hasToolCredential,
   insertConsoleUser,
   insertTenant,
@@ -70,6 +71,15 @@ import {
 import { parseOAuthCredential } from "@kerby/mcp";
 import { startOAuthFixture } from "@kerby/mcp/testing";
 import { createPrompt, getPrompt } from "@kerby/prompts";
+import {
+  type Catalog,
+  catalogInForce,
+  catalogOf,
+  createModelAccess,
+  type Protocol,
+  type ProviderEntry,
+  parseProviderOverrides,
+} from "@kerby/providers";
 import { chunkText, writeChunks, writeEmbeddings } from "@kerby/search";
 import { createOpener, createSealer, generateSecretsKeyPair } from "@kerby/secrets";
 import { serve } from "@kerby/serve";
@@ -86,6 +96,41 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
+/**
+ * A catalog like the built-in one in miniature: `chat` providers, OpenCode also for judgments, OpenAI also for
+ * embeddings, TypeSafe for judgments, and `keyless` development stand-ins that need no key.
+ */
+function testCatalog(chat: readonly string[], keyless: readonly string[]) {
+  const ids = [...new Set([...chat, "typesafe", "opencode", "openai"])];
+  const everywhere = {
+    "openai-chat": "https://provider.test/v1",
+    anthropic: "https://provider.test",
+    "openai-embeddings": "https://provider.test/v1",
+    systemone: "https://provider.test",
+  };
+  const entries: ProviderEntry[] = ids.map((id) => ({
+    id,
+    name: id,
+    auth: "key",
+    uses: [
+      ...(chat.includes(id) ? (["chat"] as const) : []),
+      ...(id === "openai" ? (["embeddings"] as const) : []),
+      ...(id === "typesafe" || id === "opencode" ? (["judgments"] as const) : []),
+    ],
+    baseUrls: everywhere,
+  }));
+  for (const id of keyless)
+    entries.push({
+      id,
+      name: id,
+      auth: "none",
+      uses: ["chat", "embeddings"],
+      baseUrls: {},
+      development: true,
+    });
+  return catalogOf(entries);
+}
+
 type Harness = Awaited<ReturnType<typeof harness>>;
 type Tenant = Awaited<ReturnType<Harness["tenant"]>>;
 
@@ -93,6 +138,9 @@ async function harness(
   options: {
     authCacheMs?: number;
     keyless?: string[];
+    /** The catalog in force, in place of the miniature one, and how chat models' protocols are told. */
+    catalog?: Catalog;
+    chatProtocol?: (provider: string, modelId: string) => Promise<Protocol | undefined>;
     maxStreams?: number;
     providers?: string[];
     failedAuthPerMinute?: number;
@@ -124,13 +172,19 @@ async function harness(
     destinations: createDestinations(options.allowLocalDestinations ?? false),
     // The egress guard as production builds it, letting the loopback OAuth fixture through.
     toolFetch: createEgressFetch({ blockedRanges: [] }),
+    models: createModelAccess({
+      catalog:
+        options.catalog ??
+        testCatalog(
+          options.providers ?? ["anthropic", "openai", "opencode"],
+          options.keyless ?? ["faux"],
+        ),
+      hasKey: (tenantId, provider) => hasModelKey(control.db, tenantId, provider),
+      ...(options.chatProtocol ? { chatProtocol: options.chatProtocol } : {}),
+    }),
     settings: {
       defaultModel: "faux/faux-1",
-      modelProviders: options.providers ?? ["anthropic", "openai", "opencode"],
-      embeddingProviders: ["openai"],
       searchWaitMs: options.searchWaitMs ?? 10_000,
-      judgmentProviders: ["typesafe", "opencode"],
-      keylessProviders: options.keyless ?? ["faux"],
       defaultSystem: "Be helpful.",
       authCacheMs: options.authCacheMs ?? 0,
       maxStreamsPerTenant: options.maxStreams ?? 20,
@@ -955,6 +1009,76 @@ describe("model keys (bring your own key)", () => {
   });
 });
 
+describe("a provider behind a keyless gateway (ADR 0029)", () => {
+  const gateway = (overrides: object) =>
+    harness({
+      catalog: catalogInForce({ overrides: parseProviderOverrides(JSON.stringify(overrides)) }),
+      // As Pi's model data says: OpenCode's Claude models speak Anthropic Messages, the rest OpenAI chat.
+      chatProtocol: async (_provider, modelId) =>
+        modelId.startsWith("claude") ? "anthropic" : "openai-chat",
+    });
+
+  it("needs no key, takes none, and refuses what the gateway does not serve, saying why", async () => {
+    const h = await gateway({
+      opencode: { auth: "none", baseUrls: { "openai-chat": "https://gateway.test/opencode/v1" } },
+    });
+    const t = await h.tenant("acme");
+    const create = (model: string) => h.call(t.secret, "POST", "/v1/conversations", { model });
+
+    expect((await create("opencode/deepseek-v4.1-flash")).status).toBe(201);
+    const claude = await create("opencode/claude-sonnet-5");
+    expect(claude.status).toBe(400);
+    expect(await claude.json()).toMatchObject({
+      error: {
+        code: "invalid_model",
+        message:
+          '"opencode/claude-sonnet-5" speaks the Anthropic Messages API, which this install does not offer for "opencode" (it offers OpenAI chat)',
+      },
+    });
+    const judgment = await h.call(t.secret, "POST", "/v1/judgments", {
+      model: "opencode/jev-1.14",
+      state: "s",
+      questions: { q: { type: "noul", instructions: "Is it?" } },
+    });
+    expect(await judgment.json()).toMatchObject({
+      error: { code: "invalid_model", message: expect.stringContaining("System One API") },
+    });
+    const search = await h.call(t.secret, "PUT", "/v1/search/settings", {
+      embeddingModel: "opencode/text-embedding-3-small",
+    });
+    expect(await search.json()).toMatchObject({
+      error: { code: "invalid_model", message: expect.stringContaining("OpenAI embeddings API") },
+    });
+
+    const key = await h.call(t.secret, "PUT", "/v1/model-keys/opencode", {
+      apiKey: "sk-opencode-0123456789",
+    });
+    expect(key.status).toBe(409);
+    expect(await key.json()).toMatchObject({ error: { code: "provided_by_install" } });
+    // Every other provider still takes the tenant's own key.
+    expect(
+      (await h.call(t.secret, "PUT", "/v1/model-keys/anthropic", { apiKey: "sk-ant-0123456789" }))
+        .status,
+    ).toBe(204);
+  });
+
+  it("under auth key, a moved base URL still needs the tenant's key", async () => {
+    const h = await gateway({
+      typesafe: { baseUrls: { systemone: "http://stand-in.test:9000" } },
+    });
+    const t = await h.tenant("acme");
+    const response = await h.call(t.secret, "POST", "/v1/conversations", {
+      model: "opencode/deepseek-v4.1-flash",
+    });
+    expect(await response.json()).toMatchObject({
+      error: {
+        code: "invalid_model",
+        message: expect.stringContaining('no model key for provider "opencode"'),
+      },
+    });
+  });
+});
+
 describe("paged reads", () => {
   /** A conversation of `count` messages: one question and its answers. */
   async function longConversation(h: Harness, t: Tenant, count: number) {
@@ -1282,7 +1406,7 @@ describe("judgments", () => {
     });
     expect(wrong.status).toBe(400);
     expect(await wrong.json()).toMatchObject({
-      error: { code: "invalid_model", message: expect.stringContaining("not a judgment provider") },
+      error: { code: "invalid_model", message: expect.stringContaining("does not run judgments") },
     });
     expect((await t.ctx.db.query("select 1 from absurd.t_turns")).rowCount).toBe(0);
   });
@@ -1318,7 +1442,10 @@ describe("judgments", () => {
     });
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({
-      error: { code: "invalid_model", message: expect.stringContaining("POST /v1/judgments") },
+      error: {
+        code: "invalid_model",
+        message: expect.stringContaining('"typesafe" does not run conversations'),
+      },
     });
   });
 
@@ -1377,7 +1504,7 @@ describe("judgments", () => {
       });
       expect(wrong.status).toBe(400);
       expect(await wrong.json()).toMatchObject({
-        error: { message: expect.stringContaining("not a judgment provider") },
+        error: { message: expect.stringContaining("does not run judgments") },
       });
       expect((await t.ctx.db.query("select 1 from conversations")).rowCount).toBe(0);
 
@@ -2011,7 +2138,7 @@ describe("chat search", () => {
     };
     expect(await errorOf(await putModel(h, t, "mystery/embed"))).toMatchObject({
       code: "invalid_model",
-      message: expect.stringContaining("not an embedding provider"),
+      message: expect.stringContaining('unknown model provider "mystery"'),
     });
     expect(await errorOf(await putModel(h, t, "no-slash"))).toMatchObject({
       code: "invalid_model",
@@ -4280,7 +4407,10 @@ describe("tools (ADR 0022)", () => {
     const judge = await h.call(t.secret, "POST", "/v1/conversations", { tools: ["kerby/judge"] });
     expect(judge.status).toBe(400);
     expect((await errorOf(judge)).problems).toEqual([
-      { pattern: "kerby/judge", reason: "needs a key for typesafe: PUT /v1/model-keys/typesafe" },
+      {
+        pattern: "kerby/judge",
+        reason: 'no model key for provider "typesafe": PUT /v1/model-keys/typesafe first',
+      },
     ]);
     expect(
       (await h.call(t.secret, "PUT", "/v1/model-keys/typesafe", { apiKey: "ts-test-1234567890" }))

@@ -21,6 +21,7 @@ import {
 import {
   createApiKey,
   ensureDefaultIntegration,
+  hasModelKey,
   hintTenantWork,
   insertTenant,
   putModelKey,
@@ -53,6 +54,7 @@ import {
   type TaskParams,
 } from "@kerby/durable";
 import { createEgressFetch } from "@kerby/egress";
+import type { EmbeddingProvider } from "@kerby/embeddings";
 import { createFakeEmbeddings } from "@kerby/embeddings/fake";
 import { createCase, createSuite, getRun, getSuite, insertRunInTx, startRun } from "@kerby/evals";
 import {
@@ -90,6 +92,13 @@ import {
   startOAuthFixture,
 } from "@kerby/mcp/testing";
 import { configureLogging } from "@kerby/observability";
+import {
+  type Catalog,
+  catalogInForce,
+  catalogOf,
+  createModelAccess,
+  parseProviderOverrides,
+} from "@kerby/providers";
 import { setEmbeddingModel } from "@kerby/search";
 import { createOpener, createSealer, generateSecretsKeyPair } from "@kerby/secrets";
 import {
@@ -154,9 +163,14 @@ type Options = {
   maxConcurrent?: number;
   echo?: boolean;
   settings?: Partial<WorkerDeps["settings"]>;
-  modelKeys?: WorkerDeps["modelKeys"];
-  judgments?: WorkerDeps["judgments"];
-  embeddings?: WorkerDeps["embeddings"];
+  /** A tenant's opened key per provider. Absent: no key opens, so only the keyless fake provider runs. */
+  modelKeys?: ModelKeys;
+  /** Stand-in judgment adapters, each answering the models of the provider its `id` names. */
+  judgments?: StandInJudgment[];
+  /** The embeddings adapter; the fake by default. */
+  embeddings?: EmbeddingProvider;
+  /** The catalog in force, in place of the built-ins with the fake and `acme-ai`. */
+  catalog?: Catalog;
   /**
    * Tool credentials: a stand-in reader (header credentials only), or `sealed` for the real store in the control
    * database, sealed with a key pair of the test's (`h.secrets`), as the worker's composition root builds it.
@@ -174,6 +188,53 @@ type Options = {
    */
   reflect?: boolean;
 };
+
+type ModelKeys = (tenantId: string, provider: string) => Promise<string | undefined>;
+
+/** The built-in catalog with the fake provider, plus `acme-ai`, a chat provider no built-in names. */
+const TEST_CATALOG = catalogOf([
+  ...catalogInForce({ fake: true }).values(),
+  {
+    id: "acme-ai",
+    name: "Acme AI",
+    auth: "key",
+    uses: ["chat"],
+    baseUrls: { "openai-chat": "https://acme-ai.test/v1" },
+  },
+]);
+
+/**
+ * Model access as the worker's composition root builds it: whether a key is stored is the control database's answer,
+ * and `modelKeys` stands in for opening it. Without `modelKeys` no key opens, as in the fake model's worker.
+ */
+const testModels = (control: ControlDb, modelKeys: ModelKeys | undefined, catalog = TEST_CATALOG) =>
+  createModelAccess({
+    catalog,
+    // As Pi's model data says: OpenCode's Claude models speak Anthropic Messages, its others OpenAI chat. Models of
+    // other providers are not in this stand-in, as Pi does not know them.
+    chatProtocol: async (provider, modelId) =>
+      provider !== "opencode"
+        ? undefined
+        : modelId.startsWith("claude")
+          ? "anthropic"
+          : "openai-chat",
+    hasKey: async (tenantId, provider) =>
+      modelKeys !== undefined && (await hasModelKey(control, tenantId, provider)),
+    ...(modelKeys ? { openKey: modelKeys } : {}),
+  });
+
+/** A stand-in judgment adapter for the provider `id` names. */
+type StandInJudgment = JudgmentProvider & { id: string };
+
+/** One adapter over the stand-ins, each run going to the one for its model's provider. */
+const byProvider = (standIns: StandInJudgment[]): JudgmentProvider => ({
+  judge(run) {
+    const id = run.model.slice(0, run.model.indexOf("/"));
+    const standIn = standIns.find((candidate) => candidate.id === id);
+    if (!standIn) throw new Error(`no stand-in judgment adapter for ${id}`);
+    return standIn.judge(run);
+  },
+});
 
 async function harness(options: Options = {}) {
   const control = await createTestControlDb();
@@ -213,9 +274,9 @@ async function harness(options: Options = {}) {
     pools,
     blobs,
     runtime,
-    modelKeys: options.modelKeys,
-    judgments: options.judgments ?? [],
-    embeddings: options.embeddings ?? [],
+    models: testModels(control.db, options.modelKeys, options.catalog),
+    judgments: byProvider(options.judgments ?? []),
+    embeddings: options.embeddings ?? createFakeEmbeddings(),
     toolCredentials,
     // The egress guard as production builds it, but letting the loopback test servers through.
     ...toolFetches({
@@ -2032,11 +2093,11 @@ describe("bring your own key", () => {
       .rows[0]?.last_error;
 
   it("hands the run the tenant's own key, looked up by tenant and provider", async () => {
-    const seen: { apiKey: string | undefined; model: string }[] = [];
+    const seen: { credential: unknown; model: string }[] = [];
     const runtime: AgentRuntime = {
       name: "spy",
       async *run(run) {
-        seen.push({ apiKey: run.apiKey, model: run.model });
+        seen.push({ credential: run.endpoint?.credential, model: run.model });
         yield { type: "run_start" };
         yield { type: "run_end", reason: "done" };
       },
@@ -2057,8 +2118,56 @@ describe("bring your own key", () => {
     });
     await h.post(t, conversation.id, "hello");
     await eventually("turn", async () => seen.length > 0);
-    expect(seen).toEqual([{ apiKey: "key-for-acme-ai", model: "acme-ai/big-1" }]);
+    expect(seen).toEqual([
+      { credential: { type: "api_key", key: "key-for-acme-ai" }, model: "acme-ai/big-1" },
+    ]);
     expect(lookups).toEqual([`${t.id}:acme-ai`]);
+  });
+
+  it("reaches a model behind a keyless gateway with no credential, and refuses one it does not serve", async () => {
+    const seen: { endpoint: unknown; model: string }[] = [];
+    const runtime: AgentRuntime = {
+      name: "spy",
+      async *run(run) {
+        seen.push({ endpoint: run.endpoint, model: run.model });
+        yield { type: "run_start" };
+        yield { type: "run_end", reason: "done" };
+      },
+    };
+    const GATEWAY = "https://gateway.test/opencode/v1";
+    const h = await harness({
+      runtime,
+      catalog: catalogInForce({
+        overrides: parseProviderOverrides(
+          JSON.stringify({ opencode: { auth: "none", baseUrls: { "openai-chat": GATEWAY } } }),
+        ),
+      }),
+    });
+    const t = await h.tenant("acme");
+    const chat = (model: string) =>
+      insertConversation(t.ctx.db, { integrationId: null, model, system: "s" });
+    const served = await chat("opencode/deepseek-v4.1-flash");
+    await h.post(t, served.id, "hello");
+    await eventually("turn", async () => seen.length > 0);
+    expect(seen).toEqual([
+      {
+        endpoint: { baseUrls: { "openai-chat": GATEWAY }, credential: { type: "none" } },
+        model: "opencode/deepseek-v4.1-flash",
+      },
+    ]);
+
+    const unserved = await chat("opencode/claude-sonnet-5");
+    await h.post(t, unserved.id, "hello");
+    await eventually("turn done", async () => !(await isBusy(t.ctx.db, unserved.id)));
+    expect(seen).toHaveLength(1);
+    expect(
+      (await eventsOf(t)).find(
+        (e) => e.type === "turn.failed" && e.data.conversationId === unserved.id,
+      )?.data,
+    ).toMatchObject({
+      reason: "model_unavailable",
+      error: expect.stringContaining("Anthropic Messages API, which this install does not offer"),
+    });
   });
 
   it("refuses a turn when the tenant has no key, without running the harness or retrying", async () => {
@@ -2521,7 +2630,7 @@ describe("judgments", () => {
     calls: JudgmentRun[],
     behavior?: (run: JudgmentRun) => Promise<JudgmentOutcome>,
     id = "typesafe",
-  ): JudgmentProvider {
+  ): StandInJudgment {
     return {
       id,
       async judge(run) {
@@ -2584,7 +2693,10 @@ describe("judgments", () => {
       usage: { inputTokens: 12, outputTokens: 3 },
     });
     expect(calls).toHaveLength(1);
-    expect(calls[0]).toMatchObject({ ...request, apiKey: "key-for-typesafe" });
+    expect(calls[0]).toMatchObject({
+      ...request,
+      endpoint: { credential: { type: "api_key", key: "key-for-typesafe" } },
+    });
     const usage = await h.control.db.query(
       "select dedupe_key, model, input_tokens::int, output_tokens::int from usage where tenant_id = $1",
       [t.id],
@@ -2614,7 +2726,10 @@ describe("judgments", () => {
     expect((await finished(t, id)).result).toMatchObject({ type: "answered" });
     expect(calls).toHaveLength(1);
     expect(calls[0]).not.toHaveProperty("prompt");
-    expect(calls[0]).toMatchObject({ ...request, apiKey: "key-0123" });
+    expect(calls[0]).toMatchObject({
+      ...request,
+      endpoint: { credential: { type: "api_key", key: "key-0123" } },
+    });
   });
 
   it("refuses a judgment when the tenant has no key, without calling the provider or retrying", async () => {
@@ -2646,7 +2761,7 @@ describe("judgments", () => {
     const task = await finished(t, await submit(h, t, { ...request, model: "nope/x" }));
     expect(task.result).toMatchObject({
       type: "refused",
-      error: 'no judgment provider "nope"; supported: typesafe',
+      error: 'unknown model provider "nope"; judgments run on opencode, typesafe',
     });
   });
 
@@ -3634,7 +3749,7 @@ describe("reflections (reflect-turn)", () => {
   it("embeds an edited lesson's cue (embed-lesson), and leaves a cue that changed again to its own task", async () => {
     const h = await harness({
       modelKeys: async () => "key-0123456789",
-      embeddings: [createFakeEmbeddings()],
+      embeddings: createFakeEmbeddings(),
       echo: false,
     });
     const t = await h.tenant("acme");
@@ -3943,7 +4058,7 @@ describe("experience evaluation (Plan 0008 E5)", () => {
   }
 
   /** A judgment that answers a reflection's verdict or a probe's comparison; comparisons use `choices` in order. */
-  function compares(choices: string[]): JudgmentProvider {
+  function compares(choices: string[]): StandInJudgment {
     let call = 0;
     return {
       id: "typesafe",
@@ -4582,7 +4697,7 @@ describe("eval runs (run-eval, run-eval-case)", () => {
   it("judges a semantic check on nine levels, keeps the distribution, and errors a case whose grader refuses", async () => {
     const asked: JudgmentRequest[] = [];
     /** Level 4 for an expectation about the Vikings, level 2 for any other. */
-    const grader: JudgmentProvider = {
+    const grader: StandInJudgment = {
       id: "typesafe",
       async judge(run) {
         asked.push(run);
@@ -4634,7 +4749,7 @@ describe("eval runs (run-eval, run-eval-case)", () => {
     expect(partly?.reason).toContain("below 3");
     const refused = done.results.find((r) => r.caseName === "no grader");
     expect(refused?.outcome).toBe("errored");
-    expect(refused?.error).toContain('no judgment provider "nobody"');
+    expect(refused?.error).toContain('unknown model provider "nobody"');
     // The grader saw the question, the expectation and the answer, nothing else.
     expect(asked[0]?.state).toEqual({
       question: expect.any(String),
@@ -4730,6 +4845,26 @@ describe("worker config", () => {
     expect(
       workerConfigSchema.parse({ ...base, secretsPrivateKeys: "a2V5" }).egressAllowedHosts,
     ).toEqual([]);
+  });
+
+  it("reads PROVIDERS, and refuses the settings it replaced by naming it (ADR 0029)", () => {
+    const keys = { ...base, secretsPrivateKeys: "a2V5" };
+    expect(
+      workerConfigSchema.parse({
+        ...keys,
+        providers: '{"typesafe": {"baseUrls": {"systemone": "http://stand-in:9000/"}}}',
+      }).providers,
+    ).toEqual({ typesafe: { baseUrls: { systemone: "http://stand-in:9000" } } });
+    const bad = workerConfigSchema.safeParse({ ...keys, providers: '{"acme": {}}' });
+    expect(bad.error?.issues[0]).toMatchObject({
+      path: ["providers"],
+      message: expect.stringContaining('"acme", which is not a built-in provider'),
+    });
+    const old = workerConfigSchema.safeParse({ ...keys, typesafeBaseUrl: "http://stand-in:9000" });
+    expect(old.error?.issues[0]).toMatchObject({
+      path: ["typesafeBaseUrl"],
+      message: expect.stringContaining("was removed (ADR 0029): PROVIDERS="),
+    });
   });
 
   it("requires a secrets private key unless it runs the fake model", () => {

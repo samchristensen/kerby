@@ -9,10 +9,14 @@ x-hardened: &hardened
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
 
-# What both Kerby containers need: the one secret every key derives from, and Kerby's own Postgres as its superuser.
+# What both Kerby containers need: the one secret every key derives from, Kerby's own Postgres as its superuser, and the
+# install's changes to the built-in providers (ADR 0029): JSON, empty for none. For example, a stand-in for TypeSafe:
+# {"typesafe": {"baseUrls": {"systemone": "http://host.docker.internal:9000"}}}, or a gateway that holds the key:
+# {"opencode": {"auth": "none", "baseUrls": {"openai-chat": "https://gw.example/v1"}}}.
 x-install: &install
   KERBY_SECRET_KEY: ${KERBY_SECRET_KEY:-s2Sou9gACEONnF3MysTkMMsCswtx8uft+/jI9VhsgCE=}
   DATABASE_URL: postgres://postgres:dev@postgres:5432/kerby_control
+  PROVIDERS: ${KERBY_PROVIDERS:-}
 
 # Everything the kerby containers read besides the install: their settings for this development stack.
 x-kerby-env: &kerby-env
@@ -34,12 +38,8 @@ x-kerby-env: &kerby-env
   # A lesson the curator accepts goes live at once here; a person approves each by default elsewhere (ADR 0028).
   EXPERIENCE_APPROVAL: ${KERBY_EXPERIENCE_APPROVAL:-auto}
   DEFAULT_MODEL: ${KERBY_DEFAULT_MODEL:-fake/fake-1}
-  KEYLESS_PROVIDERS: ${KERBY_KEYLESS_PROVIDERS:-fake}
   # Conversations may name the built-in `kerby/echo` tool.
   ENABLE_ECHO_TOOL: "1"
-  # Judgments (ADR 0015) call TypeSafe and OpenCode with the tenant's own key; point these at stand-ins to exercise them offline.
-  TYPESAFE_BASE_URL: ${KERBY_TYPESAFE_BASE_URL:-https://api.typesafe.ai}
-  OPENCODE_SYSTEMONE_BASE_URL: ${KERBY_OPENCODE_SYSTEMONE_BASE_URL:-https://opencode.ai/inference/systemone}
   # Short, so revocation shows within seconds and a killed worker's turn moves in seconds (defaults 30 s and 2 min).
   AUTH_CACHE_SECONDS: "3"
   SWEEP_INTERVAL_SECONDS: "3"

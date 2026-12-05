@@ -4,7 +4,6 @@ import { ConfirmAction } from "../../../_components/client.tsx";
 import { formatDateTime } from "../../../_components/format.ts";
 import { Alert, Badge, Card, DetailList, PageHeader } from "../../../_components/ui.tsx";
 import { consoleService } from "../../../_lib/console.ts";
-import { providerName } from "../../../_lib/providers.ts";
 import { requireChatAccess } from "../../../_lib/session.ts";
 import { Workspace } from "../../_components/panes.tsx";
 import { clearEmbeddingModelAction, setEmbeddingModelAction } from "../actions.ts";
@@ -15,7 +14,6 @@ export const metadata: Metadata = { title: "Search settings" };
 export default async function SearchSettingsPage() {
   const access = await requireChatAccess();
   const settings = await consoleService().searchSettings(access);
-  const provider = settings.embeddingModel?.split("/")[0];
   return (
     <Workspace>
       <PageHeader
@@ -82,7 +80,7 @@ export default async function SearchSettingsPage() {
               <ConfirmAction
                 action={clearEmbeddingModelAction}
                 label="Turn off"
-                question={`Stop embedding with ${provider ? providerName(provider) : "this provider"}? Search keeps finding chats by their words.`}
+                question={`Stop embedding with ${settings.embeddingProviderName ?? "this provider"}? Search keeps finding chats by their words.`}
                 confirmLabel="Turn off"
               />
             </div>
@@ -96,9 +94,7 @@ export default async function SearchSettingsPage() {
                 className="flex items-center justify-between gap-4 py-3 text-sm first:pt-0 last:pb-0"
               >
                 <span className="min-w-0">
-                  <span className="block font-medium text-fg">
-                    {providerName(suggestion.provider)}
-                  </span>
+                  <span className="block font-medium text-fg">{suggestion.name}</span>
                   <code className="block truncate font-mono text-xs text-muted">
                     {suggestion.model}
                   </code>

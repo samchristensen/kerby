@@ -16,7 +16,7 @@ import type { TenantContext } from "@kerby/db";
 import { readTask, spawnInTx, type TaskParams } from "@kerby/durable";
 import { errorFields, log } from "@kerby/observability";
 import { type ApiDeps, NotFoundError } from "../types/index.ts";
-import { assertJudgmentModel } from "./models.ts";
+import { assertModel } from "./models.ts";
 import { resolveDecisionPrompt } from "./prompts.ts";
 
 /**
@@ -47,7 +47,7 @@ export async function submitJudgment(
       integrationId,
     };
   }
-  await assertJudgmentModel(deps, ctx.tenantId, params.model);
+  await assertModel(deps, ctx.tenantId, params.model, "judgments");
   const { taskId } = await ctx.db.transaction((tx) =>
     spawnInTx(tx, "run-judgment", params, { idempotencyKey: `judgment:${randomUUID()}` }),
   );

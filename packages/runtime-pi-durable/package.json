@@ -10,6 +10,7 @@
     "@earendil-works/chord": "catalog:",
     "@earendil-works/pi-ai": "catalog:",
     "@earendil-works/pi-durable": "catalog:",
-    "@kerby/agent": "workspace:*"
+    "@kerby/agent": "workspace:*",
+    "@kerby/providers": "workspace:*"
   }
 }

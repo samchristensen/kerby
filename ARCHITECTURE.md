@@ -84,12 +84,22 @@ Each external system lives behind exactly one package; nothing else imports the 
 
 An agent harness is replaceable by construction: `packages/agent` defines `AgentRuntime` and `AgentEvent`;
 `packages/runtime-<harness>` adapts one harness to it; only a service's `src/index.ts` may import an adapter.
-Judgment and embedding providers follow the same rule: `packages/judgment` and `packages/embeddings` define
+Judgment and embedding adapters follow the same rule: `packages/judgment` and `packages/embeddings` define
 `JudgmentProvider` and `EmbeddingProvider` (types only, plus the embeddings fake at `@kerby/embeddings/fake`),
-`packages/judgment-<provider>` and `packages/embeddings-<wire format>` adapt providers to them, and only a service's
-`src/index.ts` may import an adapter. So do event destinations: `packages/delivery` defines `Destination` (types only),
-`packages/delivery-<kind>` delivers to one kind, and the composition roots of api (which only makes and checks secrets
-and configs) and dispatcher wire them.
+`packages/judgment-<wire protocol>` and `packages/embeddings-<wire protocol>` speak one protocol each, and only a
+service's `src/index.ts` may import an adapter. So do event destinations: `packages/delivery` defines `Destination` (types
+only), `packages/delivery-<kind>` delivers to one kind, and the composition roots of api (which only makes and checks
+secrets and configs) and dispatcher wire them.
+
+Model providers are data, not code ([ADR 0029](docs/adr/0029-provider-catalog.md)). `packages/providers` holds the
+catalog (each provider's id, name, uses, base URL per wire protocol, and whether runs use the tenant's key or none), the
+install's `PROVIDERS` overrides, and `ModelAccess`: `check(tenant, model, use)` says whether a tenant may use a model for
+chat, embeddings or judgments, and why not (`malformed`, `unknown_provider`, `wrong_use`, `protocol_not_offered`,
+`no_key`); `open` (the worker) returns the endpoint and credential a call needs and a `scrub` for the key. Every port
+takes that `ModelEndpoint`, never a key string. Nothing else reasons about providers or keys: only a service's
+`src/index.ts` reads model keys, to wire `ModelAccess` (enforced, rule `providers`). The Pi adapter keeps its model
+catalog; a test holds its base URLs to the catalog's, and its `/providers` subpath tells a chat model's protocol from
+Pi's model data alone, so the api refuses a model the install does not offer.
 
 ## Tenancy
 
@@ -384,9 +394,11 @@ prints the configured API key and the console's admin. The same images run hoste
   which the Makefile exports to its targets (the scripts read `KERBY_API_PORT` and `KERBY_PROJECT`).
 - The worker runs the scripted fake model (`KERBY_ENVIRONMENT=development`, `KERBY_FAKE_MODEL=1`) and serves
   `kerby/echo` to conversations that name it (`ENABLE_ECHO_TOOL`); the worker refuses `KERBY_FAKE_MODEL` outside
-  development. For a real model, bring a key: start with
-  `KERBY_FAKE_MODEL=0 KERBY_KEYLESS_PROVIDERS= KERBY_DEFAULT_MODEL=<provider>/<model> make up`, then
-  `PUT /v1/model-keys/<provider>` with `{"apiKey": "..."}` using the API key, or add it in the console. Compose carries a
+  development; with it, `fake` is the one provider that runs. For a real model, bring a key: start with
+  `KERBY_FAKE_MODEL=0 KERBY_DEFAULT_MODEL=<provider>/<model> make up`, then `PUT /v1/model-keys/<provider>` with
+  `{"apiKey": "..."}` using the API key, or add it in the console. `KERBY_PROVIDERS` (every Kerby process's
+  `PROVIDERS`, [ADR 0029](docs/adr/0029-provider-catalog.md)) moves a provider to a stand-in or a gateway; with
+  `"auth": "none"` the gateway holds the key and none is stored. Compose carries a
   development `KERBY_SECRET_KEY`; `make secrets-key` makes a real one. The stack runs with `ALLOW_LOCAL_DESTINATIONS=true`,
   so a webhook may point at `http://host.docker.internal:<port>/`, and lets `host.docker.internal` past the egress guard
   (`EGRESS_ALLOWED_HOSTS`), so an MCP server on this machine can be registered as a tool server (with OAuth too:

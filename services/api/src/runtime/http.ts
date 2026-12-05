@@ -621,21 +621,24 @@ export function createApiApp(deps: ApiDeps): FetchHandler {
       "PUT",
       "/v1/model-keys/:provider",
       authed("PUT /v1/model-keys/:provider", "admin", async (request, params, principal) => {
-        // The adapters' lists (ADR 0008, 0015, 0021): a key for a provider nothing can use would fail only at the first call.
+        // The catalog (ADR 0029): a key for a provider nothing can use would fail only at the first call, and one the
+        // install provides itself would never be used.
         const provider = params.provider ?? "";
-        const providers = [
-          ...new Set([
-            ...deps.settings.modelProviders,
-            ...deps.settings.judgmentProviders,
-            ...deps.settings.embeddingProviders,
-          ]),
-        ];
-        if (!providers.includes(provider))
+        const entry = deps.models.catalog.get(provider);
+        if (entry?.auth === "none" && !entry.development)
+          throw new HttpError(
+            409,
+            "provided_by_install",
+            `this install reaches "${provider}" through a gateway that holds the key: store none`,
+          );
+        if (entry?.auth !== "key") {
+          const supported = deps.models.keyProviders().map((candidate) => candidate.id);
           throw new HttpError(
             400,
             "unknown_provider",
-            `unknown model provider; supported: ${providers.join(", ")}`,
+            `unknown model provider; supported: ${supported.join(", ")}`,
           );
+        }
         const body = await readJson(request, PutModelKeyRequestSchema, { maxBytes: 16_384 });
         await setModelKey(deps, principal, provider, body.apiKey);
         return new Response(null, { status: 204 });

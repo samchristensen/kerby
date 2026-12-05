@@ -1,29 +1,21 @@
-import { parseModelId } from "@kerby/contracts";
-import { hasModelKey } from "@kerby/control-plane";
+import type { Use } from "@kerby/providers";
 import type { ApiDeps } from "../types/index.ts";
 
-/** A model id the api refuses: malformed, the wrong kind of provider, or no key stored for its provider. */
+/** A model id the api refuses: malformed, the wrong kind of provider, not offered here, or no key stored for it. */
 export class InvalidModelError extends Error {
   override name = "InvalidModelError";
 }
 
 /**
- * `model` must name a judgment provider the tenant holds a key for. The key check is here and not in the worker, where the
- * same request would only be refused later (ADR 0015); a worker still checks, for a key removed in between.
+ * `model` must be one the tenant may use for `use` (ADR 0029). Checked here and not only in the worker, where the same
+ * request would be refused later; a worker still checks, for a key removed in between.
  */
-export async function assertJudgmentModel(
+export async function assertModel(
   deps: ApiDeps,
   tenantId: string,
   model: string,
+  use: Use,
 ): Promise<void> {
-  const parsed = parseModelId(model);
-  if (!parsed) throw new InvalidModelError(`model "${model}" must look like <provider>/<modelId>`);
-  if (!deps.settings.judgmentProviders.includes(parsed.provider))
-    throw new InvalidModelError(
-      `"${parsed.provider}" is not a judgment provider; supported: ${deps.settings.judgmentProviders.join(", ")}`,
-    );
-  if (!(await hasModelKey(deps.control, tenantId, parsed.provider)))
-    throw new InvalidModelError(
-      `no model key for provider "${parsed.provider}": PUT /v1/model-keys/${parsed.provider} first`,
-    );
+  const checked = await deps.models.check(tenantId, model, use);
+  if (!checked.ok) throw new InvalidModelError(checked.message);
 }

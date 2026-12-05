@@ -21,7 +21,6 @@ import {
   DEFAULT_JUDGMENT_MODEL,
   exposedToolName,
   MAX_CONVERSATION_TOOLS,
-  parseModelId,
   parseToolPattern,
   toolPattern,
 } from "@kerby/contracts";
@@ -29,7 +28,6 @@ import {
   audit,
   deleteToolCredential,
   getIntegration,
-  hasModelKey,
   hasToolCredential,
   hintTenantWork,
   listIntegrations,
@@ -92,10 +90,8 @@ async function builtinUnavailable(
   if (name === "echo")
     return deps.settings.enableEchoTool ? undefined : "a development tool, not offered here";
   if (name === "judge") {
-    const provider = parseModelId(DEFAULT_JUDGMENT_MODEL)?.provider ?? DEFAULT_JUDGMENT_MODEL;
-    return (await hasModelKey(deps.control, tenantId, provider))
-      ? undefined
-      : `needs a key for ${provider}: PUT /v1/model-keys/${provider}`;
+    const checked = await deps.models.check(tenantId, DEFAULT_JUDGMENT_MODEL, "judgments");
+    return checked.ok ? undefined : checked.message;
   }
   return undefined;
 }

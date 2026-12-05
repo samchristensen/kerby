@@ -6,14 +6,13 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   MAX_SEARCH_HITS,
-  parseModelId,
   type SearchHit,
   type SearchRequest,
   type SearchResponse,
   type SearchSettings,
   type Visibility,
 } from "@kerby/contracts";
-import { audit, hasModelKey, hintTenantWork } from "@kerby/control-plane";
+import { audit, hintTenantWork } from "@kerby/control-plane";
 import type { TenantContext, TenantQueryable } from "@kerby/db";
 import { readTask, spawnInTx } from "@kerby/durable";
 import { errorFields, log } from "@kerby/observability";
@@ -28,7 +27,7 @@ import {
 } from "@kerby/search";
 import { z } from "zod";
 import type { ApiDeps, Principal } from "../types/index.ts";
-import { InvalidModelError } from "./models.ts";
+import { assertModel } from "./models.ts";
 
 /** A worker's answer to `run-search`: written by Kerby's own handler, still checked before its references are read. */
 const SearchTaskResultSchema = z.object({
@@ -161,7 +160,7 @@ export async function putSearchSettings(
   ctx: TenantContext,
   embeddingModel: string | null,
 ): Promise<SearchSettings> {
-  if (embeddingModel !== null) await assertEmbeddingModel(deps, ctx.tenantId, embeddingModel);
+  if (embeddingModel !== null) await assertModel(deps, ctx.tenantId, embeddingModel, "embeddings");
   const { changed, spawned } = await ctx.db.transaction(async (tx) => {
     const { settings, changed } = await setEmbeddingModel(tx, embeddingModel);
     if (!changed || embeddingModel === null) return { changed, spawned: false };
@@ -183,24 +182,6 @@ export async function putSearchSettings(
       detail: { embeddingModel },
     });
   return getSearchSettings(ctx);
-}
-
-/** `model` must name an embedding provider the tenant holds a key for (or the keyless development fake). */
-async function assertEmbeddingModel(deps: ApiDeps, tenantId: string, model: string): Promise<void> {
-  const parsed = parseModelId(model);
-  if (!parsed)
-    throw new InvalidModelError(
-      `embedding model "${model}" must look like <provider>/<modelId>, e.g. openai/text-embedding-3-small`,
-    );
-  const keyless = deps.settings.keylessProviders.includes(parsed.provider);
-  if (!keyless && !deps.settings.embeddingProviders.includes(parsed.provider))
-    throw new InvalidModelError(
-      `"${parsed.provider}" is not an embedding provider; supported: ${deps.settings.embeddingProviders.join(", ")}`,
-    );
-  if (!keyless && !(await hasModelKey(deps.control, tenantId, parsed.provider)))
-    throw new InvalidModelError(
-      `no model key for provider "${parsed.provider}": PUT /v1/model-keys/${parsed.provider} first`,
-    );
 }
 
 /** Mark the tenant due and ring the workers; the full sweep finds the task if the hint is lost. */

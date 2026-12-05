@@ -1,8 +1,7 @@
 // What the chat, Studio and tools services share about talking to the api: reading its error body, the end-user names
 // the console gives the conversations it starts, the model-key check before a model is used, and variables and tools
 // picked in a form.
-import { PromptVariableNameSchema, parseModelId, ToolPatternSchema } from "@kerby/contracts";
-import { hasModelKey } from "@kerby/control-plane";
+import { PromptVariableNameSchema, ToolPatternSchema } from "@kerby/contracts";
 import { z } from "zod";
 import type { ConsoleDeps, FormInput } from "../types/index.ts";
 
@@ -26,23 +25,19 @@ export const apiFault = (what: string, status: number, code: string | undefined)
   new Error(`the api refused a ${what} request: ${status} ${code ?? "(no error code)"}`);
 
 /**
- * Why `model` cannot run yet, in the form's words: its provider is one chats run on and the tenant has no key for it.
- * Undefined when it can (or when the provider is not one this check knows: the api decides).
+ * Why `model` cannot run yet, in the form's words: the tenant has no key for its provider. Undefined otherwise: any other
+ * refusal is the api's to explain.
  */
 export async function missingModelKey(
   deps: ConsoleDeps,
   tenantId: string,
   model: string | undefined,
 ): Promise<string | undefined> {
-  const provider = model ? parseModelId(model)?.provider : undefined;
-  if (
-    provider &&
-    deps.settings.modelProviders.includes(provider) &&
-    !(await hasModelKey(deps.control, tenantId, provider))
-  ) {
-    return `No ${provider} key yet: add one under Model providers.`;
-  }
-  return undefined;
+  if (!model) return undefined;
+  const checked = await deps.models.check(tenantId, model, "chat");
+  return !checked.ok && checked.code === "no_key"
+    ? `No ${model.slice(0, model.indexOf("/"))} key yet: add one under Model providers.`
+    : undefined;
 }
 
 /** Form field `var.<name>` holds the value of variable `name`. */

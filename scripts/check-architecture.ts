@@ -45,6 +45,12 @@ const BUILTINS = new Set(builtinModules);
 const READS_ENV =
   /\bprocess\s*(?:\.|\?\.)\s*env\b|\bprocess\s*\[\s*["']env["']\s*\]|import\s*\{[^}]*\benv\b[^}]*\}\s*from\s*["'](?:node:)?process["']/;
 const EXACT_VERSION = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
+/**
+ * Model keys read where model access is not built (ADR 0029): `hasModelKey` or `readModelKey` named in an import from
+ * `@kerby/control-plane`. Only a composition root may, to wire `createModelAccess` (`@kerby/providers`).
+ */
+const READS_MODEL_KEYS =
+  /import\s*(?:type\s*)?\{[^}]*\b(?:hasModelKey|readModelKey)\b[^}]*\}\s*from\s*["']@kerby\/control-plane["']/;
 /** A uuid column compared as text (`id::text = $1`, `tenant_id::text in (...)`): no index can serve it. */
 const UUID_AS_TEXT = /\b\w*id::text\s*(?:=|<>|!=|\bin\b)/;
 
@@ -241,6 +247,20 @@ export function checkArchitecture(root: string): Violation[] {
             `reads the process environment directly. Fix: declare the setting in the service's config schema and read it from the object loadConfig (@kerby/config) returns; config is read once at startup. See ARCHITECTURE.md#configuration`,
           );
         }
+      }
+      const compositionRoot =
+        ws.kind === "services" && relative(ws.dir, file) === join("src", "index.ts");
+      if (
+        ws.kind === "services" &&
+        !compositionRoot &&
+        !file.endsWith(".test.ts") &&
+        READS_MODEL_KEYS.test(text)
+      ) {
+        add(
+          "providers",
+          file,
+          "reads model keys itself. Fix: ask the service's ModelAccess (`deps.models.check` for whether a tenant may use a model, `deps.models.open` in the worker for its endpoint and credential); only src/index.ts wires hasModelKey and readModelKey into createModelAccess (@kerby/providers). See ADR 0029",
+        );
       }
       if (ws.kind !== "scripts" && !file.endsWith(".test.ts") && UUID_AS_TEXT.test(text)) {
         add(

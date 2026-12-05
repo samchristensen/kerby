@@ -5,6 +5,7 @@ import {
   ensureConfiguredApiKey,
   ensureDefaultIntegration,
   hashPassword,
+  hasModelKey,
   insertConsoleUser,
   insertSubscription,
   insertTenant,
@@ -19,6 +20,7 @@ import {
   createTestControlDb,
   type TestControlDb,
 } from "@kerby/control-plane/testing";
+import { catalogInForce, createModelAccess, parseProviderOverrides } from "@kerby/providers";
 import { createOpener, createSealer, generateSecretsKeyPair } from "@kerby/secrets";
 import { afterEach, describe, expect, it } from "vitest";
 import { createConsoleService } from "./service/index.ts";
@@ -40,6 +42,8 @@ const PASSWORD = "correct horse battery";
 async function harness(
   settings: Partial<ConsoleDeps["settings"]> = {},
   api: ApiClient = () => Promise.reject(new Error("the test made no api available")),
+  /** The install's `PROVIDERS` setting. */
+  providers?: string,
 ) {
   const control: TestControlDb = await createTestControlDb();
   cleanups.push(() => control[Symbol.asyncDispose]());
@@ -51,9 +55,11 @@ async function harness(
     control: asConsole,
     sealer: createSealer(pair.publicKey),
     api,
+    models: createModelAccess({
+      catalog: catalogInForce({ overrides: parseProviderOverrides(providers) }),
+      hasKey: (tenantId, provider) => hasModelKey(asConsole, tenantId, provider),
+    }),
     settings: {
-      modelProviders: ["anthropic", "openai", "opencode"],
-      judgmentProviders: ["typesafe", "opencode"],
       apiPublicUrl: "https://api.example.com",
       sessionTtlMs: 60_000,
       passwordCost: COST,
@@ -197,6 +203,28 @@ describe("workspace", () => {
       true,
     );
   });
+  it("shows a provider behind a keyless gateway as provided, and takes no key for it (ADR 0029)", async () => {
+    const h = await harness(
+      {},
+      undefined,
+      '{"opencode": {"auth": "none", "baseUrls": {"openai-chat": "https://gateway.test/v1"}}}',
+    );
+    const { session } = await h.signedIn("acme");
+    const opencode = (await h.service.providers(session)).find((p) => p.id === "opencode");
+    // The gateway serves chat only, so the console does not offer OpenCode's decisions.
+    expect(opencode).toMatchObject({
+      name: "OpenCode Models",
+      provided: true,
+      configured: false,
+      chat: true,
+      decisions: false,
+    });
+    expect(await h.service.setModelKey(session, "opencode", { apiKey: "sk-test-123456" })).toEqual({
+      ok: false,
+      error: "This install provides this provider itself: there is no key to add.",
+    });
+  });
+
   it("seals a model key for a supported provider and removes it", async () => {
     const h = await harness();
     const { session } = await h.signedIn("acme");
@@ -216,11 +244,15 @@ describe("workspace", () => {
     );
     const providers = await h.service.providers(session);
     // OpenCode is both a chat and a decision provider, and is listed once.
-    expect(providers.map((p) => [p.id, p.configured, p.chat, p.decisions])).toEqual([
-      ["anthropic", true, true, false],
-      ["openai", false, true, false],
-      ["opencode", false, true, true],
-      ["typesafe", false, false, true],
+    const listed = (ids: string[]) =>
+      providers
+        .filter((p) => ids.includes(p.id))
+        .map((p) => [p.id, p.name, p.configured, p.provided, p.chat, p.decisions]);
+    expect(listed(["anthropic", "openai", "opencode", "typesafe"])).toEqual([
+      ["anthropic", "Anthropic", true, false, true, false],
+      ["openai", "OpenAI", false, false, true, false],
+      ["opencode", "OpenCode Models", false, false, true, true],
+      ["typesafe", "TypeSafe", false, false, false, true],
     ]);
     // A judgment provider takes a key the same way.
     expect(await h.service.setModelKey(session, "typesafe", { apiKey: "ts-key-123456" })).toEqual({
@@ -964,6 +996,7 @@ describe("chats", () => {
     expect(read).toMatchObject({ embeddingModel: null, chunks: 10, embedded: 0 });
     expect(read.suggestions).toContainEqual({
       provider: "openai",
+      name: "OpenAI",
       model: "openai/text-embedding-3-small",
       configured: true,
     });

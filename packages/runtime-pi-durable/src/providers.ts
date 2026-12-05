@@ -11,7 +11,8 @@ import { opencodeProvider } from "@earendil-works/pi-ai/providers/opencode";
 import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
 import { togetherProvider } from "@earendil-works/pi-ai/providers/together";
 import { xaiProvider } from "@earendil-works/pi-ai/providers/xai";
-import { isSupportedProvider, type SupportedProvider } from "./provider-ids.ts";
+import type { ModelEndpoint } from "@kerby/providers";
+import { isSupportedProvider, protocolOfApi, type SupportedProvider } from "./provider-ids.ts";
 
 type AnyProvider = Provider;
 
@@ -33,20 +34,37 @@ export const PROVIDERS: Record<SupportedProvider, () => AnyProvider> = {
   xai: xaiProvider,
 };
 
+/** A placeholder Pi's clients send where the endpoint needs no credential: the gateway adds its own. */
+const NO_CREDENTIAL = "kerby-gateway-credential";
+
 /**
- * Models for one run: a single provider, authenticated with the tenant's own key. The key lives in this object
- * only; nothing is shared between runs or tenants. `undefined` for a provider this adapter does not know.
+ * Models for one run: a single provider, reached where `endpoint` says, with its credential. Each model moves to the
+ * base URL of its protocol; one whose protocol the endpoint does not offer is left out, so it can never reach the
+ * provider's own address. The credential lives in this object only; nothing is shared between runs or tenants.
+ * `undefined` for a provider this adapter does not know, or without an endpoint.
  */
 export function createTenantModels(
   provider: string,
-  apiKey: string | undefined,
+  endpoint: ModelEndpoint | undefined,
 ): Models | undefined {
   const factory = isSupportedProvider(provider) ? PROVIDERS[provider] : undefined;
-  if (!factory || !apiKey) return undefined;
-  const instance = factory();
-  const credentials = new Map<string, Credential>([
-    [instance.id, { type: "api_key", key: apiKey }],
-  ]);
+  if (!factory || !endpoint) return undefined;
+  const upstream = factory();
+  const moved = <M extends { api: string; baseUrl: string }>(models: readonly M[]): M[] =>
+    models.flatMap((model) => {
+      const protocol = protocolOfApi(model.api);
+      const baseUrl = protocol === undefined ? undefined : endpoint.baseUrls[protocol];
+      return baseUrl === undefined ? [] : [{ ...model, baseUrl }];
+    });
+  // Both catalogs a provider may have move, so no lookup can reach a model at its own address.
+  const { getAllModels, ...rest } = upstream;
+  const instance: AnyProvider = {
+    ...rest,
+    getModels: () => moved(upstream.getModels()),
+    ...(getAllModels ? { getAllModels: () => moved(getAllModels.call(upstream)) } : {}),
+  };
+  const key = endpoint.credential.type === "api_key" ? endpoint.credential.key : NO_CREDENTIAL;
+  const credentials = new Map<string, Credential>([[instance.id, { type: "api_key", key }]]);
   const models = createModels({
     credentials: {
       read: async (providerId) => credentials.get(providerId),

@@ -1,8 +1,8 @@
-// Running a judgment (ADR 0015): the tenant's own key for the model's provider, opened for this call only, goes to the
-// provider behind the JudgmentProvider port, and the usage is recorded once. Two callers share it: the `run-judgment`
+// Running a judgment (ADR 0015): the model's endpoint and credential (ADR 0029), opened for this call only, go to the
+// System One adapter behind the JudgmentProvider port, and the usage is recorded once. Two callers share it: the `run-judgment`
 // task (`POST /v1/judgments`) and the agent's `judge` tool.
-import { DEFAULT_JUDGMENT_MODEL, parseModelId } from "@kerby/contracts";
-import { hasModelKey, recordUsage } from "@kerby/control-plane";
+import { DEFAULT_JUDGMENT_MODEL } from "@kerby/contracts";
+import { recordUsage } from "@kerby/control-plane";
 import type { TenantContext } from "@kerby/db";
 import { holdsRun, type RunContext, type TaskParams } from "@kerby/durable";
 import { announceEvents, type NewEvent, notifyDispatchers, recordEvent } from "@kerby/events";
@@ -30,32 +30,17 @@ export async function runJudgment(
   request: JudgmentRequest,
   signal: AbortSignal,
 ): Promise<JudgmentOutcome> {
-  const providerId = parseModelId(request.model)?.provider;
-  if (!providerId)
-    return {
-      type: "refused",
-      error: `model "${request.model}" must look like <provider>/<modelId>`,
-    };
-  const provider = deps.judgments.find((candidate) => candidate.id === providerId);
-  if (!provider) {
-    const known = deps.judgments.map((candidate) => candidate.id).join(", ");
-    return { type: "refused", error: `no judgment provider "${providerId}"; supported: ${known}` };
-  }
-  // Bring your own key. The same request gets the same answer until the tenant adds one: a refusal, not a retry.
-  const apiKey = deps.modelKeys ? await deps.modelKeys(tenantId, providerId) : undefined;
-  if (!apiKey)
-    return {
-      type: "refused",
-      error: `no model key for provider "${providerId}": PUT /v1/model-keys/${providerId}, then submit again`,
-    };
+  // The same request gets the same answer until the tenant adds a key or the install offers it: a refusal, not a retry.
+  const grant = await deps.models.open(tenantId, request.model, "judgments");
+  if (!grant.ok) return { type: "refused", error: grant.message };
   /** A provider's error can quote the key it rejected; nothing that leaves this function may. */
-  const scrub = (text: string): string => text.replaceAll(apiKey, "[redacted]");
+  const { scrub } = grant;
 
   let outcome: JudgmentOutcome;
   try {
-    outcome = await provider.judge({ ...request, apiKey, signal });
+    outcome = await deps.judgments.judge({ ...request, endpoint: grant.endpoint, signal });
   } catch (caught) {
-    if (caught instanceof Error && caught.message.includes(apiKey))
+    if (caught instanceof Error && scrub(caught.message) !== caught.message)
       throw new Error(scrub(caught.message));
     throw caught;
   }
@@ -63,7 +48,7 @@ export async function runJudgment(
   await recordUsage(deps.control, {
     tenantId,
     dedupeKey: usageKey,
-    model: `${providerId}/${outcome.model}`,
+    model: `${grant.provider.id}/${outcome.model}`,
     inputTokens: outcome.usage.inputTokens,
     outputTokens: outcome.usage.outputTokens,
   });
@@ -141,8 +126,7 @@ export async function judgeTool(
   tenantId: string,
   conversationId: string,
 ): Promise<Judge | undefined> {
-  const provider = parseModelId(DEFAULT_JUDGMENT_MODEL)?.provider;
-  if (!deps.modelKeys || !provider || !(await hasModelKey(deps.control, tenantId, provider)))
+  if (!(await deps.models.check(tenantId, DEFAULT_JUDGMENT_MODEL, "judgments")).ok)
     return undefined;
   return (request, signal, callId) =>
     runJudgment(deps, tenantId, `judgment:${conversationId}:${callId}`, request, signal);

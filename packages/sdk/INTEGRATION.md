@@ -20,7 +20,7 @@ worker crashes, and keeping every transcript.
 | message / `seq` | Messages are numbered `seq` 1, 2, 3 ... in a conversation, assigned once. Users, assistants and tool results are all messages.                                                                                                                                  |
 | turn            | The work that answers one user message. It ends with exactly one outcome: completed, blocked by a guardrail, or failed.                                                                                                                                         |
 | event           | A thin durable fact (`turn.completed`, ...): ids, `seq`, status, never message text. Pulled with `events`, or pushed to a **webhook subscription**.                                                                                                             |
-| model key       | The tenant's own key for a model provider (Kerby holds none). A conversation needs one for its model's provider; without it creating one fails with `invalid_model`.                                                                                            |
+| model key       | The tenant's own key for a model provider (Kerby holds none). A conversation needs one for its model's provider (unless the install provides it); without it creating one fails with `invalid_model`.                                                           |
 
 ## 1. Set up
 
@@ -170,7 +170,7 @@ for await (const { events, next } of kerby.events.tail({
 
 Event types: `conversation.created`, `message.created`, `turn.started`, `turn.completed`, `turn.blocked`, `turn.failed`,
 `judgment.completed`, `judgment.failed`. Every turn ends with exactly one of `turn.completed | turn.blocked | turn.failed`.
-`turn.failed.data.reason` is `no_model_key | guardrail_unavailable | too_many_tools | refused | error`; the first three
+`turn.failed.data.reason` is `no_model_key | model_unavailable | guardrail_unavailable | too_many_tools | refused | error`; the first four
 repeat until you fix the cause. `data.seq` is the user message the turn answered, `data.lastSeq` the turn's last message
 (read content with `conversations.get({ after: seq })`).
 
@@ -316,7 +316,7 @@ A caller's own `AbortSignal` abort rejects with the signal's reason, not a Kerby
 | Status | `code`                                                                                                                 | Meaning / action                                                                                                   |
 | ------ | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | 400    | `invalid_request`, `invalid_json`                                                                                      | The message names the bad fields; fix the call                                                                     |
-| 400    | `invalid_model`                                                                                                        | Bad model id, or the tenant holds no key for its provider (`modelKeys.put` first)                                  |
+| 400    | `invalid_model`                                                                                                        | Bad model id, a provider that does not serve that use or model here, or no key for it (`modelKeys.put` first)      |
 | 400    | `unknown_tool`, `too_many_tools`, `invalid_destination`, `invalid_variables`, `not_publishable`, `wrong_kind`          | A request the API understood and refused; `message` says why                                                       |
 | 401    | `unauthorized`                                                                                                         | Missing or wrong key (a revoked key also ends open streams). Repeated failures from one address: `429`             |
 | 403    | `forbidden`                                                                                                            | The integration lacks the route's scope (the message names it). Change scopes in the console                       |
@@ -325,6 +325,7 @@ A caller's own `AbortSignal` abort rejects with the signal's reason, not a Kerby
 | 409    | `conversation_busy`                                                                                                    | A turn is queued or running; wait (`waitForTurn`) then post                                                        |
 | 409    | `not_a_chat`                                                                                                           | Posted to an eval case's or a reflection's conversation, which take no messages; post to a chat                    |
 | 409    | `draft_conflict`, `name_taken`, `unchanged`, `prompt_published`, `definition_changed`, `*_limit`, `tool_server_exists` | A state conflict; re-read, then decide                                                                             |
+| 409    | `provided_by_install`                                                                                                  | `modelKeys.put` for a provider the install reaches through a gateway that holds the key: store none                |
 | 413    | `conversation_full`, `storage_quota_exceeded`, `too_large`                                                             | 2000 messages / 64 MiB per conversation; the tenant's storage; body too big. Start a new conversation / free space |
 | 429    | `rate_limited`                                                                                                         | Over the request or open-stream limit; honor `retryAfterSeconds`                                                   |
 

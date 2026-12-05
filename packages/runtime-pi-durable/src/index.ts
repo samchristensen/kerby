@@ -1,6 +1,7 @@
 // The Pi Durable adapter for the AgentRuntime port (ADR 0003). Every run opens a fresh in-memory harness,
 // seeds it from `AgentRun.history`, continues it, and maps its events to `AgentEvent`s. Nothing Pi stores
 // outlives the run: Kerby persists what `message_end` reports and rebuilds the harness from that.
+
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { type Models, Type } from "@earendil-works/pi-ai";
 import {
@@ -26,6 +27,7 @@ import type {
   ToolCall,
   ToolResult,
 } from "@kerby/agent";
+import type { ModelEndpoint } from "@kerby/providers";
 import {
   assistantFromPi,
   type ModelIdentity,
@@ -47,10 +49,10 @@ export { createTenantModels } from "./providers.ts";
 export type PiDurableOptions = {
   /**
    * The model catalog and credentials. A fixed `Models` (the development fake, a test's faux provider) serves every
-   * run; a function builds one per run from the provider and the caller's own key, or returns undefined when the
-   * provider is unknown or no key was given.
+   * run; a function builds one per run from the provider and the run's endpoint (base URLs and credential), or
+   * returns undefined when the provider is unknown or there is no endpoint.
    */
-  models: Models | ((provider: string, apiKey: string | undefined) => Models | undefined);
+  models: Models | ((provider: string, endpoint: ModelEndpoint | undefined) => Models | undefined);
   /** Kerby model id to Pi's provider and model id. Default: `<provider>/<modelId>`, split at the first slash. */
   resolveModel?: (kerbyModel: string) => { provider: string; modelId: string };
   /** Retry policy for failed model requests inside a run. Default: 2 retries, 1 s base delay. */
@@ -130,7 +132,7 @@ async function* runPi(
   const ref = resolve(run.model);
   const models =
     typeof options.models === "function"
-      ? options.models(ref.provider, run.apiKey)
+      ? options.models(ref.provider, run.endpoint)
       : options.models;
   const model = models?.getModel(ref.provider, ref.modelId);
   if (!models || !model) {

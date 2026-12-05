@@ -24,9 +24,11 @@ import { parseForm, refuse } from "./forms.ts";
 const actor = (session: Session) => `user:${session.userId}`;
 
 export function createWorkspace(deps: ConsoleDeps) {
-  const { control, sealer, settings } = deps;
-  /** Every provider a tenant may store a key for: chat models and judgments. One of both kinds (OpenCode) is listed once. */
-  const keyProviders = [...new Set([...settings.modelProviders, ...settings.judgmentProviders])];
+  const { control, sealer, settings, models } = deps;
+  /** The providers a tenant sees: the catalog's, without development stand-ins. */
+  const listed = [...models.catalog.values()].filter((entry) => !entry.development);
+  /** Those a tenant may store a key for (ADR 0029): a provider the install reaches through a keyless gateway is not. */
+  const keyProviders = models.keyProviders().map((entry) => entry.id);
 
   return {
     async overview(session: Session): Promise<Overview> {
@@ -53,12 +55,14 @@ export function createWorkspace(deps: ConsoleDeps) {
       const stored = new Map(
         (await listModelKeys(control, session.tenantId)).map((k) => [k.provider, k.createdAt]),
       );
-      return keyProviders.map((id) => ({
-        id,
-        configured: stored.has(id),
-        chat: settings.modelProviders.includes(id),
-        decisions: settings.judgmentProviders.includes(id),
-        updatedAt: stored.get(id)?.toISOString() ?? null,
+      return listed.map((entry) => ({
+        id: entry.id,
+        name: entry.name,
+        configured: stored.has(entry.id),
+        provided: entry.auth === "none",
+        chat: models.offers(entry, "chat"),
+        decisions: models.offers(entry, "judgments"),
+        updatedAt: stored.get(entry.id)?.toISOString() ?? null,
       }));
     },
 
@@ -67,7 +71,10 @@ export function createWorkspace(deps: ConsoleDeps) {
       provider: string,
       form: FormInput,
     ): Promise<{ ok: true } | FormFailure> {
-      // The adapters' lists (ADR 0008, 0015): a key for a provider nothing can use would fail only at the first call.
+      // The catalog (ADR 0029): a key for a provider nothing can use would fail only at the first call, and one the
+      // install provides would never be used.
+      if (models.catalog.get(provider)?.auth === "none")
+        return refuse("This install provides this provider itself: there is no key to add.");
       if (!keyProviders.includes(provider)) return refuse("Unknown model provider.");
       // A pasted key often carries a newline.
       const apiKey = typeof form.apiKey === "string" ? form.apiKey.trim() : form.apiKey;

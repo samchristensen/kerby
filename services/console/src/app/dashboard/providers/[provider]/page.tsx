@@ -4,7 +4,6 @@ import { ConfirmAction } from "../../../_components/client.tsx";
 import { formatDateTime } from "../../../_components/format.ts";
 import { Badge, Card, CodeBlock, DetailList, PageHeader } from "../../../_components/ui.tsx";
 import { consoleService } from "../../../_lib/console.ts";
-import { providerName } from "../../../_lib/providers.ts";
 import { requireSession } from "../../../_lib/session.ts";
 import { Workspace } from "../../_components/panes.tsx";
 import { removeModelKeyAction, setModelKeyAction } from "../actions.ts";
@@ -33,14 +32,16 @@ export default async function ProviderPage({ params }: { params: Promise<{ provi
     (candidate) => candidate.id === id,
   );
   if (!provider) notFound();
-  const name = providerName(provider.id);
+  const name = provider.name;
   return (
     <Workspace>
       <PageHeader
         title={name}
         description={`Model ids for this provider start with ${provider.id}/. It runs ${uses(provider)}.`}
         actions={
-          provider.configured ? (
+          provider.provided ? (
+            <Badge tone="live">Provided by this install</Badge>
+          ) : provider.configured ? (
             <Badge tone="live">Key set</Badge>
           ) : (
             <Badge tone="neutral">No key</Badge>
@@ -57,31 +58,41 @@ export default async function ProviderPage({ params }: { params: Promise<{ provi
               },
               {
                 term: "Status",
-                value:
-                  provider.configured && provider.updatedAt ? (
-                    `Key set ${formatDateTime(provider.updatedAt)}`
-                  ) : provider.configured ? (
-                    "Key set"
-                  ) : (
-                    <span className="text-muted">No key</span>
-                  ),
+                value: provider.provided ? (
+                  "Provided by this install"
+                ) : provider.configured && provider.updatedAt ? (
+                  `Key set ${formatDateTime(provider.updatedAt)}`
+                ) : provider.configured ? (
+                  "Key set"
+                ) : (
+                  <span className="text-muted">No key</span>
+                ),
               },
             ]}
           />
         </Card>
-        <Card title={provider.configured ? "Replace key" : "Add key"}>
-          <ModelKeyForm action={setModelKeyAction.bind(null, provider.id)} providerName={name} />
-          {provider.configured ? (
-            <div className="mt-6 border-t border-line pt-6">
-              <ConfirmAction
-                action={removeModelKeyAction.bind(null, provider.id)}
-                label="Remove key"
-                question={`Remove the ${name} key? ${removeConsequence(provider)} until you add one again.`}
-                confirmLabel="Remove"
-              />
-            </div>
-          ) : null}
-        </Card>
+        {provider.provided ? (
+          <Card title="Key">
+            <p className="text-sm text-muted">
+              This install reaches {name} through a gateway that holds the key, so there is no key
+              to add here.
+            </p>
+          </Card>
+        ) : (
+          <Card title={provider.configured ? "Replace key" : "Add key"}>
+            <ModelKeyForm action={setModelKeyAction.bind(null, provider.id)} providerName={name} />
+            {provider.configured ? (
+              <div className="mt-6 border-t border-line pt-6">
+                <ConfirmAction
+                  action={removeModelKeyAction.bind(null, provider.id)}
+                  label="Remove key"
+                  question={`Remove the ${name} key? ${removeConsequence(provider)} until you add one again.`}
+                  confirmLabel="Remove"
+                />
+              </div>
+            ) : null}
+          </Card>
+        )}
         <Card title="Usage">
           {provider.chat ? (
             <>

@@ -1,23 +1,22 @@
 // Prompts over HTTP (ADR 0017): the tenant's named, versioned chat prompts and decision models, edited as a draft,
 // published as numbered versions and pointed at by labels. Changes that clients may depend on (create, rename, delete,
 // publish, labels) are audited in the control plane by prompt id, never by name, which is the tenant's words.
-import {
-  type ChatPromptRef,
-  type CreatePromptRequest,
-  type DecisionPromptBody,
-  type ListPromptsQuery,
-  type ListPromptsResponse,
-  type PinnedPrompt,
-  type Prompt,
-  type PromptBody,
-  type PromptRef,
-  type PromptVersion,
-  type PromptVersionSelector,
-  type PromptVersionSummary,
-  type PublishPromptRequest,
-  parseModelId,
-  type RenderedPrompt,
-  type SaveDraftRequest,
+import type {
+  ChatPromptRef,
+  CreatePromptRequest,
+  DecisionPromptBody,
+  ListPromptsQuery,
+  ListPromptsResponse,
+  PinnedPrompt,
+  Prompt,
+  PromptBody,
+  PromptRef,
+  PromptVersion,
+  PromptVersionSelector,
+  PromptVersionSummary,
+  PublishPromptRequest,
+  RenderedPrompt,
+  SaveDraftRequest,
 } from "@kerby/contracts";
 import { audit } from "@kerby/control-plane";
 import type { TenantContext } from "@kerby/db";
@@ -35,6 +34,7 @@ import {
   saveDraft,
   setPromptLabel,
 } from "@kerby/prompts";
+import type { Use } from "@kerby/providers";
 import { type ApiDeps, NotFoundError, type Principal } from "../types/index.ts";
 
 /** `limits.storageBytes` of the caller's tenant, or the deployment's default. */
@@ -123,32 +123,22 @@ export async function saveTenantDraft(
 }
 
 /**
- * What the deployment refuses in a draft: a model whose provider runs no conversations (chat) or no judgments
- * (decision, guardrails). Whether the tenant holds a key is checked when the prompt is used, not here.
+ * What the install refuses in a draft: a model whose provider runs no conversations (chat) or no judgments (decision,
+ * guardrails). Whether the tenant holds a key is checked when the prompt is used, not here.
  */
 function modelProblems(deps: ApiDeps, body: PromptBody): string[] {
   const problems: string[] = [];
-  const check = (what: string, model: string, providers: readonly string[], runs: string) => {
-    const parsed = parseModelId(model);
-    if (!parsed) problems.push(`${what} "${model}" must look like <provider>/<modelId>`);
-    else if (!providers.includes(parsed.provider))
-      problems.push(
-        `${what} "${model}": "${parsed.provider}" does not run ${runs}; use one of ${providers.join(", ")}`,
-      );
+  const check = (what: string, model: string, use: Use) => {
+    const served = deps.models.serves(model, use);
+    if (!served.ok) problems.push(`${what} "${model}": ${served.message}`);
   };
   if (body.kind === "chat") {
-    if (body.model !== undefined)
-      check("model", body.model, deps.settings.modelProviders, "conversations");
+    if (body.model !== undefined) check("model", body.model, "chat");
     for (const guardrail of body.guardrails)
       if (guardrail.model !== undefined)
-        check(
-          `guardrail ${guardrail.name}'s model`,
-          guardrail.model,
-          deps.settings.judgmentProviders,
-          "judgments",
-        );
+        check(`guardrail ${guardrail.name}'s model`, guardrail.model, "judgments");
   } else if (body.model !== undefined) {
-    check("model", body.model, deps.settings.judgmentProviders, "judgments");
+    check("model", body.model, "judgments");
   }
   return problems;
 }

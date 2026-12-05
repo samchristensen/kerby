@@ -2,7 +2,6 @@
 // tenant's index, run through the AgentRuntime port, and persist every `message_end` before pulling the next event,
 // which is what makes the runtime's "no tool before its message is stored" gate hold.
 import type { AgentEvent, AgentMessage, AgentRun, ToolResult } from "@kerby/agent";
-import { parseModelId } from "@kerby/contracts";
 import { recordUsage } from "@kerby/control-plane";
 import {
   findConversation,
@@ -196,25 +195,18 @@ export async function runTurn(
     return;
   }
 
-  // Bring your own key: the tenant's key for the model's provider, opened for this run only.
-  let apiKey: string | undefined;
-  if (deps.modelKeys) {
-    const provider = parseModelId(conversation.model)?.provider;
-    apiKey = provider ? await deps.modelKeys(ctx.tenantId, provider) : undefined;
-    if (!apiKey) {
-      // The same turn gets the same answer until the tenant adds a key: no retry.
-      const error = provider
-        ? `no model key for provider "${provider}": PUT /v1/model-keys/${provider}, then post a message`
-        : `model "${conversation.model}" must look like <provider>/<modelId>`;
-      await live.send({ type: "run_end", reason: "refused", error });
-      await finish({ type: "failed", reason: "no_model_key", error });
-      log("warn", "turn refused: no model key", { provider: provider ?? "invalid" });
-      return;
-    }
+  // Where the model is reached and with what credential (ADR 0029), opened for this run only.
+  const grant = await deps.models.open(ctx.tenantId, conversation.model, "chat");
+  if (!grant.ok) {
+    // The same turn gets the same answer until the tenant adds a key or the install offers the model: no retry.
+    const reason = grant.code === "no_key" ? "no_model_key" : "model_unavailable";
+    await live.send({ type: "run_end", reason: "refused", error: grant.message });
+    await finish({ type: "failed", reason, error: grant.message });
+    log("warn", "turn refused: model not usable", { code: grant.code });
+    return;
   }
   /** A provider's error can quote the key it rejected, a server the credential it was sent: nothing that leaves here may. */
-  const scrub = (text: string): string =>
-    tools.scrub(apiKey ? text.replaceAll(apiKey, "[redacted]") : text);
+  const scrub = (text: string): string => tools.scrub(grant.scrub(text));
 
   const trace = new TraceRecorder(ctx, deps.blobs, conversationId, run);
   try {
@@ -328,7 +320,7 @@ export async function runTurn(
       system,
       model: conversation.model,
       ...(conversation.reasoning === null ? {} : { reasoning: conversation.reasoning }),
-      ...(apiKey === undefined ? {} : { apiKey }),
+      endpoint: grant.endpoint,
       history: history.messages.map((s) => s.message),
       tools: tools.specs,
       // The only way a tool runs: an Absurd step keyed by the call id, so a retried turn gets the stored result and

@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import type { EmbeddingRun } from "@kerby/embeddings";
 import { afterEach, describe, expect, it } from "vitest";
-import { createOpenAiEmbeddings } from "./index.ts";
+import { createOpenAiEmbeddings, type OpenAiEmbeddingsOptions } from "./index.ts";
 
 type Seen = { url: string; authorization: string | undefined; body: unknown };
 
@@ -53,10 +53,25 @@ const KEY = "sk-test-0123456789";
 const run = (overrides: Partial<EmbeddingRun> = {}): EmbeddingRun => ({
   model: "openai/text-embedding-3-small",
   inputs: ["first", "second"],
-  apiKey: KEY,
+  endpoint: {
+    baseUrls: { "openai-embeddings": "http://unused.invalid" },
+    credential: { type: "api_key", key: KEY },
+  },
   signal: new AbortController().signal,
   ...overrides,
 });
+
+/** The adapter, with every run reaching `baseUrl`: the catalog's job in Kerby. */
+const embeddingsAt = (baseUrl: string, options: OpenAiEmbeddingsOptions = {}) => {
+  const adapter = createOpenAiEmbeddings(options);
+  return {
+    embed: (r: EmbeddingRun) =>
+      adapter.embed({
+        ...r,
+        endpoint: { ...r.endpoint, baseUrls: { "openai-embeddings": baseUrl } },
+      }),
+  };
+};
 
 describe("OpenAI-format embeddings", () => {
   it("sends the wire request and maps vectors in index order with usage", async () => {
@@ -71,9 +86,7 @@ describe("OpenAI-format embeddings", () => {
         usage: { prompt_tokens: 7, total_tokens: 7 },
       }),
     );
-    const outcome = await createOpenAiEmbeddings("openai", { baseUrl: server.baseUrl }).embed(
-      run(),
-    );
+    const outcome = await embeddingsAt(server.baseUrl).embed(run());
     expect(outcome).toEqual({
       type: "embedded",
       model: "openai/text-embedding-3-small",
@@ -100,9 +113,7 @@ describe("OpenAI-format embeddings", () => {
     const server = await provider((response) =>
       json(response, 401, { error: { message: `Incorrect API key provided: ${KEY}.\nCheck it.` } }),
     );
-    const outcome = await createOpenAiEmbeddings("openai", { baseUrl: server.baseUrl }).embed(
-      run(),
-    );
+    const outcome = await embeddingsAt(server.baseUrl).embed(run());
     expect(outcome.type).toBe("refused");
     if (outcome.type !== "refused") return;
     expect(outcome.error).not.toContain(KEY);
@@ -114,9 +125,7 @@ describe("OpenAI-format embeddings", () => {
     const server = await provider((response) =>
       json(response, status, { error: { message: "busy" } }),
     );
-    await expect(
-      createOpenAiEmbeddings("openai", { baseUrl: server.baseUrl }).embed(run()),
-    ).rejects.toThrow(String(status));
+    await expect(embeddingsAt(server.baseUrl).embed(run())).rejects.toThrow(String(status));
   });
 
   it.each([
@@ -133,16 +142,14 @@ describe("OpenAI-format embeddings", () => {
     ],
   ])("throws on %s", async (_, body) => {
     const server = await provider((response) => json(response, 200, body));
-    await expect(
-      createOpenAiEmbeddings("openai", { baseUrl: server.baseUrl }).embed(run()),
-    ).rejects.toThrow();
+    await expect(embeddingsAt(server.baseUrl).embed(run())).rejects.toThrow();
   });
 
   it("throws on timeout", async () => {
     const server = await provider(() => {});
-    await expect(
-      createOpenAiEmbeddings("openai", { baseUrl: server.baseUrl, timeoutMs: 100 }).embed(run()),
-    ).rejects.toThrow(/request failed/);
+    await expect(embeddingsAt(server.baseUrl, { timeoutMs: 100 }).embed(run())).rejects.toThrow(
+      /request failed/,
+    );
   });
 
   it("does not follow a redirect", async () => {
@@ -150,21 +157,42 @@ describe("OpenAI-format embeddings", () => {
       response.writeHead(307, { location: "http://127.0.0.1:1/elsewhere" });
       response.end();
     });
-    await expect(
-      createOpenAiEmbeddings("openai", { baseUrl: server.baseUrl }).embed(run()),
-    ).rejects.toThrow(/request failed/);
+    await expect(embeddingsAt(server.baseUrl).embed(run())).rejects.toThrow(/request failed/);
     expect(server.seen).toHaveLength(1);
   });
 
-  it("refuses another provider's model and oversized batches without calling out", async () => {
+  it("refuses a malformed model, an unoffered protocol and oversized batches without calling out", async () => {
     const server = await provider((response) => json(response, 500, {}));
-    const embeddings = createOpenAiEmbeddings("mistral", { baseUrl: server.baseUrl });
-    expect(await embeddings.embed(run())).toMatchObject({ type: "refused" });
+    const embeddings = embeddingsAt(server.baseUrl);
+    expect(await embeddings.embed(run({ model: "text-embedding-3-small" }))).toMatchObject({
+      type: "refused",
+    });
     expect(
       await embeddings.embed(
         run({ model: "mistral/mistral-embed", inputs: new Array(97).fill("x") }),
       ),
     ).toMatchObject({ type: "refused" });
+    expect(
+      await createOpenAiEmbeddings().embed(
+        run({ endpoint: { baseUrls: {}, credential: { type: "none" } } }),
+      ),
+    ).toEqual({ type: "refused", error: "openai is not reached by OpenAI embeddings here" });
     expect(server.seen).toHaveLength(0);
+  });
+
+  it("sends no authorization under a gateway that holds the key", async () => {
+    const server = await provider((response) =>
+      json(response, 200, {
+        data: [
+          { index: 0, embedding: [1] },
+          { index: 1, embedding: [0] },
+        ],
+      }),
+    );
+    const keyless = run({
+      endpoint: { baseUrls: { "openai-embeddings": server.baseUrl }, credential: { type: "none" } },
+    });
+    expect(await createOpenAiEmbeddings().embed(keyless)).toMatchObject({ type: "embedded" });
+    expect(server.seen[0]?.authorization).toBeUndefined();
   });
 });

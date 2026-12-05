@@ -27,7 +27,8 @@ export class ModelKeys {
 
   /**
    * Stores or replaces a provider's key: `PUT /v1/model-keys/:provider`. Needs the `admin` scope.
-   * Errors: 400 `unknown_provider`; 409 `model_key_limit`.
+   * Errors: 400 `unknown_provider`; 409 `model_key_limit`, or `provided_by_install` for a provider the install reaches
+   * through a gateway that holds the key (no key is needed).
    */
   put(
     provider: string,

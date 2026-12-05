@@ -3,7 +3,7 @@
 // replayed: a replay must never repeat a side effect, and a write tool called during the replay itself answers an error
 // instead of running. A probe stores what it found as a `contrast` evidence row; an ablation aggregates a sample.
 import type { AgentMessage, AgentRun, ToolResult } from "@kerby/agent";
-import { DEFAULT_JUDGMENT_MODEL, parseModelId } from "@kerby/contracts";
+import { DEFAULT_JUDGMENT_MODEL } from "@kerby/contracts";
 import { recordUsage } from "@kerby/control-plane";
 import { findConversation, latestUserSeq, readHistory } from "@kerby/conversations";
 import type { TenantContext } from "@kerby/db";
@@ -112,25 +112,13 @@ async function replay(
   usagePrefix: string,
 ): Promise<Replay> {
   const { conversation, tools, history } = eligible;
-  let apiKey: string | undefined;
-  if (deps.modelKeys) {
-    const provider = parseModelId(conversation.model)?.provider;
-    if (!provider) {
-      throw new Error(`model "${conversation.model}" must look like <provider>/<modelId>`);
-    }
-    apiKey = await deps.modelKeys(ctx.tenantId, provider);
-    if (!apiKey) {
-      throw new Error(
-        `no model key for provider "${provider}": PUT /v1/model-keys/${provider} before probing`,
-      );
-    }
-  }
-  const scrub = (text: string): string =>
-    apiKey === undefined ? text : text.replaceAll(apiKey, "[redacted]");
+  const grant = await deps.models.open(ctx.tenantId, conversation.model, "chat");
+  if (!grant.ok) throw new Error(`${grant.message}, before probing`);
+  const { scrub } = grant;
   const agentRun: AgentRun = {
     system,
     model: conversation.model,
-    ...(apiKey === undefined ? {} : { apiKey }),
+    endpoint: grant.endpoint,
     history,
     tools: tools.specs,
     executeTool: async (call, signal): Promise<ToolResult> => {

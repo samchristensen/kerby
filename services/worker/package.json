@@ -25,6 +25,7 @@
     "@kerby/mcp": "workspace:*",
     "@kerby/observability": "workspace:*",
     "@kerby/prompts": "workspace:*",
+    "@kerby/providers": "workspace:*",
     "@kerby/runtime-pi-durable": "workspace:*",
     "@kerby/search": "workspace:*",
     "@kerby/secrets": "workspace:*",

@@ -2,11 +2,11 @@
 // config, builds the real adapters natively (Next.js never bundles them) and installs the service the pages call.
 import { join } from "node:path";
 import { kerbyOAuthClient } from "@kerby/contracts";
-import { PASSWORD_COST } from "@kerby/control-plane";
+import { hasModelKey, PASSWORD_COST } from "@kerby/control-plane";
 import { createControlDb, postgresUrl } from "@kerby/db";
-import { JUDGMENT_PROVIDERS } from "@kerby/judgment-systemone/providers";
 import { log } from "@kerby/observability";
-import { SUPPORTED_PROVIDERS } from "@kerby/runtime-pi-durable/providers";
+import { catalogInForce, createModelAccess } from "@kerby/providers";
+import { chatProtocolOf } from "@kerby/runtime-pi-durable/providers";
 import { createSealer, deriveInstanceKeys } from "@kerby/secrets";
 import { installConsole } from "./app/_lib/console.ts";
 import { type ConsoleConfig, loadConsoleConfig } from "./config/index.ts";
@@ -30,10 +30,13 @@ async function startConsole(config: ConsoleConfig) {
       control,
       sealer: createSealer(keys.secrets.publicKey),
       api: createApiClient(config.apiUrl),
+      // The catalog the install runs with (ADR 0029); `PROVIDERS` is the api's and worker's value.
+      models: createModelAccess({
+        catalog: catalogInForce({ overrides: config.providers }),
+        hasKey: (tenantId, provider) => hasModelKey(control, tenantId, provider),
+        chatProtocol: chatProtocolOf,
+      }),
       settings: {
-        // The adapters own the provider lists (ADR 0008, 0015); their `providers` subpaths load no adapter code.
-        modelProviders: SUPPORTED_PROVIDERS,
-        judgmentProviders: JUDGMENT_PROVIDERS,
         apiPublicUrl: config.apiPublicUrl,
         sessionTtlMs: SESSION_TTL_MS,
         passwordCost: PASSWORD_COST,

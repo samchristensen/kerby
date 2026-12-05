@@ -1,7 +1,6 @@
 import type { ReactNode } from "react";
 import { NavLink } from "../../_components/client.tsx";
 import { consoleService } from "../../_lib/console.ts";
-import { providerName } from "../../_lib/providers.ts";
 import { requireSession } from "../../_lib/session.ts";
 import {
   ListPane,
@@ -24,17 +23,15 @@ export default async function ProvidersLayout({ children }: { children: ReactNod
               activeClassName={listItemActiveClass}
             >
               <span className="flex items-center justify-between gap-2">
-                <span className="truncate text-sm font-medium text-fg">
-                  {providerName(provider.id)}
-                </span>
+                <span className="truncate text-sm font-medium text-fg">{provider.name}</span>
                 <span
-                  className={`flex shrink-0 items-center gap-1.5 text-xs ${provider.configured ? "text-live-text" : "text-muted"}`}
+                  className={`flex shrink-0 items-center gap-1.5 text-xs ${provider.configured || provider.provided ? "text-live-text" : "text-muted"}`}
                 >
                   <span
                     aria-hidden="true"
-                    className={`size-2 rounded-full ${provider.configured ? "bg-live" : "bg-muted/50"}`}
+                    className={`size-2 rounded-full ${provider.configured || provider.provided ? "bg-live" : "bg-muted/50"}`}
                   />
-                  {provider.configured ? "Key set" : "No key"}
+                  {provider.provided ? "Provided" : provider.configured ? "Key set" : "No key"}
                 </span>
               </span>
               <code className="mt-0.5 block font-mono text-xs text-muted">

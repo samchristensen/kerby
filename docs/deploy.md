@@ -30,7 +30,7 @@ An agent should settle three things with you, then follow the sections below in 
 1. **Where it runs**: Compose beside your project, or a Railway project.
 2. **A model provider.** Kerby holds no model key. `DEFAULT_MODEL` is `<provider>/<model>`; the provider's key goes in with
    `PUT /v1/model-keys/<provider>` or in the console. Until it does, creating a conversation fails with
-   `no model key for provider "<provider>"`.
+   `no model key for provider "<provider>"`. Behind a gateway that holds the key, set [`PROVIDERS`](#providers) instead.
 3. **The console**: optional; it needs an admin email and password.
 
 It is done when `GET /healthz` on the api answers `{"ok":true}`, `GET /v1/conversations` with the API key answers 200 (a
@@ -65,6 +65,7 @@ What they are:
 | `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION` | kerby          | the bucket; control creates it if missing                                                                                            |
 | `DEFAULT_MODEL`                                                                     | kerby          | `<provider>/<model>` for a conversation that names none; add the provider's key in the console or `PUT /v1/model-keys/<provider>`    |
 | `EGRESS_ALLOWED_HOSTS`, `ALLOW_LOCAL_DESTINATIONS`                                  | kerby          | your own private services, below                                                                                                     |
+| `PROVIDERS`                                                                         | kerby, console | [Providers](#providers): base URLs moved to a stand-in or gateway, and `auth: "none"` for one that holds the key                     |
 | `EXPERIENCE_APPROVAL`                                                               | kerby          | `human` (default) or `auto`: whether a person accepts each lesson the curator records, for the tenant control makes (ADR 0028)       |
 | `HOST`, `PORT`                                                                      | kerby          | where the api listens (8080); `::` on Railway, whose private network is IPv6                                                         |
 | `TRUST_PROXY`                                                                       | kerby, console | `true` behind Railway's edge, so the failed sign-in and request limits count the client's address                                    |
@@ -245,6 +246,42 @@ Add to the application's project (the dashboard, or `railway add`):
 More workers, or any role alone: another service from the same image with `KERBY_ROLES=worker` (or `api`, `dispatcher`)
 and the same variables; see [Running the roles separately](#running-the-roles-separately). Only the api has a port, so give
 only it a healthcheck path.
+
+## Providers
+
+Kerby knows its model providers from a built-in catalog ([ADR 0029](adr/0029-provider-catalog.md)): each one's base URL
+per wire protocol (`openai-chat`, `anthropic`, `google`, `mistral`, `openai-embeddings`, `systemone`), and whether a run
+uses the tenant's own key. `PROVIDERS`, JSON, changes built-in providers; give `kerby` and `console` the same value.
+Startup fails on an unknown provider or protocol, or a URL that is not http(s).
+
+- Move a provider, keeping the tenant's key (a stand-in, a proxy): base URLs replace the ones they name.
+
+  ```json
+  { "typesafe": { "baseUrls": { "systemone": "http://typesafe-stand-in:9000" } } }
+  ```
+
+- A gateway that holds the key (exe.dev's LLM integration, a corporate proxy): `"auth": "none"`. No key is stored or
+  sent, `PUT /v1/model-keys/<provider>` answers 409 `provided_by_install`, and only the protocols named are offered: a
+  model on another one (OpenCode's Claude models speak `anthropic`) is refused with that reason when a conversation is
+  made.
+
+  ```json
+  {
+    "opencode": {
+      "auth": "none",
+      "baseUrls": {
+        "openai-chat": "https://llm.int.exe.xyz/opencode/v1",
+        "openai-embeddings": "https://llm.int.exe.xyz/opencode/v1"
+      }
+    }
+  }
+  ```
+
+  Whoever runs the install pays for every call such a gateway lets through, and anything on the install's network can
+  reach it.
+
+`TYPESAFE_BASE_URL`, `OPENCODE_SYSTEMONE_BASE_URL` and `KEYLESS_PROVIDERS` were removed in its favour; set, they fail
+startup naming the replacement.
 
 ## Your own private services
 

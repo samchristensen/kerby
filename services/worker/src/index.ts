@@ -3,6 +3,7 @@
 import type { AgentRuntime } from "@kerby/agent";
 import { createBlobs } from "@kerby/blobs";
 import {
+  hasModelKey,
   readModelKey,
   readToolCredential,
   resolveTenantDbUrl,
@@ -12,14 +13,15 @@ import { createControlDb, TenantPools } from "@kerby/db";
 import { type BlockedRange, createEgressFetch } from "@kerby/egress";
 import { createFakeEmbeddings } from "@kerby/embeddings/fake";
 import { createOpenAiEmbeddings } from "@kerby/embeddings-openai";
-import { EMBEDDING_PROVIDERS } from "@kerby/embeddings-openai/providers";
 import { createSystemOneJudgments } from "@kerby/judgment-systemone";
 import { configureAlerts, flushAlerts, log } from "@kerby/observability";
+import { catalogInForce, createModelAccess } from "@kerby/providers";
 import {
   createFakeModels,
   createPiDurableRuntime,
   createTenantModels,
 } from "@kerby/runtime-pi-durable";
+import { chatProtocolOf } from "@kerby/runtime-pi-durable/providers";
 import {
   createOpener,
   createSealer,
@@ -94,15 +96,25 @@ async function startWorker(config: WorkerConfig): Promise<{
     opener && privateKeys[0] !== undefined
       ? { opener, sealer: createSealer(publicKeyOf(privateKeys[0])) }
       : undefined;
-  // Real runs use the tenant's own key for the model's provider; only the development fake model needs none.
+  // Model keys open only here (ADR 0008), and only for real runs: the development fake model's worker opens none, so it
+  // runs the fake provider alone.
   const modelOpener = config.kerbyFakeModel ? undefined : opener;
   const deps: WorkerDeps = {
     control,
     pools,
     blobs,
-    modelKeys: modelOpener
-      ? (tenantId, provider) => readModelKey(control, modelOpener, tenantId, provider)
-      : undefined,
+    models: createModelAccess({
+      catalog: catalogInForce({ overrides: config.providers, fake: config.kerbyFakeModel }),
+      chatProtocol: chatProtocolOf,
+      hasKey: async (tenantId, provider) =>
+        modelOpener !== undefined && (await hasModelKey(control, tenantId, provider)),
+      ...(modelOpener
+        ? {
+            openKey: (tenantId: string, provider: string) =>
+              readModelKey(control, modelOpener, tenantId, provider),
+          }
+        : {}),
+    }),
     toolCredentials: keys
       ? {
           read: (tenantId, serverId) =>
@@ -120,22 +132,10 @@ async function startWorker(config: WorkerConfig): Promise<{
       models: config.kerbyFakeModel ? createFakeModels() : createTenantModels,
       onReport: (type) => log("debug", "harness report", { type }),
     }),
-    judgments: [
-      createSystemOneJudgments(
-        "typesafe",
-        config.typesafeBaseUrl === undefined ? {} : { baseUrl: config.typesafeBaseUrl },
-      ),
-      createSystemOneJudgments(
-        "opencode",
-        config.opencodeSystemoneBaseUrl === undefined
-          ? {}
-          : { baseUrl: config.opencodeSystemoneBaseUrl },
-      ),
-    ],
-    // The development fake model's stack embeds with the fake too, keyless like it; real runs use the tenant's key.
-    embeddings: config.kerbyFakeModel
-      ? [createFakeEmbeddings()]
-      : EMBEDDING_PROVIDERS.map((id) => createOpenAiEmbeddings(id)),
+    // One adapter per protocol; the catalog says where each run goes (ADR 0029). The development fake model's stack
+    // embeds with the fake too, keyless like it.
+    judgments: createSystemOneJudgments(),
+    embeddings: config.kerbyFakeModel ? createFakeEmbeddings() : createOpenAiEmbeddings(),
     settings: {
       workerId: config.workerId,
       claimTimeoutSeconds: config.claimTimeoutSeconds,
