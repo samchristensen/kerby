@@ -77,3 +77,8 @@ None: the owner accepted ADR 0029 (2026-12-05).
   `provided_by_install`; `opencode/claude-sonnet-5` and `opencode/jev-1.14` refused 400 naming the missing protocol; chat
   search embedded 3 of 3 passages and a meaning search matched; the console shows OpenCode as provided, chat only, no key
   form. The main stack's placeholder key and `.env` go when it moves to this branch.
+- 2026-12-05 OpenCode's decision models through a second gateway: exe.dev's LLM integration has no System One, so an
+  exe.dev HTTP proxy integration (target `https://opencode.ai`, bearer injected) serves it, and `PROVIDERS` gives
+  OpenCode's `systemone` base `https://opencode-decisions.int.exe.xyz/inference/systemone` beside the LLM gateway's chat
+  and embeddings (still `auth: none`). Observed on the live stack: `opencode/jev-1.14` answered noul, choice and score
+  questions, and a guardrail on it blocked a medical question and let another through.
