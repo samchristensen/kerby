@@ -46,6 +46,7 @@ import type {
   UpdateToolRequest,
 } from "@kerby/contracts";
 import type { ControlDb } from "@kerby/db";
+import type { ModelAccess } from "@kerby/providers";
 import type { Sealer } from "@kerby/secrets";
 
 /**
@@ -71,11 +72,9 @@ export type ConsoleDeps = {
   /** Seals model keys to the platform public key; it cannot open them (ADR 0008). */
   sealer: Sealer;
   api: ApiClient;
+  /** Model access (ADR 0029): the provider catalog the install runs with, and whether a tenant may use a model. */
+  models: ModelAccess;
   settings: {
-    /** Providers whose models run chats: the harness adapter's list, injected by the composition root. */
-    modelProviders: readonly string[];
-    /** Providers that run judgments (ADR 0015): a tenant stores a key for these too, but cannot chat with them. */
-    judgmentProviders: readonly string[];
     /** The tenant API's public address, shown in the quickstart. */
     apiPublicUrl: string;
     sessionTtlMs: number;
@@ -152,7 +151,12 @@ export type EventTypeOptions = {
 export type ProviderView = {
   /** As a model id spells it: `anthropic` in `anthropic/<model>`. */
   id: string;
+  /** Its display name, from the provider catalog. */
+  name: string;
+  /** The tenant stores a key for it. */
   configured: boolean;
+  /** The install reaches it through a gateway that holds the key (ADR 0029): there is no key to store. */
+  provided: boolean;
   /** Its models run chats (a conversation's model id starts with `<id>/`). */
   chat: boolean;
   /** Its models run judgments and guardrails (`POST /v1/judgments`). A provider can be both: one key serves both. */
@@ -233,7 +237,10 @@ export type ChatSearchView = Pick<SearchResponse, "mode" | "notice"> & {
 
 /** The search settings, and a known-good embedding model per provider with whether the tenant holds its key. */
 export type SearchSettingsView = SearchSettings & {
-  suggestions: { provider: string; model: string; configured: boolean }[];
+  /** The display name of the embedding model's provider; null without a model. */
+  embeddingProviderName: string | null;
+  /** `configured`: the tenant holds the key, or the install provides the provider. */
+  suggestions: { provider: string; name: string; model: string; configured: boolean }[];
 };
 
 /** The filters the review inbox sends to `GET /v1/experience/lessons` (Plan 0008 E3). */

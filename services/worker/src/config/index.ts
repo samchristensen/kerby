@@ -1,5 +1,6 @@
 import { hostname } from "node:os";
 import { loadConfig } from "@kerby/config";
+import { ProvidersSettingSchema, removedSetting } from "@kerby/providers";
 import { z } from "zod";
 
 export const workerConfigSchema = z
@@ -60,10 +61,15 @@ export const workerConfigSchema = z
      * to first, older ones after it while a rotation finishes. Not needed with the fake model.
      */
     secretsPrivateKeys: z.string().min(1).optional(),
-    /** TypeSafe's API (judgments, ADR 0015). Unset: https://api.typesafe.ai. Local stacks and tests point it at a stand-in. */
-    typesafeBaseUrl: z.url({ protocol: /^https?$/ }).optional(),
-    /** OpenCode Console's System One gateway (judgments, ADR 0015). Unset: https://opencode.ai/inference/systemone. */
-    opencodeSystemoneBaseUrl: z.url({ protocol: /^https?$/ }).optional(),
+    /**
+     * The install's changes to the built-in providers (ADR 0029), JSON: base URLs by protocol (a stand-in for TypeSafe,
+     * a gateway), and `auth: "none"` for a gateway that holds the key. The api and the console get the same value.
+     */
+    providers: ProvidersSettingSchema,
+    typesafeBaseUrl: removedSetting('PROVIDERS={"typesafe": {"baseUrls": {"systemone": "<url>"}}}'),
+    opencodeSystemoneBaseUrl: removedSetting(
+      'PROVIDERS={"opencode": {"baseUrls": {"systemone": "<url>"}}}',
+    ),
     /** Port of the liveness endpoint (`GET /healthz`) for the container health check. */
     healthPort: z.coerce.number().int().min(0).default(8082),
     /** How often to look at the tenants whose work is due (hinted by the api, or a retry's or lease's time come). */

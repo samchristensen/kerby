@@ -1,7 +1,8 @@
 // The System One wire format (https://docs.typesafe.ai/api/system-one) behind the JudgmentProvider port (ADR 0015): the
 // only place that knows it. System One models (Jev first) answer every question with typed probabilities in about 100 ms.
 // Two providers speak it: TypeSafe itself, and OpenCode Console's gateway (https://opencode.ai/docs/console/models/), which
-// serves Jev and its own decision models at the same path with the tenant's OpenCode key. One adapter, one provider id each.
+// serves Jev and its own decision models at the same path with the tenant's OpenCode key. One adapter for the protocol:
+// where it is reached comes with each run, from the provider catalog (ADR 0029).
 import type {
   Answer,
   JudgmentOutcome,
@@ -10,19 +11,10 @@ import type {
   Question,
 } from "@kerby/judgment";
 import { z } from "zod";
-import type { JudgmentProviderId } from "./provider-ids.ts";
 
 export type SystemOneOptions = {
-  /** Where the API lives, without `/v1/systemone`. Defaults to the provider's own; tests point it at a local server. */
-  baseUrl?: string;
   /** Longest a request may take, in milliseconds. A timeout throws, so the task retries. Default 30 000. */
   timeoutMs?: number;
-};
-
-/** `label` names the provider in messages; `baseUrl` is where `/v1/systemone` lives. */
-const PROVIDERS: Record<JudgmentProviderId, { label: string; baseUrl: string }> = {
-  typesafe: { label: "TypeSafe", baseUrl: "https://api.typesafe.ai" },
-  opencode: { label: "OpenCode", baseUrl: "https://opencode.ai/inference/systemone" },
 };
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -105,33 +97,36 @@ function describe(body: unknown): string {
   return text.length > MAX_ERROR_CHARS ? `${text.slice(0, MAX_ERROR_CHARS)}…` : text;
 }
 
-export function createSystemOneJudgments(
-  id: JudgmentProviderId,
-  options: SystemOneOptions = {},
-): JudgmentProvider {
-  const { label, baseUrl } = PROVIDERS[id];
-  const endpoint = `${(options.baseUrl ?? baseUrl).replace(/\/+$/, "")}/v1/systemone`;
+export function createSystemOneJudgments(options: SystemOneOptions = {}): JudgmentProvider {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const modelPrefix = `${id}/`;
 
   return {
-    id,
     async judge(run: JudgmentRun): Promise<JudgmentOutcome> {
-      const { apiKey } = run;
-      if (!run.model.startsWith(modelPrefix) || run.model.length === modelPrefix.length)
-        return { type: "refused", error: `model "${run.model}" must look like ${id}/<model>` };
-      if (!apiKey) return { type: "refused", error: `no ${label} API key` };
+      const slash = run.model.indexOf("/");
+      if (slash <= 0 || slash === run.model.length - 1)
+        return { type: "refused", error: `model "${run.model}" must look like <provider>/<model>` };
+      /** The provider, as messages name it. */
+      const label = run.model.slice(0, slash);
+      const baseUrl = run.endpoint.baseUrls.systemone;
+      if (baseUrl === undefined)
+        return { type: "refused", error: `${label} is not reached by System One here` };
+      const endpoint = `${baseUrl.replace(/\/+$/, "")}/v1/systemone`;
+      const { credential } = run.endpoint;
       /** The provider's own words can quote the key it rejected; nothing that leaves here may. */
-      const scrub = (text: string): string => text.replaceAll(apiKey, "[redacted]");
+      const scrub = (text: string): string =>
+        credential.type === "api_key" ? text.replaceAll(credential.key, "[redacted]") : text;
 
       const response = await fetch(endpoint, {
         method: "POST",
-        headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+        headers: {
+          ...(credential.type === "api_key" ? { authorization: `Bearer ${credential.key}` } : {}),
+          "content-type": "application/json",
+        },
         // Never follow a redirect: the key rides in a header the next host would receive.
         redirect: "error",
         signal: AbortSignal.any([run.signal, AbortSignal.timeout(timeoutMs)]),
         body: JSON.stringify({
-          model: run.model.slice(modelPrefix.length),
+          model: run.model.slice(slash + 1),
           state: run.state,
           questions: run.questions,
         }),

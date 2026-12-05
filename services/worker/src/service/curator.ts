@@ -4,7 +4,6 @@
 // of it. An accept writes the lesson, its evidence and events, the round and the reflection's record in one transaction.
 // The reflector sees the question, `recorded`, or `not recorded: <reason>`; the rationale is for a person.
 import type { AgentRun } from "@kerby/agent";
-import { parseModelId } from "@kerby/contracts";
 import { recordUsage } from "@kerby/control-plane";
 import {
   type ConversationRecord,
@@ -272,21 +271,14 @@ async function askCurator(
     usageKey: string;
   },
 ): Promise<string> {
-  let apiKey: string | undefined;
-  if (deps.modelKeys) {
-    const provider = parseModelId(input.model)?.provider;
-    if (!provider)
-      throw new Error(`curator model "${input.model}" must look like <provider>/<modelId>`);
-    apiKey = await deps.modelKeys(ctx.tenantId, provider);
-    if (!apiKey) throw new Error(`no model key for provider "${provider}"`);
-  }
-  const scrub = (text: string): string =>
-    apiKey === undefined ? text : text.replaceAll(apiKey, "[redacted]");
+  const grant = await deps.models.open(ctx.tenantId, input.model, "chat");
+  if (!grant.ok) throw new Error(`the curator's model: ${grant.message}`);
+  const { scrub } = grant;
   const agentRun: AgentRun = {
     system: CURATOR_PROMPT,
     model: input.model,
     ...(input.reasoning ? { reasoning: input.reasoning } : {}),
-    ...(apiKey === undefined ? {} : { apiKey }),
+    endpoint: grant.endpoint,
     history: [{ role: "user", content: [{ type: "text", text: input.facts }] }],
     tools: [],
     executeTool: async (call) => {

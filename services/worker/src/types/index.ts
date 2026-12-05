@@ -4,6 +4,7 @@ import type { ControlDb, TenantPools } from "@kerby/db";
 import type { EgressFetch } from "@kerby/egress";
 import type { EmbeddingProvider } from "@kerby/embeddings";
 import type { JudgmentProvider } from "@kerby/judgment";
+import type { ModelAccess } from "@kerby/providers";
 
 /** Tool servers' sealed credentials (ADR 0022), opened inside the step that uses them. */
 export type ToolCredentials = {
@@ -26,15 +27,15 @@ export type WorkerDeps = {
   blobs: Blobs;
   /** The agent harness behind the port: only `src/index.ts` knows which one. */
   runtime: AgentRuntime;
-  /** The judgment providers behind the port (ADR 0015), by the provider id in a model id: only `src/index.ts` knows which. */
-  judgments: readonly JudgmentProvider[];
-  /** The embedding providers behind the port (ADR 0021), by the provider id in a model id: only `src/index.ts` knows which. */
-  embeddings: readonly EmbeddingProvider[];
+  /** The judgment protocol's adapter behind the port (ADR 0015); each run brings its endpoint. Only `src/index.ts` knows which. */
+  judgments: JudgmentProvider;
+  /** The embeddings protocol's adapter behind the port (ADR 0021); each run brings its endpoint. Only `src/index.ts` knows which. */
+  embeddings: EmbeddingProvider;
   /**
-   * A tenant's own model key for a provider, opened (bring your own key). Undefined only for the development fake
-   * model, which needs no key; every real run requires one.
+   * Model access (ADR 0029): whether a tenant may use a model, and the endpoint and credential a call needs. The only
+   * place the worker learns about providers and keys.
    */
-  modelKeys: ((tenantId: string, provider: string) => Promise<string | undefined>) | undefined;
+  models: ModelAccess;
   /** Tool servers' credentials; undefined without the secrets private key. */
   toolCredentials: ToolCredentials | undefined;
   /** The only `fetch` that reaches a tenant's MCP server to call its tools: the egress guard's. */

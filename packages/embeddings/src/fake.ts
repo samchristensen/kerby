@@ -36,7 +36,6 @@ export function createFakeEmbeddings(options: { dimensions?: number } = {}): Emb
       `fake embeddings need a positive whole number of dimensions, not ${dimensions}`,
     );
   return {
-    id: "fake",
     async embed(run: EmbeddingRun): Promise<EmbeddingOutcome> {
       if (!run.model.startsWith("fake/") || run.model.length === "fake/".length)
         return { type: "refused", error: `model "${run.model}" must look like fake/<model>` };

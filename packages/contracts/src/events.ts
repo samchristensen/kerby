@@ -17,11 +17,13 @@ const EventTypeSchema = z.enum(EVENT_TYPES);
 export type EventType = z.infer<typeof EventTypeSchema>;
 
 /**
- * Why a turn produced no answer. `no_model_key`, `guardrail_unavailable` and `too_many_tools` (the conversation's tools
- * past the per-turn cap, ADR 0022) repeat until the tenant fixes them.
+ * Why a turn produced no answer. `no_model_key`, `model_unavailable` (its provider is unknown, does not run chats, or
+ * is not offered for this model by the install, ADR 0029), `guardrail_unavailable` and `too_many_tools` (the
+ * conversation's tools past the per-turn cap, ADR 0022) repeat until the tenant or the install fixes them.
  */
 export const TURN_FAILURE_REASONS = [
   "no_model_key",
+  "model_unavailable",
   "guardrail_unavailable",
   "too_many_tools",
   "refused",

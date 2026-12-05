@@ -14,12 +14,11 @@ import {
   type EvalSuite,
   type EvalSuiteWithCases,
   type EvalTarget,
-  parseModelId,
   type StartEvalRunRequest,
   type UpdateEvalCaseRequest,
   type UpdateEvalSettingsRequest,
 } from "@kerby/contracts";
-import { audit, hasModelKey, hintTenantWork } from "@kerby/control-plane";
+import { audit, hintTenantWork } from "@kerby/control-plane";
 import type { TenantContext } from "@kerby/db";
 import { spawnInTx } from "@kerby/durable";
 import {
@@ -46,7 +45,7 @@ import {
 import { errorFields, log } from "@kerby/observability";
 import { getPrompt, getPromptVersion, PromptKindError, PromptNotFoundError } from "@kerby/prompts";
 import type { ApiDeps, Principal } from "../types/index.ts";
-import { assertJudgmentModel, InvalidModelError } from "./models.ts";
+import { assertModel, InvalidModelError } from "./models.ts";
 
 const quotaOf = (deps: ApiDeps, principal: Principal) => ({
   storageBytes: principal.limits.storageBytes ?? deps.settings.defaultStorageBytes,
@@ -210,25 +209,6 @@ async function resolveTarget(
   return { target: { name: prompt, version: version.version }, body: asChat(version.body) };
 }
 
-/** The chat model a run's cases use must run conversations and have a key, or every case would fail the same way. */
-async function assertChatModel(deps: ApiDeps, tenantId: string, model: string): Promise<void> {
-  const parsed = parseModelId(model);
-  if (!parsed) throw new InvalidModelError(`model "${model}" must look like <provider>/<modelId>`);
-  // As `createConversation` decides: a provider that only runs judgments answers no chat.
-  if (
-    deps.settings.judgmentProviders.includes(parsed.provider) &&
-    !deps.settings.modelProviders.includes(parsed.provider)
-  )
-    throw new InvalidModelError(`"${parsed.provider}" runs judgments, not conversations`);
-  if (
-    !deps.settings.keylessProviders.includes(parsed.provider) &&
-    !(await hasModelKey(deps.control, tenantId, parsed.provider))
-  )
-    throw new InvalidModelError(
-      `no model key for provider "${parsed.provider}": PUT /v1/model-keys/${parsed.provider} first`,
-    );
-}
-
 /**
  * `POST /v1/evals/suites/:id/runs`: resolve the target, check the models it needs (the chat model, and the grader of
  * each semantic check) have keys, and start the run: 202 `{ id }`. A refusal here is a 400 for the whole run, not an
@@ -249,7 +229,8 @@ export async function startEvalRun(
     throw new InvalidModelError(
       "the prompt names no model and the deployment has no default: give the prompt one",
     );
-  await assertChatModel(deps, principal.tenantId, model);
+  // The chat model the cases use must be usable, or every case would fail the same way.
+  await assertModel(deps, principal.tenantId, model, "chat");
   const settings = await readEvalSettings(ctx.db, DEFAULT_JUDGMENT_MODEL);
   const graders = new Set(
     suite.cases.flatMap((evalCase) =>
@@ -258,7 +239,7 @@ export async function startEvalRun(
       ),
     ),
   );
-  for (const grader of graders) await assertJudgmentModel(deps, principal.tenantId, grader);
+  for (const grader of graders) await assertModel(deps, principal.tenantId, grader, "judgments");
   const run = await ctx.db.transaction(async (tx) => {
     const made = await insertRunInTx(tx, {
       suiteId,
@@ -306,7 +287,7 @@ export async function putEvalSettings(
   ctx: TenantContext,
   request: UpdateEvalSettingsRequest,
 ): Promise<EvalSettings> {
-  await assertJudgmentModel(deps, principal.tenantId, request.graderModel);
+  await assertModel(deps, principal.tenantId, request.graderModel, "judgments");
   const settings = await updateEvalSettings(ctx.db, request, DEFAULT_JUDGMENT_MODEL);
   await audited(deps, principal, "eval.settings.put", { graderModel: request.graderModel });
   return settings;

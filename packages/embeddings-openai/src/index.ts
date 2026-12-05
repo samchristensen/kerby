@@ -1,27 +1,14 @@
 // The OpenAI embeddings wire format (https://platform.openai.com/docs/api-reference/embeddings) behind the
 // EmbeddingProvider port (ADR 0021): the only place that knows it. Several providers serve it at `<base>/embeddings`
-// with their chat key; `provider-ids.ts` lists them and where each was confirmed. One adapter, one provider id each.
+// with their chat key; the provider catalog (`@kerby/providers`, ADR 0029) says which, and where each run goes.
 import type { EmbeddingOutcome, EmbeddingProvider, EmbeddingRun } from "@kerby/embeddings";
 import { z } from "zod";
-import type { EmbeddingProviderId } from "./provider-ids.ts";
 
 export type OpenAiEmbeddingsOptions = {
-  /** Where `/embeddings` lives. Defaults to the provider's own; tests point it at a local server. */
-  baseUrl?: string;
   /** Defaults to the global `fetch`. */
   fetch?: typeof fetch;
   /** Longest a request may take, in milliseconds. A timeout throws, so the task retries. Default 30 000. */
   timeoutMs?: number;
-};
-
-/** `label` names the provider in messages; `baseUrl` is where `/embeddings` lives. */
-const PROVIDERS: Record<EmbeddingProviderId, { label: string; baseUrl: string }> = {
-  openai: { label: "OpenAI", baseUrl: "https://api.openai.com/v1" },
-  google: { label: "Google", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai" },
-  mistral: { label: "Mistral", baseUrl: "https://api.mistral.ai/v1" },
-  fireworks: { label: "Fireworks", baseUrl: "https://api.fireworks.ai/inference/v1" },
-  openrouter: { label: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1" },
-  opencode: { label: "OpenCode", baseUrl: "https://opencode.ai/inference/openai/v1" },
 };
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -55,40 +42,43 @@ function describe(body: unknown): string {
   return text.length > MAX_ERROR_CHARS ? `${text.slice(0, MAX_ERROR_CHARS)}…` : text;
 }
 
-export function createOpenAiEmbeddings(
-  id: EmbeddingProviderId,
-  options: OpenAiEmbeddingsOptions = {},
-): EmbeddingProvider {
-  const { label, baseUrl } = PROVIDERS[id];
-  const endpoint = `${(options.baseUrl ?? baseUrl).replace(/\/+$/, "")}/embeddings`;
+export function createOpenAiEmbeddings(options: OpenAiEmbeddingsOptions = {}): EmbeddingProvider {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const doFetch = options.fetch ?? fetch;
-  const modelPrefix = `${id}/`;
 
   return {
-    id,
     async embed(run: EmbeddingRun): Promise<EmbeddingOutcome> {
-      const { apiKey } = run;
-      if (!run.model.startsWith(modelPrefix) || run.model.length === modelPrefix.length)
-        return { type: "refused", error: `model "${run.model}" must look like ${id}/<model>` };
+      const slash = run.model.indexOf("/");
+      if (slash <= 0 || slash === run.model.length - 1)
+        return { type: "refused", error: `model "${run.model}" must look like <provider>/<model>` };
+      /** The provider, as messages name it. */
+      const label = run.model.slice(0, slash);
+      const baseUrl = run.endpoint.baseUrls["openai-embeddings"];
+      if (baseUrl === undefined)
+        return { type: "refused", error: `${label} is not reached by OpenAI embeddings here` };
+      const endpoint = `${baseUrl.replace(/\/+$/, "")}/embeddings`;
+      const { credential } = run.endpoint;
       if (run.inputs.length === 0) return { type: "refused", error: "no inputs to embed" };
       if (run.inputs.length > MAX_EMBEDDING_INPUTS)
         return {
           type: "refused",
           error: `${run.inputs.length} inputs in one request; send at most ${MAX_EMBEDDING_INPUTS}`,
         };
-      if (!apiKey) return { type: "refused", error: `no ${label} API key` };
       /** The provider's own words can quote the key it rejected; nothing that leaves here may. */
-      const scrub = (text: string): string => text.replaceAll(apiKey, "[redacted]");
+      const scrub = (text: string): string =>
+        credential.type === "api_key" ? text.replaceAll(credential.key, "[redacted]") : text;
 
       const response = await doFetch(endpoint, {
         method: "POST",
-        headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+        headers: {
+          ...(credential.type === "api_key" ? { authorization: `Bearer ${credential.key}` } : {}),
+          "content-type": "application/json",
+        },
         // Never follow a redirect: the key rides in a header the next host would receive.
         redirect: "error",
         signal: AbortSignal.any([run.signal, AbortSignal.timeout(timeoutMs)]),
         body: JSON.stringify({
-          model: run.model.slice(modelPrefix.length),
+          model: run.model.slice(slash + 1),
           input: run.inputs,
           encoding_format: "float",
         }),

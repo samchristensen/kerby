@@ -5,6 +5,7 @@ import type { EmbeddingRun } from "./index.ts";
 const run = (inputs: string[], model = "fake/words"): EmbeddingRun => ({
   model,
   inputs,
+  endpoint: { baseUrls: {}, credential: { type: "none" } },
   signal: new AbortController().signal,
 });
 

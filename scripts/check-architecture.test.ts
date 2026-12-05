@@ -241,6 +241,27 @@ describe("checkArchitecture", () => {
       expect(rules(root)).toEqual(["providers:packages/contracts/src/index.ts"]);
     });
 
+    it("lets only a service's index.ts read model keys, to wire model access", () => {
+      const keys = 'import { hasModelKey } from "@kerby/control-plane";\n';
+      const manifest = {
+        "packages/control-plane/package.json": pkg("@kerby/control-plane"),
+        "packages/control-plane/src/index.ts": "export const hasModelKey = 1;\n",
+        "services/api/package.json": api({ "@kerby/control-plane": "workspace:*" }),
+      };
+      expect(
+        checkArchitecture(
+          tree({ ...manifest, "services/api/src/index.ts": imp("./runtime/http.ts") + keys }),
+        ),
+      ).toEqual([]);
+      const buried = checkArchitecture(
+        tree({ ...manifest, "services/api/src/service/chats.ts": imp("../repo/chats.ts") + keys }),
+      );
+      expect(buried.map((v) => `${v.rule}:${v.file}`)).toEqual([
+        "providers:services/api/src/service/chats.ts",
+      ]);
+      expect(buried[0]?.message).toContain("deps.models.check");
+    });
+
     it("lets a service's index.ts wire an adapter and no other file", () => {
       const wired = tree({
         ...adapter,

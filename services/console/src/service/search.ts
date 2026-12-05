@@ -8,7 +8,6 @@ import {
   SearchSettingsSchema,
 } from "@kerby/contracts";
 import { listModelKeys } from "@kerby/control-plane";
-import { SUGGESTED_EMBEDDING_MODELS } from "@kerby/embeddings-openai/providers";
 import { z } from "zod";
 import type {
   ChatAccess,
@@ -90,13 +89,26 @@ export function createSearch(deps: ConsoleDeps) {
       const keys = new Set(
         (await listModelKeys(control, access.session.tenantId)).map((key) => key.provider),
       );
+      const suggestions: SearchSettingsView["suggestions"] = [];
+      for (const entry of deps.models.catalog.values()) {
+        const model = entry.suggestedEmbeddingModel;
+        // Only what this install offers for embeddings (ADR 0029).
+        if (model === undefined || !(await deps.models.supports(model, "embeddings")).ok) continue;
+        suggestions.push({
+          provider: entry.id,
+          name: entry.name,
+          model,
+          configured: entry.auth === "none" || keys.has(entry.id),
+        });
+      }
+      const embeddingProvider = settings.embeddingModel?.split("/")[0];
       return {
         ...settings,
-        suggestions: Object.entries(SUGGESTED_EMBEDDING_MODELS).map(([provider, model]) => ({
-          provider,
-          model,
-          configured: keys.has(provider),
-        })),
+        embeddingProviderName:
+          embeddingProvider === undefined
+            ? null
+            : (deps.models.catalog.get(embeddingProvider)?.name ?? embeddingProvider),
+        suggestions,
       };
     },
 

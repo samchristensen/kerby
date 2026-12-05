@@ -14,8 +14,8 @@ import type {
   StreamInclude,
   Visibility,
 } from "@kerby/contracts";
-import { DEFAULT_JUDGMENT_MODEL, PublicMessageSchema, parseModelId } from "@kerby/contracts";
-import { hasModelKey, hintTenantWork } from "@kerby/control-plane";
+import { DEFAULT_JUDGMENT_MODEL, PublicMessageSchema } from "@kerby/contracts";
+import { hintTenantWork } from "@kerby/control-plane";
 import {
   ConversationNotFoundError,
   conversationChannel,
@@ -34,7 +34,7 @@ import { announceEvents, notifyDispatchers } from "@kerby/events";
 import { errorFields, log } from "@kerby/observability";
 import { listConversationTools, setConversationTools, toolPatterns } from "@kerby/tools";
 import { type ApiDeps, NotAChatError, NotFoundError, type Principal } from "../types/index.ts";
-import { assertJudgmentModel, InvalidModelError } from "./models.ts";
+import { assertModel, InvalidModelError } from "./models.ts";
 import { renderChatPrompt } from "./prompts.ts";
 import { assertHolds, conversationToolRefs, holdsEveryTool } from "./tools.ts";
 
@@ -112,31 +112,11 @@ export async function createConversation(
   const fromPrompt = request.prompt && (await renderChatPrompt(ctx, request.prompt));
   const model = (fromPrompt ? fromPrompt.model : request.model) ?? deps.settings.defaultModel;
   if (!model) throw new InvalidModelError("model is required: <provider>/<modelId>");
-  const parsed = parseModelId(model);
-  if (!parsed) throw new InvalidModelError(`model "${model}" must look like <provider>/<modelId>`);
-  // A provider that only runs judgments holds a key but answers no chat: say so now, not at the first turn. (One that
-  // does both, like OpenCode, is a chat provider too.)
-  if (
-    deps.settings.judgmentProviders.includes(parsed.provider) &&
-    !deps.settings.modelProviders.includes(parsed.provider)
-  )
-    throw new InvalidModelError(
-      `"${parsed.provider}" runs judgments, not conversations: use POST /v1/judgments`,
-    );
-  // Bring your own key: a conversation needs the tenant's key for its provider, so a missing one fails here and
-  // not on the first turn.
-  if (
-    !deps.settings.keylessProviders.includes(parsed.provider) &&
-    !(await hasModelKey(deps.control, ctx.tenantId, parsed.provider))
-  ) {
-    throw new InvalidModelError(
-      `no model key for provider "${parsed.provider}": PUT /v1/model-keys/${parsed.provider} first`,
-    );
-  }
+  await assertModel(deps, ctx.tenantId, model, "chat");
   // Guardrails are judgments: each runs on the tenant's key for its judgment model, and fails closed without it.
   const guardrails = fromPrompt?.guardrails ?? request.guardrails ?? [];
   for (const model of new Set(guardrails.map((g) => g.model ?? DEFAULT_JUDGMENT_MODEL)))
-    await assertJudgmentModel(deps, ctx.tenantId, model);
+    await assertModel(deps, ctx.tenantId, model, "judgments");
   // Tools are named, never implied: resolved to server ids now, checked against the caller's grants, and stored with
   // the conversation in one transaction.
   const patterns = fromPrompt?.tools ?? request.tools ?? [];

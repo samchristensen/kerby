@@ -1,4 +1,5 @@
 import { loadConfig } from "@kerby/config";
+import { ProvidersSettingSchema } from "@kerby/providers";
 import { z } from "zod";
 
 const consoleConfigSchema = z.object({
@@ -28,6 +29,11 @@ const consoleConfigSchema = z.object({
     (value) => (value === "" ? undefined : value),
     z.url({ protocol: /^https?$/ }).optional(),
   ),
+  /**
+   * The install's changes to the built-in providers (ADR 0029), JSON: the `kerby` service's `PROVIDERS` (the same
+   * value), so the console lists what the install offers.
+   */
+  providers: ProvidersSettingSchema,
   /** Mark the session cookie `Secure`. Off only where the console is served over plain HTTP (the local stack). */
   secureCookies: z.stringbool().default(true),
   /**

@@ -114,7 +114,11 @@ importers:
         specifier: 'catalog:'
         version: 2.9.1
 
-  packages/agent: {}
+  packages/agent:
+    dependencies:
+      '@kerby/providers':
+        specifier: workspace:*
+        version: link:../providers
 
   packages/blobs:
     dependencies:
@@ -245,7 +249,11 @@ importers:
 
   packages/egress: {}
 
-  packages/embeddings: {}
+  packages/embeddings:
+    dependencies:
+      '@kerby/providers':
+        specifier: workspace:*
+        version: link:../providers
 
   packages/embeddings-openai:
     dependencies:
@@ -303,7 +311,11 @@ importers:
         specifier: workspace:*
         version: link:../conversations
 
-  packages/judgment: {}
+  packages/judgment:
+    dependencies:
+      '@kerby/providers':
+        specifier: workspace:*
+        version: link:../providers
 
   packages/judgment-systemone:
     dependencies:
@@ -342,6 +354,12 @@ importers:
         specifier: workspace:*
         version: link:../blobs
 
+  packages/providers:
+    dependencies:
+      zod:
+        specifier: 'catalog:'
+        version: 4.6.7
+
   packages/runtime-pi-durable:
     dependencies:
       '@earendil-works/chord':
@@ -356,6 +374,9 @@ importers:
       '@kerby/agent':
         specifier: workspace:*
         version: link:../agent
+      '@kerby/providers':
+        specifier: workspace:*
+        version: link:../providers
 
   packages/sdk:
     dependencies:
@@ -444,9 +465,6 @@ importers:
       '@kerby/egress':
         specifier: workspace:*
         version: link:../../packages/egress
-      '@kerby/embeddings-openai':
-        specifier: workspace:*
-        version: link:../../packages/embeddings-openai
       '@kerby/evals':
         specifier: workspace:*
         version: link:../../packages/evals
@@ -456,9 +474,6 @@ importers:
       '@kerby/experience':
         specifier: workspace:*
         version: link:../../packages/experience
-      '@kerby/judgment-systemone':
-        specifier: workspace:*
-        version: link:../../packages/judgment-systemone
       '@kerby/mcp':
         specifier: workspace:*
         version: link:../../packages/mcp
@@ -468,6 +483,9 @@ importers:
       '@kerby/prompts':
         specifier: workspace:*
         version: link:../../packages/prompts
+      '@kerby/providers':
+        specifier: workspace:*
+        version: link:../../packages/providers
       '@kerby/runtime-pi-durable':
         specifier: workspace:*
         version: link:../../packages/runtime-pi-durable
@@ -501,21 +519,18 @@ importers:
       '@kerby/db':
         specifier: workspace:*
         version: link:../../packages/db
-      '@kerby/embeddings-openai':
-        specifier: workspace:*
-        version: link:../../packages/embeddings-openai
       '@kerby/experience':
         specifier: workspace:*
         version: link:../../packages/experience
-      '@kerby/judgment-systemone':
-        specifier: workspace:*
-        version: link:../../packages/judgment-systemone
       '@kerby/observability':
         specifier: workspace:*
         version: link:../../packages/observability
       '@kerby/prompts':
         specifier: workspace:*
         version: link:../../packages/prompts
+      '@kerby/providers':
+        specifier: workspace:*
+        version: link:../../packages/providers
       '@kerby/runtime-pi-durable':
         specifier: workspace:*
         version: link:../../packages/runtime-pi-durable
@@ -722,6 +737,9 @@ importers:
       '@kerby/prompts':
         specifier: workspace:*
         version: link:../../packages/prompts
+      '@kerby/providers':
+        specifier: workspace:*
+        version: link:../../packages/providers
       '@kerby/runtime-pi-durable':
         specifier: workspace:*
         version: link:../../packages/runtime-pi-durable

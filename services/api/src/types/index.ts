@@ -3,6 +3,7 @@ import type { LessonLintProblem, Limits, Scope, Visibility } from "@kerby/contra
 import type { ControlDb, TenantPools } from "@kerby/db";
 import type { Destinations } from "@kerby/delivery";
 import type { EgressFetch } from "@kerby/egress";
+import type { ModelAccess } from "@kerby/providers";
 import type { Sealer } from "@kerby/secrets";
 
 export type ApiDeps = {
@@ -20,19 +21,16 @@ export type ApiDeps = {
    * the code exchange): the egress guard's.
    */
   toolFetch: EgressFetch;
+  /**
+   * Whether a tenant may use a model for chat, embeddings or judgments (ADR 0029): the only place the api learns about
+   * providers, keys and what the install offers.
+   */
+  models: ModelAccess;
   settings: {
     /** The model a conversation gets when the request names none; without one, a request must name its model. */
     defaultModel: string | undefined;
-    /** Providers whose models run conversations, and so may hold a key: the harness adapter's list, injected by the composition root. */
-    modelProviders: readonly string[];
-    /** Providers that embed text for chat search (ADR 0021), and so may hold a key: the embeddings adapter's list, injected likewise. */
-    embeddingProviders: readonly string[];
     /** How long `POST /v1/search` waits for a worker to embed the query before answering with keyword matches. */
     searchWaitMs: number;
-    /** Providers that run judgments (ADR 0015), and so may hold a key: the judgment adapters' lists, injected likewise. */
-    judgmentProviders: readonly string[];
-    /** Providers whose runs need no tenant key (the development fake model). Empty in production. */
-    keylessProviders: readonly string[];
     defaultSystem: string;
     authCacheMs: number;
     /** Open event streams one tenant may hold on one api process; each leases the tenant's pool. */

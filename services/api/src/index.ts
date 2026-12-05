@@ -1,14 +1,13 @@
 // The tenant-facing API service. This file is the composition root: it builds the real adapters.
 import { createBlobs } from "@kerby/blobs";
-import { resolveTenantDbUrl } from "@kerby/control-plane";
+import { hasModelKey, resolveTenantDbUrl } from "@kerby/control-plane";
 import { createControlDb, TenantPools } from "@kerby/db";
 import type { Destinations } from "@kerby/delivery";
 import { createWebhookDestination } from "@kerby/delivery-webhook";
 import { createEgressFetch } from "@kerby/egress";
-import { EMBEDDING_PROVIDERS } from "@kerby/embeddings-openai/providers";
-import { JUDGMENT_PROVIDERS } from "@kerby/judgment-systemone/providers";
 import { configureAlerts, flushAlerts, log } from "@kerby/observability";
-import { SUPPORTED_PROVIDERS } from "@kerby/runtime-pi-durable/providers";
+import { catalogInForce, createModelAccess } from "@kerby/providers";
+import { chatProtocolOf } from "@kerby/runtime-pi-durable/providers";
 import { createSealer, createSecretBox, splitKeys } from "@kerby/secrets";
 import { serve } from "@kerby/serve";
 import { type ApiConfig, loadApiConfig } from "./config/index.ts";
@@ -62,14 +61,15 @@ async function startApi(config: ApiConfig) {
       maxResponseBytes: 1024 * 1024,
       allowedHosts: config.egressAllowedHosts,
     }),
+    // The catalog in force (ADR 0029). The harness's subpath tells a chat model's protocol from its model data alone.
+    models: createModelAccess({
+      catalog: catalogInForce({ overrides: config.providers, fake: config.kerbyFakeModel }),
+      hasKey: (tenantId, provider) => hasModelKey(control, tenantId, provider),
+      chatProtocol: chatProtocolOf,
+    }),
     settings: {
       defaultModel: config.defaultModel,
-      // The adapters own the provider lists (ADR 0008, 0015, 0021); their `providers` subpaths load no adapter code.
-      modelProviders: SUPPORTED_PROVIDERS,
-      judgmentProviders: JUDGMENT_PROVIDERS,
-      embeddingProviders: EMBEDDING_PROVIDERS,
       searchWaitMs: 10_000,
-      keylessProviders: config.keylessProviders,
       defaultSystem: config.defaultSystem,
       authCacheMs: config.authCacheSeconds * 1000,
       maxStreamsPerTenant: config.maxStreamsPerTenant,
